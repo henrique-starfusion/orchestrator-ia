@@ -8,7 +8,7 @@
         },
         {
             "path": "template/.orchestrator/VERSION",
-            "sha256": "c36622ef70fe9b26802104fcdf1050e59114402c9b42c1143fed588ccae5d116"
+            "sha256": "404916804b0a148115d9af5436d3e510daa0f6835e873662aa5c02db55e6c06f"
         },
         {
             "path": "template/.orchestrator/agents/capabilities.json",

@@ -21,10 +21,17 @@ SQLAlchemy e as entidades novas ficam em `protocol/models.py`.
 |---|---|
 | Task, Plan, AgentRun, Iteration, ValidationRound, ValidationIssue, TestRun, RoutingDecision, Memory, Artifact, Event | Workspace, Session, Message, Run, Subtask, Approval, FileChange, Diff, Worktree, Diagnostic |
 
-`Session` e `Message` são persistidas pelo Engine nas tabelas `sessions` e
-`messages`. O acesso passa por `TaskRepository.save_session`, `get_session`,
-`list_sessions`, `save_message` e `list_messages`; `Base.metadata.create_all`
-cria as tabelas aditivas ao abrir banco existente.
+`Session`, `Message` e `Run` são persistidas pelo Engine nas tabelas `sessions`,
+`messages` e `runs`. Cada task cria um Run compatível (`run.id == task.id`),
+atualizado no mesmo ponto comum que persiste a transição. O acesso passa por
+`TaskRepository`; `Base.metadata.create_all` cria as tabelas aditivas.
+
+`RuntimeEvent` inclui `id`, `sequence`, `workspace_id`, `session_id`, `run_id`,
+`task_id` e `agent_run_id`. Campos aditivos aceitam `null`; a persistência
+resolve workspace/run da task, atribui `sequence` sem buraco por workspace e
+recusa duplicata pelo `id`. `subscribe(workspace_id, since_sequence)` devolve o
+sufixo durável exato. Ao chegar a estado terminal, heartbeats são compactados
+por tipo, mantendo contagem, maior intervalo e limites da faixa original.
 
 ## Gerar e verificar
 
@@ -48,15 +55,15 @@ tipos TypeScript gerados.
 
 ## Versionamento e handshake
 
-O pacote/runtime está em 0.4.86. O protocolo tem versão independente `1.0.0`,
+O pacote/runtime está em 0.4.87. O protocolo tem versão independente `1.0.0`,
 definida em `protocol/version.py`. `OrchestratorMcpTools.handshake()` devolve:
 
 ```json
 {
   "protocol_version": "1.0.0",
-  "runtime_version": "0.4.86",
+  "runtime_version": "0.4.87",
   "code_fingerprint": "<fingerprint carregado>",
-  "capabilities": ["events", "mcp", "messages", "sessions", "tasks"]
+  "capabilities": ["events", "mcp", "messages", "runs", "sessions", "tasks"]
 }
 ```
 

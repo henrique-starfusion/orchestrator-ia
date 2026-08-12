@@ -29,7 +29,12 @@ from orchestrator_runtime.callers import caller_profile, detect_caller
 from orchestrator_runtime.config import RuntimeConfig, load_config
 from orchestrator_runtime.documentation import DocumentationUpdater
 from orchestrator_runtime.errors import CancelledError, TaskNotFoundError
-from orchestrator_runtime.events import EventBus, EventType, RuntimeEvent
+from orchestrator_runtime.events import (
+    EventBus,
+    EventType,
+    RuntimeEvent,
+    workspace_id_from_path,
+)
 from orchestrator_runtime.execution.git_workspace import (
     GitBaseline,
     capture_baseline,
@@ -201,6 +206,14 @@ class TaskService:
         echo = verbose and self.caller_profile.echo
         self.bus = EventBus(verbose=echo)
         self.repo = TaskRepository(str(config.db_path))
+        # Persistencia e o choke point do stream. Chamadas explicitas legadas a
+        # add_event seguem seguras porque event.id torna a gravacao idempotente.
+        def _persist_emitted_event(event: RuntimeEvent) -> RuntimeEvent:
+            if event.workspace_id is None:
+                event.workspace_id = workspace_id_from_path(config.project_path)
+            return self.repo.add_event(event)
+
+        self.bus.on(_persist_emitted_event)
         self.executor = CliExecutor(
             config.project_path,
             echo=echo,
@@ -1029,12 +1042,23 @@ class TaskService:
             "status": task.status.value,
             "iteration": task.iteration,
             "events": eventos,
-            "cursor": eventos[-1]["id"] if eventos else int(after_id),
+            "cursor": eventos[-1]["sequence"] if eventos else int(after_id),
             "terminal": task.status in TERMINAL_STATES,
         }
         if not saida["terminal"]:
             saida.update(self._live_note(task_id))
         return saida
+
+    def subscribe(
+        self,
+        since_sequence: int = 0,
+        *,
+        workspace_id: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Replay events for this service workspace after a durable cursor."""
+        target = workspace_id or workspace_id_from_path(self.config.project_path)
+        return self.repo.subscribe(target, since_sequence, limit=limit)
 
     def _mark_plan_not_refined(self, task: TaskRecord, *, agent: str, detail: str) -> None:
         """Grava que o plano ficou só com o determinístico (bug-102).

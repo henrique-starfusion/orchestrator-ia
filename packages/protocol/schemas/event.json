@@ -45,10 +45,26 @@
       "default": null,
       "title": "Agent"
     },
+    "agent_run_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Agent Run Id"
+    },
     "data": {
       "additionalProperties": true,
       "title": "Data",
       "type": "object"
+    },
+    "id": {
+      "title": "Id",
+      "type": "string"
     },
     "role": {
       "anyOf": [
@@ -62,9 +78,53 @@
       "default": null,
       "title": "Role"
     },
+    "run_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Run Id"
+    },
+    "sequence": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Sequence"
+    },
+    "session_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Session Id"
+    },
     "task_id": {
-      "title": "Task Id",
-      "type": "string"
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Task Id"
     },
     "timestamp": {
       "title": "Timestamp",
@@ -72,10 +132,21 @@
     },
     "type": {
       "$ref": "#/$defs/EventType"
+    },
+    "workspace_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Workspace Id"
     }
   },
   "required": [
-    "task_id",
     "type"
   ],
   "title": "Event",

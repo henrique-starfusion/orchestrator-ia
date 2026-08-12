@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+## 0.4.87 - 2026-08-12
+
+### Added
+
+- **Issue #17 / F3 do épico #13 — stream de eventos recuperável.**
+  `RuntimeEvent` ganha identidade idempotente, sequence por workspace e vínculos
+  opcionais para workspace, sessão, Run, task e agent run
+- `TaskRepository.subscribe(workspace_id, since_sequence)` e o cursor do watch/MCP
+  devolvem apenas o sufixo perdido; intercalação entre workspaces mantém
+  sequências independentes e sem buraco
+- `Run` passa de modelo de protocolo para entidade persistida e sincronizada com
+  o ciclo de vida da task
+
+### Changed
+
+- Todo `EventBus.emit` do serviço passa pelo repositório; chamadas explícitas
+  antigas permanecem seguras porque reemitir o mesmo `id` não duplica nem
+  consome sequence
+- Na transição terminal, `agent_progress` e `loop_progress` são compactados por
+  tipo, preservando contagem e maior intervalo; eventos de Timeline nunca são
+  podados
+- JSON Schema de Event e TypeScript foram regenerados sem alterar os 23 tipos de
+  evento existentes nem a versão de protocolo 1.0.0
+
+### Migration
+
+- `0.4.86-to-0.4.87.ps1` aplica a reconstrução reversível de `task_events`;
+  linhas legadas recebem sequence por ordem de inserção em cada workspace
+
+### Tests
+
+- Regressões cobrem sequence intercalada, replay exato, idempotência, Run,
+  persistência do barramento, poda auditável, round-trip da migration e contrato
+  Pydantic/JSON Schema/TypeScript
+
 ## 0.4.86 - 2026-08-12
 
 ### Added

@@ -5,8 +5,13 @@
  */
 
 export type Agent = string | null;
+export type AgentRunId = string | null;
+export type Id = string;
 export type Role = string | null;
-export type TaskId = string;
+export type RunId = string | null;
+export type Sequence = number | null;
+export type SessionId = string | null;
+export type TaskId = string | null;
 export type Timestamp = string;
 export type EventType =
   | 'task_created'
@@ -32,14 +37,21 @@ export type EventType =
   | 'task_incomplete'
   | 'task_cancelled'
   | 'task_queued';
+export type WorkspaceId = string | null;
 
 export interface Event {
   agent?: Agent;
+  agent_run_id?: AgentRunId;
   data?: Data;
+  id?: Id;
   role?: Role;
-  task_id: TaskId;
+  run_id?: RunId;
+  sequence?: Sequence;
+  session_id?: SessionId;
+  task_id?: TaskId;
   timestamp?: Timestamp;
   type: EventType;
+  workspace_id?: WorkspaceId;
   [k: string]: any;
 }
 export interface Data {

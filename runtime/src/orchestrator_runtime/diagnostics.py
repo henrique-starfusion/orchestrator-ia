@@ -26,6 +26,10 @@ _FINGERPRINT_FILES = (
     "protocol/version.py",
     "protocol/models.py",
     "protocol/registry.py",
+    # 0.4.87 - event stream identity, sequence, and persistence
+    "events.py",
+    "memory/database.py",
+    "tasks/repository.py",
 )
 
 # Capabilities estáveis para o cliente IDE checar sem depender só de VERSION.
@@ -151,6 +155,11 @@ FEATURES: tuple[str, ...] = (
     "canonical_generated_protocol",
     "protocol_handshake_version",
     "engine_session_message_persistence",
+    # 0.4.87 - recoverable event stream and durable Run
+    "workspace_event_sequence",
+    "idempotent_event_ids",
+    "durable_run_entity",
+    "terminal_heartbeat_pruning",
 )
 
 

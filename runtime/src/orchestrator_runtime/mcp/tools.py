@@ -208,7 +208,7 @@ class OrchestratorMcpTools:
         return Handshake(
             runtime_version=runtime_version,
             code_fingerprint=fp["sha256_16"],
-            capabilities=["events", "mcp", "messages", "sessions", "tasks"],
+            capabilities=["events", "mcp", "messages", "runs", "sessions", "tasks"],
         ).model_dump(mode="json")
 
     def health(self) -> dict[str, Any]:
@@ -796,27 +796,43 @@ class OrchestratorMcpTools:
     def events(self, payload: dict[str, Any]) -> dict[str, Any]:
         data = EventsInput.model_validate(payload)
         service = self._service()
-        rows = service.logs(data.task_id)
-        # after_event_id is 1-based index into list for simplicity
-        start = 0
-        if data.after_event_id is not None:
-            start = max(0, int(data.after_event_id))
-        sliced = rows[start : start + data.limit]
+        cursor = data.since_sequence
+        if cursor is None:
+            cursor = data.after_event_id
+        cursor = max(0, int(cursor or 0))
+        rows = service.repo.list_events_since(
+            data.task_id,
+            cursor,
+            limit=data.limit,
+        )
         compact = []
-        for i, e in enumerate(sliced, start=start):
+        for event in rows:
             compact.append(
                 {
-                    "event_id": i,
-                    "type": e.get("type"),
-                    "role": e.get("role"),
-                    "agent": e.get("agent"),
-                    "timestamp": e.get("timestamp"),
-                    "summary": (e.get("data") or {}).get("summary")
-                    or (e.get("data") or {}).get("to")
-                    or e.get("type"),
+                    "id": event.get("id"),
+                    "event_id": event.get("sequence"),
+                    "sequence": event.get("sequence"),
+                    "workspace_id": event.get("workspace_id"),
+                    "session_id": event.get("session_id"),
+                    "run_id": event.get("run_id"),
+                    "task_id": event.get("task_id"),
+                    "agent_run_id": event.get("agent_run_id"),
+                    "type": event.get("type"),
+                    "role": event.get("role"),
+                    "agent": event.get("agent"),
+                    "timestamp": event.get("timestamp"),
+                    "summary": (event.get("data") or {}).get("summary")
+                    or (event.get("data") or {}).get("to")
+                    or event.get("type"),
                 }
             )
-        return {"task_id": data.task_id, "events": compact, "next_event_id": start + len(compact)}
+        next_sequence = int(rows[-1]["sequence"]) if rows else cursor
+        return {
+            "task_id": data.task_id,
+            "events": compact,
+            "next_sequence": next_sequence,
+            "next_event_id": next_sequence,
+        }
 
     def result(self, payload: dict[str, Any]) -> dict[str, Any]:
         data = TaskIdInput.model_validate(payload)

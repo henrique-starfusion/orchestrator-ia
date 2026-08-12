@@ -1,10 +1,16 @@
 {
   "agent": null,
+  "agent_run_id": null,
   "data": {
     "summary": "fixture event"
   },
+  "id": "event-fixture-001",
   "role": null,
+  "run_id": "run-fixture-001",
+  "sequence": 1,
+  "session_id": null,
   "task_id": "task-fixture-001",
   "timestamp": "2026-08-12T12:00:00+00:00",
-  "type": "task_created"
+  "type": "task_created",
+  "workspace_id": "workspace-fixture"
 }

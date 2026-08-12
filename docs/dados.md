@@ -85,26 +85,47 @@ Uma linha por mensagem de uma sessão, ordenada por `created_at` e `id`.
 Escrita/leitura por `TaskRepository.save_message` e `list_messages`. Mensagem
 para sessão ausente é recusada. O modelo canônico é `protocol.models.Message`.
 
-### task_events
+### runs
 
-Trilha completa do que aconteceu. Uma linha por evento, em ordem de id.
+Uma linha por execução durável. Nesta fase cada task nasce com um Run de mesmo
+`id`; `workspace_id` roteia a Timeline e `task_ids_json` permite evoluir para
+runs com mais de uma task sem mudar o contrato.
 
 | Coluna | Registra |
 |---|---|
-| `task_id` | Task (indexado) |
+| `id` | Identificador do Run |
+| `workspace_id`, `session_id` | Workspace obrigatório e sessão opcional |
+| `task_ids_json` | Tasks agrupadas pelo Run |
+| `status` | Estado sincronizado com a task nesta fase |
+| `created_at`, `started_at`, `finished_at` | Ciclo de vida |
+| `meta_json` | Metadados extensíveis |
+
+Escrita/leitura por `TaskRepository.save_run`, `get_run` e `list_runs`; o
+modelo canônico é `protocol.models.Run`.
+
+### task_events
+
+Trilha recuperável do que aconteceu. Uma linha por evento, ordenada por
+`sequence` dentro do workspace.
+
+| Coluna | Registra |
+|---|---|
+| `id` | Chave interna SQLite, preservada para migração |
+| `event_id` | Identidade pública idempotente |
+| `sequence` | Cursor monotônico por workspace |
+| `workspace_id` | Workspace dono do evento |
+| `session_id`, `run_id`, `task_id`, `agent_run_id` | Escopos opcionais |
 | `timestamp` | ISO 8601 UTC |
-| `type` | Um dos vinte valores de `EventType` (`events.py:13-35`) |
+| `type` | Um dos 23 valores preservados de `EventType` |
 | `role`, `agent` | Papel e agente envolvidos, quando aplicável |
 | `data_json` | Carga do evento: `summary`, `to`, `model`, `elapsed_s`, ... |
 
-Escrita por `add_event` (linha 298), chamada por `transition` para
-`state_changed` e diretamente pelo serviço para heartbeat
-(`tasks/service.py:2778`) e eventos de dedup, fila e cancelamento.
-
-Atenção operacional: **nem todo evento emitido no barramento é persistido.**
-`EventBus.emit` só ecoa em stderr e chama handlers (`events.py:60-74`); a
-gravação é uma chamada separada a `repo.add_event`. Vários pontos do serviço
-emitem sem persistir. Registrado em `limitacoes.md`.
+`TaskService` registra `TaskRepository.add_event` como handler do barramento;
+logo todo evento emitido entra no stream. Chamadas explícitas legadas não
+duplicam linha nem consomem sequence porque `event_id` é único. Em estado
+terminal, `agent_progress` e `loop_progress` viram um resumo por tipo com
+`pruned_count` e `max_interval_seconds`; `state_changed`, `validation_*`,
+`agent_repair` e `task_*` nunca entram na poda.
 
 ### task_iterations
 

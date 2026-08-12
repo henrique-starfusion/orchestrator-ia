@@ -5,10 +5,14 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from orchestrator_runtime.events import EventType, RuntimeEvent
+from orchestrator_runtime.events import (
+    EventType,
+    RuntimeEvent,
+    workspace_id_from_path,
+)
 from orchestrator_runtime.memory.database import (
     AgentPerformanceRow,
     AgentProcessRow,
@@ -18,6 +22,7 @@ from orchestrator_runtime.memory.database import (
     MemoryRow,
     MessageRow,
     RoutingDecisionRow,
+    RunRow,
     SessionRow,
     StrategyPerformanceRow,
     SubtaskRow,
@@ -31,7 +36,7 @@ from orchestrator_runtime.memory.database import (
     dumps,
     loads,
 )
-from orchestrator_runtime.protocol.models import Message, Session as ProtocolSession
+from orchestrator_runtime.protocol.models import Message, Run, Session as ProtocolSession
 from orchestrator_runtime.tasks.models import (
     AcceptanceCriterion,
     TaskConstraints,
@@ -128,8 +133,76 @@ class TaskRepository:
     def create(self, task: TaskRecord) -> TaskRecord:
         with self.session() as s:
             s.add(self._to_row(task))
+            self._sync_default_run(s, task)
             s.commit()
         return task
+
+    @staticmethod
+    def _run_from_row(row: RunRow) -> Run:
+        return Run(
+            id=row.id,
+            workspace_id=row.workspace_id,
+            session_id=row.session_id,
+            task_ids=loads(row.task_ids_json, []),
+            status=row.status,
+            created_at=row.created_at,
+            started_at=row.started_at,
+            finished_at=row.finished_at,
+            metadata=loads(row.meta_json, {}),
+        )
+
+    @staticmethod
+    def _sync_default_run(s: Session, task: TaskRecord) -> RunRow:
+        row = s.get(RunRow, task.id)
+        if row is None:
+            row = RunRow(
+                id=task.id,
+                workspace_id=workspace_id_from_path(task.project_path),
+                session_id=None,
+                task_ids_json=dumps([task.id]),
+                status=task.status.value,
+                created_at=task.created_at,
+                meta_json="{}",
+            )
+            s.add(row)
+        row.status = task.status.value
+        if task.status not in {TaskState.RECEIVED, TaskState.QUEUED} and not row.started_at:
+            row.started_at = task.updated_at
+        if task.status in TERMINAL_STATES:
+            row.finished_at = task.updated_at
+        return row
+
+    def save_run(self, run: Run) -> Run:
+        with self.session() as s:
+            row = s.get(RunRow, run.id)
+            if row is None:
+                row = RunRow(id=run.id)
+                s.add(row)
+            row.workspace_id = run.workspace_id
+            row.session_id = run.session_id
+            row.task_ids_json = dumps(run.task_ids)
+            row.status = run.status
+            row.created_at = run.created_at
+            row.started_at = run.started_at
+            row.finished_at = run.finished_at
+            row.meta_json = dumps(run.metadata)
+            s.commit()
+        return run
+
+    def get_run(self, run_id: str) -> Run | None:
+        with self.session() as s:
+            row = s.get(RunRow, run_id)
+            return self._run_from_row(row) if row else None
+
+    def list_runs(self, workspace_id: str, *, limit: int = 50) -> list[Run]:
+        with self.session() as s:
+            rows = s.scalars(
+                select(RunRow)
+                .where(RunRow.workspace_id == workspace_id)
+                .order_by(RunRow.created_at.desc())
+                .limit(limit)
+            ).all()
+            return [self._run_from_row(row) for row in rows]
 
     def get(self, task_id: str) -> TaskRecord | None:
         with self.session() as s:
@@ -327,6 +400,7 @@ class TaskRepository:
                 row.cancel_requested = 1 if task.cancel_requested else 0
                 row.error = task.error
                 row.updated_at = datetime.now(timezone.utc)
+            self._sync_default_run(s, task)
             s.commit()
         return task
 
@@ -391,39 +465,114 @@ class TaskRepository:
                 },
             )
         )
+        if task.status in TERMINAL_STATES:
+            self.prune_terminal_heartbeats(task.id)
         return task
 
-    def add_event(self, event: RuntimeEvent) -> None:
+    @staticmethod
+    def _event_from_row(row: TaskEventRow) -> dict[str, Any]:
+        return {
+            "id": row.event_id,
+            "sequence": row.sequence,
+            "workspace_id": row.workspace_id,
+            "session_id": row.session_id,
+            "run_id": row.run_id,
+            "task_id": row.task_id,
+            "agent_run_id": row.agent_run_id,
+            "timestamp": row.timestamp,
+            "type": row.type,
+            "role": row.role,
+            "agent": row.agent,
+            "data": loads(row.data_json, {}),
+        }
+
+    @staticmethod
+    def _hydrate_event(event: RuntimeEvent, row: TaskEventRow) -> RuntimeEvent:
+        event.id = row.event_id
+        event.sequence = int(row.sequence)
+        event.workspace_id = row.workspace_id
+        event.session_id = row.session_id
+        event.run_id = row.run_id
+        event.task_id = row.task_id
+        event.agent_run_id = row.agent_run_id
+        return event
+
+    def add_event(self, event: RuntimeEvent) -> RuntimeEvent:
+        """Persist once and allocate a gapless sequence inside the workspace."""
         with self.session() as s:
-            s.add(
-                TaskEventRow(
-                    task_id=event.task_id,
-                    timestamp=event.timestamp,
-                    type=event.type.value,
-                    role=event.role,
-                    agent=event.agent,
-                    data_json=dumps(event.data),
-                )
+            # SQLite has no SELECT FOR UPDATE. BEGIN IMMEDIATE serializes the
+            # max(sequence)+1 allocation across processes before it is read.
+            s.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            existing = s.scalar(
+                select(TaskEventRow).where(TaskEventRow.event_id == event.id)
             )
+            if existing is not None:
+                s.commit()
+                return self._hydrate_event(event, existing)
+
+            workspace_id = event.workspace_id
+            task = None
+            if workspace_id is None and event.task_id is not None:
+                task = s.get(TaskRow, event.task_id)
+                if task is not None:
+                    workspace_id = workspace_id_from_path(task.project_path)
+            elif event.task_id is not None:
+                task = s.get(TaskRow, event.task_id)
+            if workspace_id is None:
+                s.rollback()
+                raise ValueError("workspace_id is required when task_id cannot resolve it")
+
+            sequence = int(
+                s.scalar(
+                    select(func.coalesce(func.max(TaskEventRow.sequence), 0) + 1)
+                    .where(TaskEventRow.workspace_id == workspace_id)
+                )
+                or 1
+            )
+            row = TaskEventRow(
+                event_id=event.id,
+                sequence=sequence,
+                workspace_id=workspace_id,
+                session_id=event.session_id,
+                run_id=event.run_id or (event.task_id if task is not None else None),
+                task_id=event.task_id,
+                agent_run_id=event.agent_run_id,
+                timestamp=event.timestamp,
+                type=event.type.value,
+                role=event.role,
+                agent=event.agent,
+                data_json=dumps(event.data),
+            )
+            s.add(row)
             s.commit()
+            return self._hydrate_event(event, row)
 
     def list_events(self, task_id: str) -> list[dict[str, Any]]:
         with self.session() as s:
             rows = s.scalars(
                 select(TaskEventRow)
                 .where(TaskEventRow.task_id == task_id)
-                .order_by(TaskEventRow.id.asc())
+                .order_by(TaskEventRow.sequence.asc())
             ).all()
-            return [
-                {
-                    "timestamp": r.timestamp,
-                    "type": r.type,
-                    "role": r.role,
-                    "agent": r.agent,
-                    "data": loads(r.data_json, {}),
-                }
-                for r in rows
-            ]
+            return [self._event_from_row(row) for row in rows]
+
+    def subscribe(
+        self,
+        workspace_id: str,
+        since_sequence: int = 0,
+        *,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Replay the exact durable workspace suffix after `since_sequence`."""
+        with self.session() as s:
+            rows = s.scalars(
+                select(TaskEventRow)
+                .where(TaskEventRow.workspace_id == workspace_id)
+                .where(TaskEventRow.sequence > int(since_sequence))
+                .order_by(TaskEventRow.sequence.asc())
+                .limit(limit)
+            ).all()
+            return [self._event_from_row(row) for row in rows]
 
     def list_events_since(
         self, task_id: str, after_id: int = 0, *, limit: int = 500
@@ -439,21 +588,11 @@ class TaskRepository:
             rows = s.scalars(
                 select(TaskEventRow)
                 .where(TaskEventRow.task_id == task_id)
-                .where(TaskEventRow.id > int(after_id))
-                .order_by(TaskEventRow.id.asc())
+                .where(TaskEventRow.sequence > int(after_id))
+                .order_by(TaskEventRow.sequence.asc())
                 .limit(limit)
             ).all()
-            return [
-                {
-                    "id": r.id,
-                    "timestamp": r.timestamp,
-                    "type": r.type,
-                    "role": r.role,
-                    "agent": r.agent,
-                    "data": loads(r.data_json, {}),
-                }
-                for r in rows
-            ]
+            return [self._event_from_row(row) for row in rows]
 
     def last_event(
         self,
@@ -473,16 +612,67 @@ class TaskRepository:
         if exclude_types:
             stmt = stmt.where(TaskEventRow.type.notin_(list(exclude_types)))
         with self.session() as s:
-            row = s.scalars(stmt.order_by(TaskEventRow.id.desc()).limit(1)).first()
+            row = s.scalars(
+                stmt.order_by(TaskEventRow.sequence.desc()).limit(1)
+            ).first()
             if row is None:
                 return None
-            return {
-                "timestamp": row.timestamp,
-                "type": row.type,
-                "role": row.role,
-                "agent": row.agent,
-                "data": loads(row.data_json, {}),
-            }
+            return self._event_from_row(row)
+
+    def prune_terminal_heartbeats(self, task_id: str) -> dict[str, dict[str, Any]]:
+        """Compact terminal heartbeats to one audited summary per heartbeat type."""
+        heartbeat_types = (
+            EventType.AGENT_PROGRESS.value,
+            EventType.LOOP_PROGRESS.value,
+        )
+        summaries: dict[str, dict[str, Any]] = {}
+        with self.session() as s:
+            s.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            rows = s.scalars(
+                select(TaskEventRow)
+                .where(TaskEventRow.task_id == task_id)
+                .where(TaskEventRow.type.in_(heartbeat_types))
+                .order_by(TaskEventRow.sequence.asc())
+            ).all()
+            for event_type in heartbeat_types:
+                typed = [row for row in rows if row.type == event_type]
+                if not typed:
+                    continue
+                if len(typed) == 1:
+                    existing = loads(typed[0].data_json, {})
+                    if existing.get("heartbeat_pruned") is True:
+                        summaries[event_type] = existing
+                        continue
+
+                parsed: list[datetime] = []
+                for row in typed:
+                    try:
+                        parsed.append(datetime.fromisoformat(row.timestamp.replace("Z", "+00:00")))
+                    except ValueError:
+                        pass
+                intervals = [
+                    max(0.0, (current - previous).total_seconds())
+                    for previous, current in zip(parsed, parsed[1:])
+                ]
+                summary = {
+                    "heartbeat_pruned": True,
+                    "pruned_count": len(typed),
+                    "max_interval_seconds": max(intervals, default=0.0),
+                    "first_timestamp": typed[0].timestamp,
+                    "last_timestamp": typed[-1].timestamp,
+                    "sequence_start": typed[0].sequence,
+                    "sequence_end": typed[-1].sequence,
+                    "summary": f"{event_type}: {len(typed)} heartbeats compacted",
+                }
+                keeper = typed[-1]
+                keeper.data_json = dumps(summary)
+                keeper.role = None
+                keeper.agent = None
+                for row in typed[:-1]:
+                    s.delete(row)
+                summaries[event_type] = summary
+            s.commit()
+        return summaries
 
     def last_event_at(
         self, task_id: str, *, exclude_types: tuple[str, ...] | None = None
