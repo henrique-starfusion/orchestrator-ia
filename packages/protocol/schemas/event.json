@@ -1,0 +1,84 @@
+{
+  "$defs": {
+    "EventType": {
+      "enum": [
+        "task_created",
+        "state_changed",
+        "plan_created",
+        "routing_decided",
+        "agent_started",
+        "agent_output",
+        "agent_completed",
+        "agent_progress",
+        "loop_progress",
+        "agent_repair",
+        "test_started",
+        "test_completed",
+        "validation_started",
+        "validation_completed",
+        "correction_requested",
+        "documentation_started",
+        "documentation_completed",
+        "memory_updated",
+        "task_completed",
+        "task_failed",
+        "task_incomplete",
+        "task_cancelled",
+        "task_queued"
+      ],
+      "title": "EventType",
+      "type": "string"
+    }
+  },
+  "$id": "https://starfusion.com.br/orchestrator/protocol/1.0.0/event.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "agent": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Agent"
+    },
+    "data": {
+      "additionalProperties": true,
+      "title": "Data",
+      "type": "object"
+    },
+    "role": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Role"
+    },
+    "task_id": {
+      "title": "Task Id",
+      "type": "string"
+    },
+    "timestamp": {
+      "title": "Timestamp",
+      "type": "string"
+    },
+    "type": {
+      "$ref": "#/$defs/EventType"
+    }
+  },
+  "required": [
+    "task_id",
+    "type"
+  ],
+  "title": "Event",
+  "type": "object",
+  "x-protocol-version": "1.0.0"
+}

@@ -1,0 +1,67 @@
+{
+  "$defs": {
+    "FileChange": {
+      "properties": {
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "previous_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Previous Path"
+        },
+        "status": {
+          "default": "modified",
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "title": "FileChange",
+      "type": "object"
+    }
+  },
+  "$id": "https://starfusion.com.br/orchestrator/protocol/1.0.0/diff.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "files": {
+      "items": {
+        "$ref": "#/$defs/FileChange"
+      },
+      "title": "Files",
+      "type": "array"
+    },
+    "patch": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Patch"
+    },
+    "task_id": {
+      "title": "Task Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "task_id"
+  ],
+  "title": "Diff",
+  "type": "object",
+  "x-protocol-version": "1.0.0"
+}

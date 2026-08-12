@@ -1,0 +1,10 @@
+{
+  "agent": null,
+  "data": {
+    "summary": "fixture event"
+  },
+  "role": null,
+  "task_id": "task-fixture-001",
+  "timestamp": "2026-08-12T12:00:00+00:00",
+  "type": "task_created"
+}

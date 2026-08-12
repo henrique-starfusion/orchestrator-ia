@@ -25,6 +25,7 @@ from orchestrator_runtime.mcp.schemas import (
     RunInput,
     TaskIdInput,
 )
+from orchestrator_runtime.protocol import Handshake
 from orchestrator_runtime.tasks.models import TaskRecord
 from orchestrator_runtime.tasks.service import TaskService, build_service
 from orchestrator_runtime.tasks.state_machine import TaskState, can_resume
@@ -198,13 +199,27 @@ class OrchestratorMcpTools:
         }
         return mapping.get(status_value)
 
+    def handshake(self) -> dict[str, Any]:
+        """Versioned application handshake shared by every transport."""
+        from orchestrator_runtime import __version__ as runtime_version
+        from orchestrator_runtime.diagnostics import code_fingerprint
+
+        fp = code_fingerprint()
+        return Handshake(
+            runtime_version=runtime_version,
+            code_fingerprint=fp["sha256_16"],
+            capabilities=["events", "mcp", "messages", "sessions", "tasks"],
+        ).model_dump(mode="json")
+
     def health(self) -> dict[str, Any]:
+        handshake = self.handshake()
         warnings: list[str] = []
         try:
             service = self._service()
         except Exception as exc:  # noqa: BLE001
             return {
                 "status": "unavailable",
+                "handshake": handshake,
                 "runtime": {"error": str(exc)},
                 "manager_model": {},
                 "agents": [],
@@ -235,6 +250,7 @@ class OrchestratorMcpTools:
             )
         return {
             "status": status,
+            "handshake": handshake,
             "runtime": {
                 "version": runtime_version,
                 "project_path": str(service.config.project_path),

@@ -1,0 +1,34 @@
+{
+  "$id": "https://starfusion.com.br/orchestrator/protocol/1.0.0/handshake.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "capabilities": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Capabilities",
+      "type": "array"
+    },
+    "code_fingerprint": {
+      "title": "Code Fingerprint",
+      "type": "string"
+    },
+    "protocol_version": {
+      "const": "1.0.0",
+      "default": "1.0.0",
+      "title": "Protocol Version",
+      "type": "string"
+    },
+    "runtime_version": {
+      "title": "Runtime Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "runtime_version",
+    "code_fingerprint"
+  ],
+  "title": "Handshake",
+  "type": "object",
+  "x-protocol-version": "1.0.0"
+}

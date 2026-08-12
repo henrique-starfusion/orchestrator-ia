@@ -1,0 +1,35 @@
+{
+  "acceptance_criteria": [],
+  "analysis": null,
+  "cancel_requested": false,
+  "complexity": "medium",
+  "constraints": {
+    "dry_run": false,
+    "executor": null,
+    "maximum_cost": null,
+    "maximum_duration_seconds": 3600,
+    "maximum_iterations": 3,
+    "planner": null,
+    "profile": "balanced",
+    "scope": [],
+    "validator": null
+  },
+  "created_at": "2026-08-12T12:00:00+00:00",
+  "documentation_review": null,
+  "error": null,
+  "id": "task-fixture-001",
+  "iteration": 0,
+  "languages": [
+    "python",
+    "typescript"
+  ],
+  "last_score": null,
+  "plan": null,
+  "project_path": "D:/StarFusion/bootstrap-agents",
+  "prompt": "Validate the shared protocol fixture",
+  "requirements": [],
+  "risk": "medium",
+  "status": "RECEIVED",
+  "task_type": "implementation",
+  "updated_at": "2026-08-12T12:00:00+00:00"
+}

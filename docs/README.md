@@ -1,7 +1,7 @@
 # Documentação do @starfusion/orchestrator
 
 Índice mestre da documentação deste repositório (`bootstrap-agents`, pacote npm
-`@starfusion/orchestrator`, versão `0.4.85` em `VERSION:1` e `package.json:3`).
+`@starfusion/orchestrator`, versão `0.4.86` em `VERSION:1` e `package.json:3`).
 
 Esta pasta tem dois tipos de documento:
 
@@ -19,6 +19,7 @@ Esta pasta tem dois tipos de documento:
 
 | Documento | O que responde |
 |---|---|
+| `protocol.md` | Fonte Pydantic, schemas versionados, tipos TypeScript gerados, fixtures compartilhadas e handshake semântico |
 | `visao-geral.md` | O que o produto é, que problema resolve, quem são os atores, vocabulário do domínio |
 | `arquitetura.md` | Componentes reais (instalador Node+PowerShell, runtime Python, adapters, MCP, SQLite) e como se ligam; diagrama Mermaid |
 | `fluxo-de-execucao.md` | Ciclo de vida de uma task estado a estado, com os pontos de decisão reais |
@@ -55,16 +56,18 @@ Esta pasta tem dois tipos de documento:
 ### Quem vai contribuir (mexe no código do runtime ou do instalador)
 
 1. `arquitetura.md` — mapa dos módulos e das fronteiras.
-2. `regras-de-negocio.md` — invariantes que não podem ser removidas numa
+2. `protocol.md` — como alterar o contrato sem criar drift entre Python e
+   TypeScript.
+3. `regras-de-negocio.md` — invariantes que não podem ser removidas numa
    refatoração sem reabrir os incidentes que as motivaram.
-3. `fluxo-de-execucao.md` — o loop principal é `TaskService._execute_loop`
+4. `fluxo-de-execucao.md` — o loop principal é `TaskService._execute_loop`
    (`runtime/src/orchestrator_runtime/tasks/service.py:767`); ler antes de tocar
    em qualquer estado.
-4. `dados.md` — todo acesso ao banco passa por
+5. `dados.md` — todo acesso ao banco passa por
    `runtime/src/orchestrator_runtime/tasks/repository.py`; nenhum outro módulo
    instancia as classes `*Row`.
-5. `testes.md` — como rodar as duas suítes antes de abrir mudança.
-6. `limitacoes.md` — dívidas já identificadas, para não redescobri-las.
+6. `testes.md` — como rodar as duas suítes antes de abrir mudança.
+7. `limitacoes.md` — dívidas já identificadas, para não redescobri-las.
 
 ## Convenção de evidência
 

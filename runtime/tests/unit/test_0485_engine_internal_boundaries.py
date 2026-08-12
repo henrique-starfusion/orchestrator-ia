@@ -13,10 +13,15 @@ PACKAGE_ROOT = Path(__file__).resolve().parents[2] / "src" / PACKAGE_NAME
 BOUNDARY_RULES = {
     "engine.core": {
         "members": ("tasks", "planning", "routing", "execution"),
-        "importers": {"engine.core", "engine.server", "engine.cli"},
+        "importers": {
+            "engine.core",
+            "engine.protocol",
+            "engine.server",
+            "engine.cli",
+        },
         "rule": (
             "engine.core pode ser importado somente dentro de engine.core "
-            "ou por engine.server e engine.cli"
+            "ou por engine.protocol, engine.server e engine.cli"
         ),
     },
     "engine.agents": {
@@ -57,6 +62,21 @@ BOUNDARY_RULES = {
         "members": ("mcp",),
         "importers": {"engine.mcp"},
         "rule": "nenhuma outra boundary interna pode importar engine.mcp",
+    },
+    "engine.protocol": {
+        "members": ("protocol",),
+        "importers": {
+            "engine.protocol",
+            "engine.core",
+            "engine.persistence",
+            "engine.server",
+            "engine.cli",
+            "engine.mcp",
+        },
+        "rule": (
+            "engine.protocol pode ser importado pelo core, persistence e pelas "
+            "interfaces publicas engine.server, engine.cli e engine.mcp"
+        ),
     },
 }
 

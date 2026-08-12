@@ -167,7 +167,7 @@ Pacote `orchestrator_runtime`: 42 módulos, cerca de 11.8 mil linhas.
 | `skills/` e `rules/` | Descoberta de skills e regras do projeto para injetar no prompt | `_skill_dirs:54`, `select_rules` |
 | `callers.py` | Quem chamou muda eco, heartbeat e escolha de executor | `detect_caller:64`, `CallerProfile:40` |
 
-### Fronteiras internas do Engine (0.4.85)
+### Fronteiras internas do Engine (0.4.86)
 
 Estas fronteiras são lógicas: nenhum arquivo foi movido. Importações dentro da
 mesma fronteira são permitidas; a terceira coluna limita consumidores externos
@@ -175,13 +175,14 @@ mesma fronteira são permitidas; a terceira coluna limita consumidores externos
 
 | Boundary | Módulos atuais | Consumidores autorizados |
 |---|---|---|
-| `engine.core` | `tasks/` (exceto `repository.py`), `planning/`, `routing/`, `execution/` | `engine.server`, `engine.cli` |
+| `engine.core` | `tasks/` (exceto `repository.py`), `planning/`, `routing/`, `execution/` | `engine.protocol`, `engine.server`, `engine.cli` |
 | `engine.agents` | `agents/` | `engine.core` |
 | `engine.memory` | `memory/` (exceto `database.py`) | `engine.core` |
 | `engine.persistence` | `tasks/repository.py`, `memory/database.py` | `engine.core` |
 | `engine.server` | reservado para a fase que criará `server/` | ninguém interno |
 | `engine.cli` | `cli.py` | ninguém interno |
 | `engine.mcp` | `mcp/` | ninguém interno |
+| `engine.protocol` | `protocol/` | `engine.core`, `engine.persistence`, `engine.server`, `engine.cli`, `engine.mcp` |
 
 O gate de CI é
 `runtime/tests/unit/test_0485_engine_internal_boundaries.py`. Ele usa `ast` para
@@ -190,6 +191,11 @@ absolutos e relativos e falha com arquivo, linha e regra violada. A lista
 `EXISTING_BOUNDARY_EXCEPTIONS` contém somente arestas legadas exatas, cada uma
 com motivo; o teste também rejeita exceção vazia ou obsoleta. Assim, dívida
 existente fica visível sem transformar exceção em regra nova.
+
+`engine.protocol` é a ponte explícita da Fase 2. Ela importa somente os modelos
+Pydantic já canônicos de `engine.core` para registrar `Task` e `Plan`; core e
+persistence importam os novos modelos públicos, e CLI/MCP/Server podem expor o
+contrato. Esta aresta é regra declarada, não exceção legada.
 
 Observação de arquitetura: vários módulos são **stubs de uma linha** que só
 reexportam símbolos — `validation/completion_gate.py`, `validation/issues.py`,

@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+## 0.4.86 - 2026-08-12
+
+### Added
+
+- **Issue #16 / F2 do épico #13 — contrato canônico de protocolo.** 21
+  entidades públicas partem de modelos Pydantic; 22 JSON Schemas versionados
+  (incluindo handshake) geram todos os tipos em `packages/protocol/src/*.ts`
+- `Session` e `Message` entram como entidades persistidas no Engine, com tabelas
+  aditivas e acesso exclusivo por `TaskRepository`
+- Handshake semântico 1.0.0 disponível em `orchestrator_handshake` e em
+  `orchestrator_health.handshake`, com versão do runtime, fingerprint e
+  capacidades
+
+### Fixed
+
+- `init`, `install` e `verify` aceitam `--non-interactive` de forma idempotente;
+  o wrapper não repassa um segundo `-NonInteractive` ao script PowerShell
+
+### Tests
+
+- Pytest compara byte a byte schemas com `model_json_schema()`; prova negativa
+  temporária em `RuntimeEvent` falhou exatamente em `event.json` e voltou a
+  passar após remoção do campo
+- Fixtures compartilhadas de Task/Event são validadas por Pydantic e por
+  Ajv/TypeScript; duas gerações consecutivas preservam os mesmos 45 hashes
+- `tests/Test-Protocol.ps1` integra drift, compilação e contract tests à suíte
+  `npm test`, sem criar workflow em GitHub Actions
+
 ## 0.4.85 - 2026-08-12
 
 ### Added

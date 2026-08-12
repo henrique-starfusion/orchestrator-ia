@@ -1,0 +1,39 @@
+{
+  "$id": "https://starfusion.com.br/orchestrator/protocol/1.0.0/message.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "content": {
+      "title": "Content",
+      "type": "string"
+    },
+    "created_at": {
+      "title": "Created At",
+      "type": "string"
+    },
+    "id": {
+      "title": "Id",
+      "type": "string"
+    },
+    "metadata": {
+      "additionalProperties": true,
+      "title": "Metadata",
+      "type": "object"
+    },
+    "role": {
+      "title": "Role",
+      "type": "string"
+    },
+    "session_id": {
+      "title": "Session Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "session_id",
+    "role",
+    "content"
+  ],
+  "title": "Message",
+  "type": "object",
+  "x-protocol-version": "1.0.0"
+}

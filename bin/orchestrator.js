@@ -179,6 +179,12 @@ function parseArgs(argv) {
 
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i];
+    // The wrapper always supplies PowerShell host and installer
+    // non-interactive switches. Treat the public flag as idempotent instead of
+    // binding Install-Orchestrator.ps1's switch twice.
+    if (a === '--non-interactive' || a === '-NonInteractive') {
+      continue;
+    }
     if (a === '-h' || a === '--help') {
       out.help = true;
       continue;
@@ -233,7 +239,6 @@ function parseArgs(argv) {
     const flagMap = {
       '--dry-run': '-DryRun',
       '--force': '-Force',
-      '--non-interactive': '-NonInteractive',
       '--update-agents': '-UpdateAgents',
       '--skip-agent-updates': '-SkipAgentUpdates',
       '--no-propagate': '-NoPropagate',

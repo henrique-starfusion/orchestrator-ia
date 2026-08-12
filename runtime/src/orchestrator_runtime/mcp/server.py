@@ -53,6 +53,11 @@ def create_fastmcp_server(
     resources = OrchestratorMcpResources(tools)
     mcp = FastMCP(SERVER_NAME)
 
+    @mcp.tool(name="orchestrator_handshake")
+    def orchestrator_handshake() -> dict[str, Any]:
+        """Negotiate the semantic Engine/Client application protocol version."""
+        return tools.handshake()
+
     @mcp.tool(name="orchestrator_health")
     def orchestrator_health(workspace: str | None = None) -> dict[str, Any]:
         if workspace:

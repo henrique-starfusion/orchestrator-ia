@@ -1,0 +1,43 @@
+{
+  "$id": "https://starfusion.com.br/orchestrator/protocol/1.0.0/artifact.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "id": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Id"
+    },
+    "kind": {
+      "title": "Kind",
+      "type": "string"
+    },
+    "meta": {
+      "additionalProperties": true,
+      "title": "Meta",
+      "type": "object"
+    },
+    "path": {
+      "title": "Path",
+      "type": "string"
+    },
+    "task_id": {
+      "title": "Task Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "task_id",
+    "kind",
+    "path"
+  ],
+  "title": "Artifact",
+  "type": "object",
+  "x-protocol-version": "1.0.0"
+}

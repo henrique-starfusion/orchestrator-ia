@@ -1,0 +1,340 @@
+{
+  "$defs": {
+    "AcceptanceCriterion": {
+      "properties": {
+        "check": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CriterionCheck"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/CriterionKind",
+          "default": "evidence"
+        },
+        "required": {
+          "default": true,
+          "title": "Required",
+          "type": "boolean"
+        },
+        "satisfied": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Satisfied"
+        },
+        "verifiable": {
+          "default": true,
+          "title": "Verifiable",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "description"
+      ],
+      "title": "AcceptanceCriterion",
+      "type": "object"
+    },
+    "CriterionCheck": {
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/CriterionKind"
+        },
+        "params": {
+          "additionalProperties": true,
+          "title": "Params",
+          "type": "object"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "CriterionCheck",
+      "type": "object"
+    },
+    "CriterionKind": {
+      "description": "Verificadores tipados — o validator despacha por kind, não por substring.",
+      "enum": [
+        "soma_module",
+        "tests_pass",
+        "docs_example",
+        "workspace_changes",
+        "evidence",
+        "custom"
+      ],
+      "title": "CriterionKind",
+      "type": "string"
+    },
+    "TaskConstraints": {
+      "properties": {
+        "dry_run": {
+          "default": false,
+          "title": "Dry Run",
+          "type": "boolean"
+        },
+        "executor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Executor"
+        },
+        "maximum_cost": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Maximum Cost"
+        },
+        "maximum_duration_seconds": {
+          "default": 3600,
+          "title": "Maximum Duration Seconds",
+          "type": "integer"
+        },
+        "maximum_iterations": {
+          "default": 3,
+          "title": "Maximum Iterations",
+          "type": "integer"
+        },
+        "planner": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Planner"
+        },
+        "profile": {
+          "default": "balanced",
+          "title": "Profile",
+          "type": "string"
+        },
+        "scope": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Scope",
+          "type": "array"
+        },
+        "validator": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Validator"
+        }
+      },
+      "title": "TaskConstraints",
+      "type": "object"
+    },
+    "TaskState": {
+      "enum": [
+        "RECEIVED",
+        "QUEUED",
+        "ANALYZING",
+        "RETRIEVING_MEMORY",
+        "PLANNING",
+        "SELECTING_AGENTS",
+        "EXECUTING",
+        "TESTING",
+        "VALIDATING",
+        "CORRECTING",
+        "UPDATING_DOCUMENTATION",
+        "CONSOLIDATING",
+        "COMPLETED",
+        "INCOMPLETE",
+        "FAILED",
+        "WAITING_FOR_USER",
+        "CANCELLED"
+      ],
+      "title": "TaskState",
+      "type": "string"
+    }
+  },
+  "$id": "https://starfusion.com.br/orchestrator/protocol/1.0.0/task.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "acceptance_criteria": {
+      "items": {
+        "$ref": "#/$defs/AcceptanceCriterion"
+      },
+      "title": "Acceptance Criteria",
+      "type": "array"
+    },
+    "analysis": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Analysis"
+    },
+    "cancel_requested": {
+      "default": false,
+      "title": "Cancel Requested",
+      "type": "boolean"
+    },
+    "complexity": {
+      "default": "medium",
+      "title": "Complexity",
+      "type": "string"
+    },
+    "constraints": {
+      "$ref": "#/$defs/TaskConstraints"
+    },
+    "created_at": {
+      "title": "Created At",
+      "type": "string"
+    },
+    "documentation_review": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Documentation Review"
+    },
+    "error": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Error"
+    },
+    "id": {
+      "title": "Id",
+      "type": "string"
+    },
+    "iteration": {
+      "default": 0,
+      "title": "Iteration",
+      "type": "integer"
+    },
+    "languages": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Languages",
+      "type": "array"
+    },
+    "last_score": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Last Score"
+    },
+    "plan": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Plan"
+    },
+    "project_path": {
+      "title": "Project Path",
+      "type": "string"
+    },
+    "prompt": {
+      "title": "Prompt",
+      "type": "string"
+    },
+    "requirements": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Requirements",
+      "type": "array"
+    },
+    "risk": {
+      "default": "medium",
+      "title": "Risk",
+      "type": "string"
+    },
+    "status": {
+      "$ref": "#/$defs/TaskState",
+      "default": "RECEIVED"
+    },
+    "task_type": {
+      "default": "implementation",
+      "title": "Task Type",
+      "type": "string"
+    },
+    "updated_at": {
+      "title": "Updated At",
+      "type": "string"
+    }
+  },
+  "required": [
+    "prompt",
+    "project_path"
+  ],
+  "title": "Task",
+  "type": "object",
+  "x-protocol-version": "1.0.0"
+}

@@ -36,6 +36,24 @@ try {
     $skillPath = Get-OrchestratorPath -ProjectPath $tempDir -RelativePath 'skills/orchestrate/SKILL.md'
     Assert-Test -Condition (Test-Path -LiteralPath $skillPath) -Message 'skills/orchestrate/SKILL.md missing'
 
+    # Wrapper already forces non-interactive PowerShell. An explicit public
+    # --non-interactive flag must stay idempotent instead of binding the script
+    # switch twice.
+    $node = Get-Command node -ErrorAction Stop
+    $wrapper = Join-Path $repoRoot 'bin\orchestrator.js'
+    & $node.Source $wrapper verify `
+        --project $tempDir `
+        --non-interactive `
+        --skip-agent-updates `
+        --skip-agent-probes `
+        --skip-global-tools `
+        --skip-tool-init `
+        --skip-cursor
+    $wrapperCode = $LASTEXITCODE
+    Assert-Test -Condition ($wrapperCode -eq 0) -Message (
+        'wrapper verify --non-interactive exited with code {0}' -f $wrapperCode
+    )
+
     Write-Host ('PASS: {0}' -f $TestName) -ForegroundColor Green
     $exitCode = 0
 }

@@ -1,0 +1,43 @@
+{
+  "$id": "https://starfusion.com.br/orchestrator/protocol/1.0.0/diagnostic.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "code": {
+      "title": "Code",
+      "type": "string"
+    },
+    "data": {
+      "additionalProperties": true,
+      "title": "Data",
+      "type": "object"
+    },
+    "message": {
+      "title": "Message",
+      "type": "string"
+    },
+    "severity": {
+      "default": "info",
+      "title": "Severity",
+      "type": "string"
+    },
+    "source": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Source"
+    }
+  },
+  "required": [
+    "code",
+    "message"
+  ],
+  "title": "Diagnostic",
+  "type": "object",
+  "x-protocol-version": "1.0.0"
+}

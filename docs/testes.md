@@ -5,7 +5,7 @@ O repositório tem **duas suítes independentes**, declaradas em
 
 | Script | Comando | Cobre |
 |---|---|---|
-| `npm test` | `powershell -NoProfile -ExecutionPolicy Bypass -File tests/Run-AllTests.ps1` | Instalador, adaptadores, detecção de agentes, hooks, legacy |
+| `npm test` | `powershell -NoProfile -ExecutionPolicy Bypass -File tests/Run-AllTests.ps1` | Instalador, adaptadores, protocolo gerado, detecção de agentes, hooks, legacy |
 | `npm run test:runtime` | `python -m pytest -q runtime/tests` | Runtime Python |
 | `npm run test:all` | os dois em sequência | Tudo |
 
@@ -13,6 +13,13 @@ Nota importante para agentes e automação: a descoberta de testes do próprio
 runtime, aplicada a este repositório, acha `package.json` e propõe `npm test`
 (`testing/discovery.py:63-66`) — ou seja, a suíte PowerShell. A suíte Python
 precisa ser chamada explicitamente.
+
+`Test-Protocol.ps1`, dentro de `npm test`, chama
+`npm --prefix packages/protocol test`. Esse gate compara os artefatos gerados,
+compila TypeScript estrito e valida as mesmas fixtures Task/Event usadas por
+pytest. O teste pytest `test_0486_protocol_contract.py` faz o sentido inverso:
+valida fixtures com Pydantic e falha se os schemas comitados divergirem dos
+modelos canônicos.
 
 ## Suíte do runtime (pytest)
 

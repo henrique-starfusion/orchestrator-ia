@@ -1,0 +1,58 @@
+{
+  "$id": "https://starfusion.com.br/orchestrator/protocol/1.0.0/plan.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "executor": {
+      "title": "Executor",
+      "type": "string"
+    },
+    "fallbacks": {
+      "additionalProperties": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "title": "Fallbacks",
+      "type": "object"
+    },
+    "maximum_iterations": {
+      "default": 3,
+      "title": "Maximum Iterations",
+      "type": "integer"
+    },
+    "planner": {
+      "title": "Planner",
+      "type": "string"
+    },
+    "roles": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "title": "Roles",
+      "type": "object"
+    },
+    "strategy": {
+      "default": "execute_review_repair",
+      "title": "Strategy",
+      "type": "string"
+    },
+    "tester": {
+      "default": "runtime",
+      "title": "Tester",
+      "type": "string"
+    },
+    "validator": {
+      "title": "Validator",
+      "type": "string"
+    }
+  },
+  "required": [
+    "planner",
+    "executor",
+    "validator"
+  ],
+  "title": "Plan",
+  "type": "object",
+  "x-protocol-version": "1.0.0"
+}

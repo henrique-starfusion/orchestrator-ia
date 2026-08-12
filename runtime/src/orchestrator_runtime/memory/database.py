@@ -208,6 +208,32 @@ class MemoryRow(Base):
     created_at = Column(DateTime(timezone=True), default=_utcnow)
 
 
+class SessionRow(Base):
+    """Persisted Engine conversation session (protocol 1.0)."""
+
+    __tablename__ = "sessions"
+
+    id = Column(String(32), primary_key=True)
+    workspace_id = Column(String(64), index=True, nullable=False)
+    title = Column(Text, default="")
+    created_at = Column(String(64), nullable=False)
+    updated_at = Column(String(64), nullable=False)
+    meta_json = Column(Text, default="{}")
+
+
+class MessageRow(Base):
+    """Persisted message ordered by creation within a protocol session."""
+
+    __tablename__ = "messages"
+
+    id = Column(String(32), primary_key=True)
+    session_id = Column(String(32), index=True, nullable=False)
+    role = Column(String(64), nullable=False)
+    content = Column(Text, nullable=False)
+    created_at = Column(String(64), nullable=False)
+    meta_json = Column(Text, default="{}")
+
+
 class AgentPerformanceRow(Base):
     __tablename__ = "agent_performance"
 

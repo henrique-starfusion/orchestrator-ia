@@ -16,7 +16,9 @@ from orchestrator_runtime.memory.database import (
     ArtifactRow,
     DocumentationUpdateRow,
     MemoryRow,
+    MessageRow,
     RoutingDecisionRow,
+    SessionRow,
     StrategyPerformanceRow,
     SubtaskRow,
     TaskEventRow,
@@ -29,6 +31,7 @@ from orchestrator_runtime.memory.database import (
     dumps,
     loads,
 )
+from orchestrator_runtime.protocol.models import Message, Session as ProtocolSession
 from orchestrator_runtime.tasks.models import (
     AcceptanceCriterion,
     TaskConstraints,
@@ -139,6 +142,87 @@ class TaskRepository:
                 select(TaskRow).order_by(TaskRow.created_at.desc()).limit(limit)
             ).all()
             return [self._from_row(r) for r in rows]
+
+    def save_session(self, session: ProtocolSession) -> ProtocolSession:
+        """Create or update a persisted Engine conversation session."""
+        with self.session() as s:
+            row = s.get(SessionRow, session.id)
+            if row is None:
+                row = SessionRow(id=session.id)
+                s.add(row)
+            row.workspace_id = session.workspace_id
+            row.title = session.title
+            row.created_at = session.created_at
+            row.updated_at = session.updated_at
+            row.meta_json = dumps(session.metadata)
+            s.commit()
+        return session
+
+    @staticmethod
+    def _session_from_row(row: SessionRow) -> ProtocolSession:
+        return ProtocolSession(
+            id=row.id,
+            workspace_id=row.workspace_id,
+            title=row.title or "",
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+            metadata=loads(row.meta_json, {}),
+        )
+
+    def get_session(self, session_id: str) -> ProtocolSession | None:
+        with self.session() as s:
+            row = s.get(SessionRow, session_id)
+            return self._session_from_row(row) if row else None
+
+    def list_sessions(
+        self, workspace_id: str, *, limit: int = 50
+    ) -> list[ProtocolSession]:
+        with self.session() as s:
+            rows = s.scalars(
+                select(SessionRow)
+                .where(SessionRow.workspace_id == workspace_id)
+                .order_by(SessionRow.updated_at.desc())
+                .limit(limit)
+            ).all()
+            return [self._session_from_row(row) for row in rows]
+
+    def save_message(self, message: Message) -> Message:
+        """Create or update a persisted message in an existing session."""
+        with self.session() as s:
+            if s.get(SessionRow, message.session_id) is None:
+                raise ValueError(f"session not found: {message.session_id}")
+            row = s.get(MessageRow, message.id)
+            if row is None:
+                row = MessageRow(id=message.id)
+                s.add(row)
+            row.session_id = message.session_id
+            row.role = message.role
+            row.content = message.content
+            row.created_at = message.created_at
+            row.meta_json = dumps(message.metadata)
+            s.commit()
+        return message
+
+    @staticmethod
+    def _message_from_row(row: MessageRow) -> Message:
+        return Message(
+            id=row.id,
+            session_id=row.session_id,
+            role=row.role,
+            content=row.content,
+            created_at=row.created_at,
+            metadata=loads(row.meta_json, {}),
+        )
+
+    def list_messages(self, session_id: str, *, limit: int = 100) -> list[Message]:
+        with self.session() as s:
+            rows = s.scalars(
+                select(MessageRow)
+                .where(MessageRow.session_id == session_id)
+                .order_by(MessageRow.created_at.asc(), MessageRow.id.asc())
+                .limit(limit)
+            ).all()
+            return [self._message_from_row(row) for row in rows]
 
     # 0.4.19 — workspace task queue helpers
     def list_queued(self, project_path: str) -> list[TaskRecord]:

@@ -9,10 +9,9 @@ Windows (`config.py:208-214`).
 
 O schema é declarado com SQLAlchemy em
 `runtime/src/orchestrator_runtime/memory/database.py` e criado por
-`Base.metadata.create_all` na primeira sessão
-(`create_session_factory`, `memory/database.py:216-219`). **Não há ferramenta de
-migração de schema**: alteração de coluna em base já existente não é aplicada
-automaticamente. Registrado em `limitacoes.md`.
+`Base.metadata.create_all` na primeira sessão (`create_session_factory`). Tabela
+aditiva nova é criada em base existente; alteração de coluna existente ainda
+não é aplicada automaticamente. Registrado em `limitacoes.md`.
 
 ## Quem escreve
 
@@ -54,6 +53,37 @@ Escrita por `create` (linha 124), `save` (linha 185) e `transition`
 (linha 235). `save` tem duas guardas: não ressuscita task terminal a partir de
 objeto stale em memória e nunca desfaz `cancel_requested`
 (`tasks/repository.py:192-204`).
+
+### sessions
+
+Uma linha por conversa persistida no Engine. Chave primária: UUID hexadecimal.
+
+| Coluna | Registra |
+|---|---|
+| `id` | Identificador da sessão |
+| `workspace_id` | Workspace dono da conversa, indexado |
+| `title` | Título retomável no cliente |
+| `created_at`, `updated_at` | Timestamps ISO 8601 |
+| `meta_json` | Metadados extensíveis do contrato |
+
+Escrita/leitura por `TaskRepository.save_session`, `get_session` e
+`list_sessions`. O modelo canônico é `protocol.models.Session`.
+
+### messages
+
+Uma linha por mensagem de uma sessão, ordenada por `created_at` e `id`.
+
+| Coluna | Registra |
+|---|---|
+| `id` | Identificador da mensagem |
+| `session_id` | Sessão dona, indexada |
+| `role` | Papel do autor |
+| `content` | Conteúdo integral |
+| `created_at` | Timestamp ISO 8601 |
+| `meta_json` | Metadados extensíveis do contrato |
+
+Escrita/leitura por `TaskRepository.save_message` e `list_messages`. Mensagem
+para sessão ausente é recusada. O modelo canônico é `protocol.models.Message`.
 
 ### task_events
 

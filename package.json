@@ -1,6 +1,6 @@
 {
   "name": "@starfusion/orchestrator",
-  "version": "0.4.85",
+  "version": "0.4.86",
   "description": "Orquestrador IA Multiagente (StarFusion): instalador, runtime e MCP Cursor. Fonte canônica .orchestrator/",
   "license": "MIT",
   "author": "Henrique Rodrigues <StarFusion Consultoria, Tecnologia e Soluções em Informática LTDA.>",
@@ -20,6 +20,7 @@
     "bin/",
     "scripts/",
     "package/",
+    "packages/",
     "runtime/",
     "docs/",
     "VERSION",
@@ -45,7 +46,12 @@
   "scripts": {
     "test": "powershell -NoProfile -ExecutionPolicy Bypass -File tests/Run-AllTests.ps1",
     "test:runtime": "python -m pytest -q runtime/tests",
-    "test:all": "npm test && npm run test:runtime"
+    "test:all": "npm test && npm run test:runtime",
+    "protocol:generate": "npm --prefix packages/protocol run generate",
+    "protocol:test": "npm --prefix packages/protocol test"
   },
+  "workspaces": [
+    "packages/protocol"
+  ],
   "preferGlobal": true
 }

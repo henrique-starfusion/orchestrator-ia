@@ -22,6 +22,10 @@ _FINGERPRINT_FILES = (
     "memory/learnings.py",
     # 0.4.79 — política de execução em dois eixos (teto duro + ocioso)
     "execution/timeouts.py",
+    # 0.4.86 — contrato público e handshake versionado
+    "protocol/version.py",
+    "protocol/models.py",
+    "protocol/registry.py",
 )
 
 # Capabilities estáveis para o cliente IDE checar sem depender só de VERSION.
@@ -143,6 +147,10 @@ FEATURES: tuple[str, ...] = (
     "agent_timeout_two_axis",
     # 0.4.79 — jitter no backoff do retry de lançamento (quebra a sincronia)
     "launch_retry_jitter",
+    # 0.4.86 — Pydantic -> JSON Schema -> TypeScript
+    "canonical_generated_protocol",
+    "protocol_handshake_version",
+    "engine_session_message_persistence",
 )
 
 
