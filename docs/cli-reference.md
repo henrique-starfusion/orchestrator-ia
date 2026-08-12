@@ -55,6 +55,21 @@ orchestrator task artifacts <id>
 
 Opções comuns: `--project`, `--profile`, `--max-iterations`, `--timeout`, `--planner`, `--executor`, `--validator`, `--manager-provider`, `--fake-agents` (CI), `--json`, `--dry-run`.
 
+Desde 0.4.88, `task status` mostra a cadeia de estágios do laço: em texto, uma
+linha por estágio (`posição. estágio: ESTADO`), com `→` no que está executando e
+`(tentativa N)` quando houve retentativa. Quando o pedido casa com um laço, cada
+ETAPA declarada por ele vira uma linha do estágio `execute` e a saída em texto
+mostra o texto da etapa depois do estado. Em JSON, os campos `chain` (lista
+completa, com dependência, relógio, `agent_run_id` e o `payload` de cada etapa) e
+`current_stage`.
+
+Exemplo executável em PowerShell, usando a task mais recente:
+
+```powershell
+$taskId = (orchestrator task list --json | ConvertFrom-Json)[0].id
+orchestrator task status $taskId
+```
+
 No `task list` em texto, o prompt vira preview de uma linha, limitado a 72 caracteres, cortado entre palavras e marcado com `…`. Use `task list --json` para obter o prompt integral. Desde 0.4.7, stdout/stdin/stderr do runtime usam UTF-8 explícito, inclusive em pipes Windows iniciados sob CP1252.
 
 Requer Python 3.11+.

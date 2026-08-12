@@ -38,6 +38,15 @@ class EventType(str, Enum):
     DOCUMENTATION_STARTED = "documentation_started"
     DOCUMENTATION_COMPLETED = "documentation_completed"
     MEMORY_UPDATED = "memory_updated"
+    # 0.4.88 — namespace subtask_*: cada estágio do laço é uma subtarefa
+    # encadeada, e o painel precisa VER qual está executando (Issue #18)
+    SUBTASK_CREATED = "subtask_created"
+    SUBTASK_READY = "subtask_ready"
+    SUBTASK_STARTED = "subtask_started"
+    SUBTASK_COMPLETED = "subtask_completed"
+    SUBTASK_FAILED = "subtask_failed"
+    SUBTASK_SKIPPED = "subtask_skipped"
+    SUBTASK_CANCELLED = "subtask_cancelled"
     TASK_COMPLETED = "task_completed"
     TASK_FAILED = "task_failed"
     TASK_INCOMPLETE = "task_incomplete"

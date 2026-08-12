@@ -303,21 +303,52 @@ Escrita por `save_documentation_update` (linha 459), chamada em
 
 ### subtasks
 
-Uma linha por subtarefa do fan-out.
+Duas coisas diferentes moram aqui, distinguidas pela coluna `stage`:
+
+1. **Cadeia do laço** (`stage` preenchido, 0.4.88): decomposição VERTICAL, uma
+   linha por estágio do roteiro, sequencial.
+2. **Fan-out** (`stage` nulo, 0.4.61): decomposição HORIZONTAL, uma linha por
+   subtarefa paralela em worktree.
 
 | Coluna | Registra |
 |---|---|
 | `task_id` | Task-mãe |
-| `role` | Sempre `executor` (`tasks/service.py:2746`) |
-| `description` | Título da subtarefa |
-| `status` | `merged`, `conflict`, `empty` ou `failed` |
-| `payload_json` | Escopo, arquivos, erro e caminho do patch |
+| `role` | `analyzer`, `planner`, `executor`, `tester`, `validator`, `documenter` (cadeia) ou sempre `executor` (fan-out) |
+| `description` | Estágio do laço, com o roteiro escolhido, ou título da subtarefa de fan-out |
+| `status` | Cadeia: `PENDING`, `READY`, `RUNNING`, `DONE`, `FAILED`, `CANCELLED`, `SKIPPED`. Fan-out: `merged`, `conflict`, `empty`, `failed` |
+| `payload_json` | Estágio, laço, etapas do laço e erro (cadeia); escopo, arquivos, erro e patch (fan-out) |
+| `stage` | Estágio do laço; **nulo** identifica a linha de fan-out |
+| `position` | Ordem na cadeia |
+| `depends_on` | `id` da última linha do ESTÁGIO anterior — `READY` exige que ela esteja em `DONE`. Etapas irmãs do mesmo estágio compartilham a dependência: nenhuma depende da outra |
+| `attempt`, `replaces_id` | Número da tentativa e a subtarefa que ela substitui: retentativa cria linha NOVA, a que falhou fica intacta |
+| `started_at`, `finished_at` | Relógio do estágio |
+| `agent_run_id` | O `AgentRun` que executou o estágio (um por subtarefa) |
 
-Escrita por `add_subtask` (linha 360) através de `_record_subtask`
-(`tasks/service.py:2740`). **Só recebe linha quando o fan-out roda**, isto é,
-com `allow_parallel_workspace_writes: true`. O comentário no repositório
-registra que a tabela existia desde o primeiro schema e nunca recebeu uma linha
-até a 0.4.61 (`tasks/repository.py:356-359`).
+Cadeia escrita por `create_chain`, `advance_chain`, `begin_agent_runs`,
+`fail_running_subtask` e `close_chain` (`attach_agent_run` permanece como
+compatibilidade sem compartilhar IDs); o avanço acontece dentro de
+`TaskRepository.transition`, o único funil por onde todo estágio passa. Lida por
+`TaskService.status` (`chain` e `current_stage`) e por
+`orchestrator task status`. Fan-out escrito por `add_subtask` através de
+`_record_subtask`, **só quando `allow_parallel_workspace_writes: true`**.
+
+Com laço escolhido, as ETAPAS declaradas por ele (`LoopSpec.stages`) viram uma
+linha cada, dentro do estágio `execute` que as cumpre — o texto da etapa fica na
+`description` e em `payload.loop_step_text`. As irmãs de um mesmo estágio abrem e
+fecham juntas, mas cada uma recebe `agent_run_id` PRÓPRIO antes de entrar em
+`RUNNING`; o paralelismo por escopo não compartilha identidade de execução.
+`analyze`, `test` e `document` também abrem `AgentRun`: `agent=runtime` e
+`command_json` identifica, respectivamente, `planning.analyzer`,
+`testing.runner` e `documentation.updater`. Em `plan`, `execute` e `validate`, o
+run lógico nasce com o dispatcher interno e `begin_agent_runs` registra o CLI
+real antes de executá-lo.
+
+Invariantes: toda subtarefa `RUNNING` tem exatamente um `agent_run_id`; duas
+subtarefas `RUNNING` nunca compartilham esse ID; e a task não chega a estado
+terminal com nenhuma subtarefa em `RUNNING`. O fechamento roda ANTES da gravação
+do estado terminal, dentro de
+`transition`: é a condição da transição, não um efeito colateral depois dela — se
+`close_chain` falha, a task continua viva e a cadeia continua coerente.
 
 ## Resumo: quem escreve e quem lê
 
@@ -336,7 +367,7 @@ até a 0.4.61 (`tasks/repository.py:356-359`).
 | `agent_performance` | Cada invocação de CLI | **Ninguém** |
 | `strategy_performance` | Fim de task com estratégia | **Ninguém** |
 | `documentation_updates` | Gate documental | **Ninguém** |
-| `subtasks` | **Só com fan-out ligado** | `list_subtasks`, sem chamador no serviço |
+| `subtasks` | Cadeia: toda task, um estágio por linha. Fan-out: só com `allow_parallel_workspace_writes` | `list_chain` em `task status` (cadeia); `list_subtasks` (fan-out) |
 
 Tabelas escritas e nunca lidas são material de auditoria: quem investiga uma
 execução consulta direto o SQLite. Isso é registro, não defeito — mas é bom

@@ -180,3 +180,91 @@ def assert_transition(current: TaskState, new: TaskState) -> None:
 
 def can_resume(state: TaskState) -> bool:
     return state not in TERMINAL_STATES
+
+
+# ---------------------------------------------------------------------------
+# 0.4.88 (Issue #18) — máquina de estados da SUBTAREFA.
+#
+# Deliberadamente pequena: a subtarefa NÃO herda os 17 estados da task. Ela é um
+# estágio do laço — nasce, fica pronta quando a anterior terminou, roda uma vez e
+# fecha. Retentativa não reabre a que falhou: cria uma subtarefa NOVA, e por isso
+# não existe aresta saindo de estado terminal.
+# ---------------------------------------------------------------------------
+class SubtaskState(str, Enum):
+    PENDING = "PENDING"
+    READY = "READY"
+    RUNNING = "RUNNING"
+    DONE = "DONE"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+    SKIPPED = "SKIPPED"
+
+
+SUBTASK_TERMINAL_STATES = {
+    SubtaskState.DONE,
+    SubtaskState.FAILED,
+    SubtaskState.CANCELLED,
+    SubtaskState.SKIPPED,
+}
+
+ALLOWED_SUBTASK_TRANSITIONS: dict[SubtaskState, set[SubtaskState]] = {
+    SubtaskState.PENDING: {
+        SubtaskState.READY,
+        # estágio não aplicável a este laço / não alcançado por uma task que
+        # fechou COMPLETED antes de chegar nele
+        SubtaskState.SKIPPED,
+        SubtaskState.CANCELLED,
+    },
+    SubtaskState.READY: {
+        SubtaskState.RUNNING,
+        SubtaskState.SKIPPED,
+        SubtaskState.CANCELLED,
+    },
+    SubtaskState.RUNNING: {
+        SubtaskState.DONE,
+        SubtaskState.FAILED,
+        SubtaskState.CANCELLED,
+    },
+    SubtaskState.DONE: set(),
+    SubtaskState.FAILED: set(),
+    SubtaskState.CANCELLED: set(),
+    SubtaskState.SKIPPED: set(),
+}
+
+
+def assert_subtask_transition(current: SubtaskState, new: SubtaskState) -> None:
+    if current == new:
+        return
+    if new not in ALLOWED_SUBTASK_TRANSITIONS.get(current, set()):
+        raise InvalidTransitionError(
+            f"Transição inválida de subtarefa: {current.value} -> {new.value}"
+        )
+
+
+# Estágio do laço correspondente a cada estado da task. Vários estados caem no
+# MESMO estágio (RETRIEVING_MEMORY ainda é "analisar"), então só os estados de
+# ENTRADA abrem/reabrem a subtarefa — ver `STAGE_ENTRY_STATES`.
+STAGE_BY_TASK_STATE: dict[TaskState, str] = {
+    TaskState.ANALYZING: "analyze",
+    TaskState.RETRIEVING_MEMORY: "analyze",
+    TaskState.PLANNING: "plan",
+    TaskState.SELECTING_AGENTS: "plan",
+    TaskState.EXECUTING: "execute",
+    TaskState.CORRECTING: "execute",
+    TaskState.TESTING: "test",
+    TaskState.VALIDATING: "validate",
+    TaskState.UPDATING_DOCUMENTATION: "document",
+}
+
+# Entrar de novo em EXECUTING depois de CORRECTING é uma NOVA tentativa do
+# estágio — subtarefa nova, histórico da anterior preservado.
+STAGE_ENTRY_STATES: frozenset[TaskState] = frozenset(
+    {
+        TaskState.ANALYZING,
+        TaskState.PLANNING,
+        TaskState.EXECUTING,
+        TaskState.TESTING,
+        TaskState.VALIDATING,
+        TaskState.UPDATING_DOCUMENTATION,
+    }
+)

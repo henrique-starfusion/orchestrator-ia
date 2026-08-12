@@ -26,6 +26,14 @@ SQLAlchemy e as entidades novas ficam em `protocol/models.py`.
 atualizado no mesmo ponto comum que persiste a transição. O acesso passa por
 `TaskRepository`; `Base.metadata.create_all` cria as tabelas aditivas.
 
+`Subtask` carrega a cadeia de estágios do laço (0.4.88): `stage`, `position`,
+`depends_on`, `attempt`, `replaces_id`, `started_at`, `finished_at` e
+`agent_run_id`. Campos aditivos e opcionais — `stage` nulo continua descrevendo
+a subtarefa de fan-out. `EventType` ganhou o namespace `subtask_*`
+(`subtask_created`, `subtask_ready`, `subtask_started`, `subtask_completed`,
+`subtask_failed`, `subtask_skipped`, `subtask_cancelled`); nenhum tipo foi
+removido ou renomeado, então a versão de protocolo segue `1.0.0`.
+
 `RuntimeEvent` inclui `id`, `sequence`, `workspace_id`, `session_id`, `run_id`,
 `task_id` e `agent_run_id`. Campos aditivos aceitam `null`; a persistência
 resolve workspace/run da task, atribui `sequence` sem buraco por workspace e
@@ -55,13 +63,13 @@ tipos TypeScript gerados.
 
 ## Versionamento e handshake
 
-O pacote/runtime está em 0.4.87. O protocolo tem versão independente `1.0.0`,
+O pacote/runtime está em 0.4.88. O protocolo tem versão independente `1.0.0`,
 definida em `protocol/version.py`. `OrchestratorMcpTools.handshake()` devolve:
 
 ```json
 {
   "protocol_version": "1.0.0",
-  "runtime_version": "0.4.87",
+  "runtime_version": "0.4.88",
   "code_fingerprint": "<fingerprint carregado>",
   "capabilities": ["events", "mcp", "messages", "runs", "sessions", "tasks"]
 }

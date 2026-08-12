@@ -1018,6 +1018,13 @@ class TaskService:
         degradacoes = self.degradations(task.id)
         if degradacoes:
             out["degradations"] = degradacoes
+        # 0.4.88 — a cadeia de estágios: qual já fechou, qual está executando e
+        # o que falta. Sem isto o painel mostra uma linha trocando de rótulo.
+        chain = self.repo.list_chain(task.id)
+        if chain:
+            out["chain"] = chain
+            em_execucao = [s for s in chain if s["status"] == "RUNNING"]
+            out["current_stage"] = em_execucao[0]["stage"] if em_execucao else None
         return out
 
     def follow_events(
@@ -2133,6 +2140,12 @@ class TaskService:
         merged_analysis["caller"] = self.caller
         task.analysis = merged_analysis
         self.repo.save(task)
+
+        # 0.4.88 (Issue #18) — a cadeia nasce do laço escolhido por
+        # `detect_loop`, que só é conhecido depois da análise. A partir daqui
+        # cada estágio é uma subtarefa própria e o avanço acontece sozinho no
+        # funil de `repo.transition`.
+        self._create_chain(task, merged_analysis.get("loop"))
 
         task = self._ensure_runnable(task)
         self.repo.transition(task, TaskState.RETRIEVING_MEMORY, reason="memory lookup")
@@ -3320,6 +3333,22 @@ class TaskService:
             "só com o seu trecho e o trabalho alheio fica intacto na árvore."
         )
 
+    def _create_chain(self, task: TaskRecord, loop_id: str | None) -> None:
+        """Cadeia de subtarefas do laço; o estágio corrente já abre RUNNING.
+
+        Escrituração nunca derruba execução: a cadeia é o que o painel MOSTRA,
+        não o que a task ENTREGA.
+        """
+        from orchestrator_runtime.planning.chain import chain_stages
+        from orchestrator_runtime.planning.loops import get_loop
+
+        try:
+            stages = [spec.as_row() for spec in chain_stages(get_loop(loop_id))]
+            self.repo.create_chain(task.id, stages, loop=loop_id)
+            self.repo.advance_chain(task.id, task.status)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("cadeia de subtarefas não criada em %s: %s", task.id, exc)
+
     def _loop_block(self, task: TaskRecord) -> str:
         """Roteiro do loop escolhido — o que faz o agente seguir etapas."""
         from orchestrator_runtime.planning.loops import get_loop
@@ -3891,6 +3920,13 @@ class TaskService:
             "summary": summary,
         }
         self._ctx(task).run_ctx["last_validation"] = last_validation
+        # 0.4.88 — o estágio em execução falhou de verdade: fecha FAILED e a
+        # próxima tentativa nasce como subtarefa NOVA, com o histórico desta
+        # preservado (Issue #18).
+        try:
+            self.repo.fail_running_subtask(task.id, error=f"{issue_id}: {description}")
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("cadeia não registrou falha de estágio em %s: %s", task.id, exc)
         decision = await self.manager.evaluate_iteration(
             task, last_validation, task.iteration
         )
@@ -4728,28 +4764,52 @@ class TaskService:
                 cwd=str(self.config.project_path),
                 timeout_s=timeout_s,
             )
+            # A cadeia já abriu UM AgentRun lógico por subtarefa, atomicamente
+            # antes de RUNNING. O CLI assume cada linha sem colapsar irmãs
+            # paralelas no mesmo id. Task legada sem cadeia conserva run avulso.
+            started_at = datetime.now(timezone.utc).isoformat()
+            agent_run_ids = self.repo.begin_agent_runs(
+                task.id,
+                role=role,
+                agent=agent_id,
+                model=model,
+                command_json=dumps([]),
+                cwd=str(self.config.project_path),
+                started_at=started_at,
+            )
+            if not agent_run_ids:
+                agent_run_ids = [
+                    self.repo.add_agent_run(
+                        task_id=task.id,
+                        role=role,
+                        agent=agent_id,
+                        model=model,
+                        command_json=dumps([]),
+                        cwd=str(self.config.project_path),
+                        started_at=started_at,
+                        status="running",
+                    )
+                ]
             result = await adapter.run(request)
             result = await self._maybe_repair_and_retry(
                 adapter, request, result, task=task, role=role, agent_id=agent_id
             )
             result = self._enrich_changed_files(result, task)
             last_result = result
-            self.repo.add_agent_run(
-                task_id=task.id,
-                role=role,
-                agent=agent_id,
-                model=model,
-                command_json=dumps(result.command),
-                cwd=result.cwd,
-                started_at=result.started_at,
-                finished_at=result.finished_at,
-                exit_code=result.exit_code,
-                timed_out=1 if result.timed_out else 0,
-                stdout=result.stdout[-20000:],
-                stderr=result.stderr[-20000:],
-                status=result.status,
-                changed_files_json=dumps(result.changed_files),
-            )
+            for agent_run_id in agent_run_ids:
+                self.repo.finish_agent_run(
+                    agent_run_id,
+                    command_json=dumps(result.command),
+                    cwd=result.cwd,
+                    started_at=result.started_at,
+                    finished_at=result.finished_at,
+                    exit_code=result.exit_code,
+                    timed_out=1 if result.timed_out else 0,
+                    stdout=result.stdout[-20000:],
+                    stderr=result.stderr[-20000:],
+                    status=result.status,
+                    changed_files_json=dumps(result.changed_files),
+                )
             out_path = art_dir / f"{role}-{agent_id}.txt"
             out_path.write_text(
                 result.stdout + "\n" + result.stderr, encoding="utf-8"

@@ -95,6 +95,14 @@ class TaskIterationRow(Base):
 
 
 class SubtaskRow(Base):
+    """Estágio do laço como subtarefa encadeada (0.4.88, Issue #18).
+
+    As colunas de cadeia entram NULLABLE de propósito: o runtime em execução
+    carrega o modelo antigo em memória e continua inserindo sem elas até o
+    processo reiniciar. Linha sem `stage` é subtarefa de fan-out (0.4.61), que
+    não pertence a cadeia nenhuma.
+    """
+
     __tablename__ = "subtasks"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -103,6 +111,14 @@ class SubtaskRow(Base):
     description = Column(Text, nullable=False)
     status = Column(String(64), default="pending")
     payload_json = Column(Text, default="{}")
+    stage = Column(String(64), index=True, nullable=True)
+    position = Column(Integer, nullable=True)
+    depends_on = Column(Integer, nullable=True)
+    attempt = Column(Integer, nullable=True)
+    replaces_id = Column(Integer, nullable=True)
+    started_at = Column(String(64), nullable=True)
+    finished_at = Column(String(64), nullable=True)
+    agent_run_id = Column(Integer, nullable=True)
 
 
 class AgentRunRow(Base):

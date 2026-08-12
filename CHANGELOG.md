@@ -2,6 +2,81 @@
 
 ## Unreleased
 
+## 0.4.88 - 2026-08-12
+
+### Added
+
+- **Issue #18 / F3b do épico #13 — o estágio do laço virou subtarefa
+  encadeada.** O roteiro escolhido por `detect_loop` cria uma cadeia em
+  `subtasks`: uma linha por estágio (`analyze`, `plan`, `execute`, `test`,
+  `validate`, `document`), com ordem, dependência, tentativa, relógio próprio e
+  referência ao `AgentRun` que a executou
+- Máquina de estados PRÓPRIA da subtarefa, deliberadamente pequena e sem herdar
+  os 17 estados da task: `PENDING → READY → RUNNING → DONE | FAILED |
+  CANCELLED`, mais `PENDING → SKIPPED` para estágio não aplicável
+- **As ETAPAS DECLARADAS pelo laço (`LoopSpec.stages`) viram subtarefas de
+  verdade** — uma linha por etapa do roteiro, dentro do estágio `execute` que as
+  cumpre, com o texto da etapa na `description` e em `payload.loop_step_text`.
+  Antes o roteiro ficava só num campo do payload e a cadeia mostrava um
+  "Executar a implementação" genérico, escondendo o que o laço prometeu
+- `orchestrator task status <id>` mostra a cadeia (`--text` lista o estágio em
+  execução com `→` e o texto da etapa do laço; o JSON traz `chain` e
+  `current_stage`)
+- `TaskRepository.finish_agent_run` fecha cada linha de `agent_runs` aberta
+  atomicamente antes de a subtarefa entrar em `RUNNING`
+- Eventos `subtask_created`, `subtask_ready`, `subtask_started`,
+  `subtask_completed`, `subtask_failed`, `subtask_skipped` e
+  `subtask_cancelled`, todos com os campos da F3 (sequence, workspace_id,
+  run_id, agent_run_id)
+
+### Changed
+
+- `READY` só acontece com a subtarefa anterior em `DONE`; dependência em
+  qualquer outro estado levanta `SubtaskChainError` em vez de abrir o estágio
+- Retentativa NÃO reabre a subtarefa que falhou: nasce uma linha nova com
+  `attempt + 1` e `replaces_id`, preservando o histórico e o erro da anterior.
+  Vale para a correção de iteração, para o fallback de modelo e para o validator
+  alternativo — cada tentativa referencia UM `AgentRun`
+- Invariante garantida no próprio funil de `transition`, e ANTES da gravação do
+  estado terminal: `close_chain` é a CONDIÇÃO da transição, não um efeito
+  colateral depois dela — se o fechamento falha, a task não vira terminal.
+  Task não chega a estado terminal com nenhuma subtarefa em `RUNNING`. Fechamento por `COMPLETED` marca
+  o que não foi alcançado como `SKIPPED`; os demais desfechos, como `CANCELLED`
+- `_open_group` abre um `AgentRun` exclusivo por subtarefa **antes** de `RUNNING`;
+  `begin_agent_runs` troca a identidade lógica pela do CLI real e finaliza cada
+  run separadamente. Enquanto o agente executava, o estágio aparecia sem
+  `agent_run_id`; nas irmãs paralelas, um único ID era compartilhado
+- `list_recent_agent_runs` (circuit breaker do bug-070) só considera runs
+  FECHADOS: linha ainda aberta, ou órfã de um runtime morto, não é veredito
+  sobre a saúde do agente
+- Estágios internos (`analyze`, `test`, `document`) também registram `AgentRun`,
+  com `agent=runtime` e o módulo responsável em `command_json`; não existe
+  exceção à invariante de `RUNNING`
+- Estágio com várias etapas do laço abre e fecha INTEIRO, mantendo paralelismo
+  por escopo, mas cada irmã referencia `AgentRun` próprio. A dependência é de
+  estágio, nunca de irmã para irmã
+- Modelo de protocolo `Subtask` ganha `stage`, `position`, `depends_on`,
+  `attempt`, `replaces_id`, `started_at`, `finished_at` e `agent_run_id`; JSON
+  Schema e TypeScript regenerados sem mudar a versão de protocolo 1.0.0
+- Decomposição HORIZONTAL (fan-out por arquivo, 0.4.61) continua na mesma tabela
+  e fora da cadeia: linha sem `stage` não é estágio de laço
+
+### Migration
+
+- `0.4.87-to-0.4.88.ps1` (helper `subtask_chain_0488.py`) adiciona as colunas de
+  cadeia como NULLABLE, para que um runtime antigo ainda no ar siga inserindo em
+  `subtasks` sem `IntegrityError`; o downgrade reconstrói a forma legada e
+  recusa a volta quando já existe cadeia gravada
+
+### Tests
+
+- 35 regressões cobrem cadeia a partir do laço, etapas do laço como subtarefas
+  (em todos os laços instalados), guarda de `READY`, um `AgentRun` por subtarefa
+  desde o lançamento do agente, retentativa com histórico preservado, invariante
+  do terminal (inclusive com o fechamento falhando), `SKIPPED` por estágio não
+  alcançado, eventos `subtask_*` com os campos da F3, saída de `task status`
+  (JSON e texto) e round-trip da migration
+
 ## 0.4.87 - 2026-08-12
 
 ### Added

@@ -292,6 +292,19 @@ def task_status(
                 f"| sinal há {live.get('signal_age_s')}s "
                 f"| pid={live.get('pid')} {vivo}"
             )
+        # 0.4.88 — a cadeia de estágios (Issue #18): o que fechou, o que roda
+        # agora e o que falta. O `--json` já traz a lista completa em `chain`.
+        for etapa in data.get("chain") or []:
+            marca = "→" if etapa["status"] == "RUNNING" else " "
+            tentativa = f" (tentativa {etapa['attempt']})" if etapa["attempt"] > 1 else ""
+            payload = etapa.get("payload") or {}
+            # Etapa declarada pelo laço: o roteiro é o que dá sentido à linha.
+            passo = payload.get("loop_step_text")
+            rotulo = f" — {str(passo).splitlines()[0][:70]}" if passo else ""
+            typer.echo(
+                f"{marca} {etapa['position']}. {etapa['stage']}: "
+                f"{etapa['status']}{tentativa}{rotulo}"
+            )
         if data.get("action_required"):
             typer.echo(f"[ACAO] {data['action_required']}")
 

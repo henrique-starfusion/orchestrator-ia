@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from orchestrator_runtime.errors import SubtaskChainError
 from orchestrator_runtime.events import (
     EventType,
     RuntimeEvent,
@@ -42,7 +44,18 @@ from orchestrator_runtime.tasks.models import (
     TaskConstraints,
     TaskRecord,
 )
-from orchestrator_runtime.tasks.state_machine import TaskState, TERMINAL_STATES, assert_transition
+from orchestrator_runtime.tasks.state_machine import (
+    STAGE_BY_TASK_STATE,
+    STAGE_ENTRY_STATES,
+    SUBTASK_TERMINAL_STATES,
+    SubtaskState,
+    TaskState,
+    TERMINAL_STATES,
+    assert_subtask_transition,
+    assert_transition,
+)
+
+_log = logging.getLogger(__name__)
 
 
 class TaskRepository:
@@ -434,6 +447,14 @@ class TaskRepository:
             return task  # idempotent: same-state is a no-op, no event emitted
         assert_transition(task.status, new_state)
         previous = task.status
+        # 0.4.88 — a INVARIANTE do terminal é fechada ANTES de a task virar
+        # terminal: se `close_chain` falhar, a transição não acontece e a task
+        # segue viva. Fechar depois de gravar deixava a janela em que a task já
+        # estava terminal com subtarefa RUNNING — exatamente o que a invariante
+        # proíbe. `close_chain` é idempotente (linha já terminal é pulada), então
+        # um cancelamento concorrente que fechou a cadeia primeiro não quebra.
+        if new_state in TERMINAL_STATES:
+            self.close_chain(task.id, final_state=new_state)
         task.status = new_state
         if error:
             task.error = error
@@ -465,8 +486,23 @@ class TaskRepository:
                 },
             )
         )
+        # 0.4.88 — a cadeia de subtarefas anda no MESMO funil da transição: é o
+        # único ponto por onde todo estágio passa, inclusive cancelamento e
+        # falha. Erro de escrituração da cadeia não derruba a task (ela é
+        # observabilidade), mas o FECHAMENTO no terminal, sim — e ele já rodou
+        # ANTES da gravação, acima.
         if task.status in TERMINAL_STATES:
             self.prune_terminal_heartbeats(task.id)
+        else:
+            try:
+                self.advance_chain(task.id, new_state)
+            except Exception as exc:  # noqa: BLE001
+                _log.warning(
+                    "chain advance falhou em %s -> %s: %s",
+                    task.id,
+                    new_state.value,
+                    exc,
+                )
         return task
 
     @staticmethod
@@ -690,9 +726,23 @@ class TaskRepository:
         evt = self.last_event(task_id, exclude_types=exclude_types)
         return None if evt is None else str(evt["timestamp"])
 
-    def add_agent_run(self, **kwargs: Any) -> None:
+    def add_agent_run(self, **kwargs: Any) -> int:
+        """Grava o run e devolve o id — a subtarefa RUNNING referencia ele."""
         with self.session() as s:
-            s.add(AgentRunRow(**kwargs))
+            row = AgentRunRow(**kwargs)
+            s.add(row)
+            s.commit()
+            return int(row.id)
+
+    # 0.4.88 — o AgentRun nasce ANTES do agente rodar, para a subtarefa RUNNING
+    # já apontar quem a executa. Só o desfecho entra aqui, no fim.
+    def finish_agent_run(self, row_id: int, **fields: Any) -> None:
+        with self.session() as s:
+            row = s.get(AgentRunRow, int(row_id))
+            if row is None:
+                return
+            for name, value in fields.items():
+                setattr(row, name, value)
             s.commit()
 
     # bug-119 — registro DURAVEL do CLI lancado. `agent_runs` so existe depois
@@ -783,11 +833,16 @@ class TaskRepository:
 
     def list_recent_agent_runs(self, agent: str, limit: int = 5) -> list[dict[str, Any]]:
         """Runs mais recentes de um agente (qualquer task) — circuit breaker
-        do bug-070: binário vivo + serviço morto (opencode ~8s server error)."""
+        do bug-070: binário vivo + serviço morto (opencode ~8s server error).
+
+        Só runs FECHADOS: desde a 0.4.88 a linha nasce quando o agente é lançado,
+        e uma linha ainda aberta (ou órfã de um runtime morto) não é veredito
+        sobre a saúde do agente."""
         with self.session() as s:
             rows = s.scalars(
                 select(AgentRunRow)
                 .where(AgentRunRow.agent == agent)
+                .where(AgentRunRow.finished_at.isnot(None))
                 .order_by(AgentRunRow.id.desc())
                 .limit(limit)
             ).all()
@@ -843,6 +898,660 @@ class TaskRepository:
                 }
                 for r in rows
             ]
+
+    # -----------------------------------------------------------------
+    # 0.4.88 (Issue #18) — cadeia de subtarefas: cada estágio do laço é uma
+    # subtarefa própria, encadeada pela dependência. Antes disto o estágio era
+    # só um ESTADO da linha da task: quem olhava o painel via uma linha
+    # trocando de rótulo, sem saber o que fechou nem o que falta.
+    # -----------------------------------------------------------------
+    _SUBTASK_EVENTS: dict[SubtaskState, EventType] = {
+        SubtaskState.PENDING: EventType.SUBTASK_CREATED,
+        SubtaskState.READY: EventType.SUBTASK_READY,
+        SubtaskState.RUNNING: EventType.SUBTASK_STARTED,
+        SubtaskState.DONE: EventType.SUBTASK_COMPLETED,
+        SubtaskState.FAILED: EventType.SUBTASK_FAILED,
+        SubtaskState.SKIPPED: EventType.SUBTASK_SKIPPED,
+        SubtaskState.CANCELLED: EventType.SUBTASK_CANCELLED,
+    }
+
+    @staticmethod
+    def _subtask_from_row(row: SubtaskRow) -> dict[str, Any]:
+        return {
+            "id": int(row.id),
+            "task_id": row.task_id,
+            "stage": row.stage,
+            "role": row.role,
+            "description": row.description,
+            "status": row.status,
+            "position": None if row.position is None else int(row.position),
+            "depends_on": None if row.depends_on is None else int(row.depends_on),
+            "attempt": int(row.attempt or 1),
+            "replaces_id": None if row.replaces_id is None else int(row.replaces_id),
+            "started_at": row.started_at,
+            "finished_at": row.finished_at,
+            "agent_run_id": (
+                None if row.agent_run_id is None else int(row.agent_run_id)
+            ),
+            "payload": loads(row.payload_json, {}),
+        }
+
+    @staticmethod
+    def _chain_rows(s: Session, task_id: str) -> list[SubtaskRow]:
+        return list(
+            s.scalars(
+                select(SubtaskRow)
+                .where(SubtaskRow.task_id == task_id)
+                .where(SubtaskRow.stage.isnot(None))
+                .order_by(SubtaskRow.position.asc(), SubtaskRow.id.asc())
+            ).all()
+        )
+
+    @staticmethod
+    def _set_subtask_state(
+        row: SubtaskRow, new: SubtaskState, *, when: str, error: str | None = None
+    ) -> None:
+        assert_subtask_transition(SubtaskState(row.status), new)
+        row.status = new.value
+        if new is SubtaskState.RUNNING and not row.started_at:
+            row.started_at = when
+        if new in SUBTASK_TERMINAL_STATES and not row.finished_at:
+            row.finished_at = when
+        if error:
+            payload = loads(row.payload_json, {}) or {}
+            payload["error"] = str(error)[:500]
+            row.payload_json = dumps(payload)
+
+    def _emit_subtask_events(
+        self, entries: list[tuple[dict[str, Any], SubtaskState]]
+    ) -> None:
+        """Eventos SÓ depois do commit: `add_event` abre a própria transação."""
+        for snapshot, state in entries:
+            event_type = self._SUBTASK_EVENTS.get(state)
+            if event_type is None:
+                continue
+            run_id = snapshot.get("agent_run_id")
+            self.add_event(
+                RuntimeEvent(
+                    task_id=snapshot["task_id"],
+                    type=event_type,
+                    role=snapshot.get("role"),
+                    agent_run_id=None if run_id is None else str(run_id),
+                    data={
+                        "subtask_id": snapshot["id"],
+                        "stage": snapshot["stage"],
+                        "position": snapshot["position"],
+                        "depends_on": snapshot["depends_on"],
+                        "attempt": snapshot["attempt"],
+                        "status": snapshot["status"],
+                        "summary": f"subtarefa {snapshot['stage']}: {state.value}",
+                    },
+                )
+            )
+
+    def create_chain(
+        self,
+        task_id: str,
+        stages: list[dict[str, Any]],
+        *,
+        loop: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Cria a cadeia do laço. Idempotente: cadeia existente é devolvida."""
+        with self.session() as s:
+            existing = self._chain_rows(s, task_id)
+            if existing:
+                return [self._subtask_from_row(r) for r in existing]
+            # A dependência é de ESTÁGIO, não de linha: as etapas do laço que
+            # dividem o mesmo estágio são irmãs (andam juntas) e todas dependem
+            # da última linha do estágio anterior. Encadear irmã em irmã travaria
+            # a segunda em PENDING, porque READY exige a dependência em DONE.
+            previous_stage_last: int | None = None
+            current_stage: str | None = None
+            stage_ids: list[int] = []
+            created: list[dict[str, Any]] = []
+            for position, spec in enumerate(stages, start=1):
+                stage_name = str(spec["stage"])
+                if stage_name != current_stage:
+                    if stage_ids:
+                        previous_stage_last = stage_ids[-1]
+                    current_stage = stage_name
+                    stage_ids = []
+                payload = dict(spec.get("payload") or {})
+                if loop and "loop" not in payload:
+                    payload["loop"] = loop
+                row = SubtaskRow(
+                    task_id=task_id,
+                    role=str(spec["role"]),
+                    description=str(spec["description"]),
+                    status=SubtaskState.PENDING.value,
+                    payload_json=dumps(payload),
+                    stage=stage_name,
+                    position=position,
+                    depends_on=previous_stage_last,
+                    attempt=1,
+                )
+                s.add(row)
+                s.flush()
+                stage_ids.append(int(row.id))
+                created.append(self._subtask_from_row(row))
+            s.commit()
+        for snapshot in created:
+            self.add_event(
+                RuntimeEvent(
+                    task_id=task_id,
+                    type=EventType.SUBTASK_CREATED,
+                    role=snapshot["role"],
+                    data={
+                        "subtask_id": snapshot["id"],
+                        "stage": snapshot["stage"],
+                        "position": snapshot["position"],
+                        "depends_on": snapshot["depends_on"],
+                        "loop": loop,
+                        "summary": (
+                            f"subtarefa {snapshot['stage']} criada "
+                            f"({snapshot['position']}/{len(created)})"
+                        ),
+                    },
+                )
+            )
+        return created
+
+    def list_chain(self, task_id: str) -> list[dict[str, Any]]:
+        with self.session() as s:
+            return [self._subtask_from_row(r) for r in self._chain_rows(s, task_id)]
+
+    def get_subtask(self, subtask_id: int) -> dict[str, Any] | None:
+        with self.session() as s:
+            row = s.get(SubtaskRow, int(subtask_id))
+            return None if row is None else self._subtask_from_row(row)
+
+    def running_subtasks(self, task_id: str) -> list[dict[str, Any]]:
+        with self.session() as s:
+            return [
+                self._subtask_from_row(r)
+                for r in self._chain_rows(s, task_id)
+                if r.status == SubtaskState.RUNNING.value
+            ]
+
+    @staticmethod
+    def _previous_stage_row(
+        s: Session, rows: list[SubtaskRow], row: SubtaskRow
+    ) -> SubtaskRow | None:
+        """Última linha do ESTÁGIO imediatamente anterior na cadeia.
+
+        Anterior por estágio, não por posição: as etapas do laço que dividem o
+        mesmo estágio são irmãs e nenhuma delas depende da outra.
+        """
+        earlier = [
+            other
+            for other in rows
+            if other.position is not None
+            and row.position is not None
+            and int(other.position) < int(row.position)
+            and other.stage != row.stage
+        ]
+        if not earlier:
+            return None
+        previous_position = max(int(other.position) for other in earlier)
+        previous_stage = next(
+            other.stage
+            for other in earlier
+            if int(other.position) == previous_position
+        )
+        candidates = [other for other in earlier if other.stage == previous_stage]
+        return max(candidates, key=lambda other: int(other.id))
+
+    @staticmethod
+    def _current_group(rows: list[SubtaskRow], stage: str) -> list[SubtaskRow]:
+        """Tentativa mais recente do estágio — todas as irmãs, em ordem."""
+        do_estagio = [r for r in rows if r.stage == stage]
+        if not do_estagio:
+            return []
+        ultima = max(int(r.attempt or 1) for r in do_estagio)
+        grupo = [r for r in do_estagio if int(r.attempt or 1) == ultima]
+        grupo.sort(key=lambda r: (int(r.position or 0), int(r.id)))
+        return grupo
+
+    def _mark_ready(self, s: Session, row: SubtaskRow) -> bool:
+        """READY só acontece com a subtarefa anterior em DONE."""
+        if SubtaskState(row.status) is not SubtaskState.PENDING:
+            return False
+        if row.depends_on is not None:
+            dependency = s.get(SubtaskRow, int(row.depends_on))
+            estado = None if dependency is None else dependency.status
+            if estado != SubtaskState.DONE.value:
+                raise SubtaskChainError(
+                    f"subtarefa {row.id} ({row.stage}) não pode ficar READY: "
+                    f"dependência {row.depends_on} está {estado or 'ausente'}, "
+                    "não DONE"
+                )
+        self._set_subtask_state(
+            row, SubtaskState.READY, when=datetime.now(timezone.utc).isoformat()
+        )
+        return True
+
+    def _new_attempt(
+        self, s: Session, rows: list[SubtaskRow], row: SubtaskRow
+    ) -> SubtaskRow:
+        """Retentativa NÃO reabre a que falhou: nasce subtarefa nova."""
+        previous = self._previous_stage_row(s, rows, row)
+        novo = SubtaskRow(
+            task_id=row.task_id,
+            role=row.role,
+            description=row.description,
+            status=SubtaskState.PENDING.value,
+            payload_json=row.payload_json,
+            stage=row.stage,
+            position=row.position,
+            depends_on=None if previous is None else int(previous.id),
+            attempt=int(row.attempt or 1) + 1,
+            replaces_id=int(row.id),
+        )
+        s.add(novo)
+        s.flush()
+        return novo
+
+    def _new_attempt_group(
+        self, s: Session, rows: list[SubtaskRow], grupo: list[SubtaskRow]
+    ) -> list[SubtaskRow]:
+        """Retentativa do estágio INTEIRO: cada irmã ganha uma linha nova."""
+        return [self._new_attempt(s, rows, row) for row in grupo]
+
+    @staticmethod
+    def _runtime_executor(row: SubtaskRow) -> str:
+        payload = loads(row.payload_json or "{}")
+        return str(
+            (payload if isinstance(payload, dict) else {}).get("executor")
+            or "orchestrator_runtime.tasks.service"
+        )
+
+    def _open_runtime_agent_run(
+        self, s: Session, row: SubtaskRow, *, now: str
+    ) -> int:
+        """Abre o AgentRun lógico antes de a subtarefa virar RUNNING."""
+        if row.agent_run_id is not None:
+            return int(row.agent_run_id)
+        executor = self._runtime_executor(row)
+        run = AgentRunRow(
+            task_id=row.task_id,
+            role=row.role,
+            agent="runtime",
+            command_json=dumps(["internal", executor]),
+            started_at=now,
+            status="running",
+        )
+        s.add(run)
+        s.flush()
+        row.agent_run_id = int(run.id)
+        return int(run.id)
+
+    @staticmethod
+    def _finish_linked_agent_run(
+        s: Session,
+        row: SubtaskRow,
+        *,
+        status: str,
+        finished_at: str,
+        error: str | None = None,
+    ) -> None:
+        if row.agent_run_id is None:
+            return
+        run = s.get(AgentRunRow, int(row.agent_run_id))
+        if run is None or run.finished_at is not None:
+            return
+        run.status = status
+        run.finished_at = finished_at
+        if error and not run.stderr:
+            run.stderr = error
+
+    def _open_group(
+        self,
+        s: Session,
+        grupo: list[SubtaskRow],
+        *,
+        now: str,
+        pending: list[tuple[dict[str, Any], SubtaskState]],
+    ) -> None:
+        """READY (se a dependência permitir) e RUNNING para o estágio inteiro."""
+        for row in grupo:
+            if self._mark_ready(s, row):
+                pending.append((self._subtask_from_row(row), SubtaskState.READY))
+            self._open_runtime_agent_run(s, row, now=now)
+            self._set_subtask_state(row, SubtaskState.RUNNING, when=now)
+            pending.append((self._subtask_from_row(row), SubtaskState.RUNNING))
+
+    def advance_chain(
+        self, task_id: str, state: TaskState
+    ) -> dict[str, Any] | None:
+        """Fecha o estágio em execução e abre o do novo estado da task."""
+        stage = STAGE_BY_TASK_STATE.get(state)
+        if stage is None or state not in STAGE_ENTRY_STATES:
+            return None
+        pending: list[tuple[dict[str, Any], SubtaskState]] = []
+        started: dict[str, Any] | None = None
+        with self.session() as s:
+            rows = self._chain_rows(s, task_id)
+            if not rows:
+                return None
+            now = datetime.now(timezone.utc).isoformat()
+            running = [r for r in rows if r.status == SubtaskState.RUNNING.value]
+            if any(r.stage == stage for r in running):
+                return None  # mesmo estágio, outro estado da task: nada muda
+            for row in running:
+                self._finish_linked_agent_run(
+                    s, row, status="completed", finished_at=now
+                )
+                self._set_subtask_state(row, SubtaskState.DONE, when=now)
+                pending.append((self._subtask_from_row(row), SubtaskState.DONE))
+            grupo = self._current_group(rows, stage)
+            if not grupo:
+                s.commit()
+                self._emit_subtask_events(pending)
+                return None
+            # O estágio abre INTEIRO — com laço ele carrega uma linha por etapa
+            # declarada, e o executor cumpre o roteiro numa passada só.
+            if any(
+                SubtaskState(r.status) in SUBTASK_TERMINAL_STATES for r in grupo
+            ):
+                grupo = self._new_attempt_group(
+                    s, self._chain_rows(s, task_id), grupo
+                )
+                for row in grupo:
+                    pending.append(
+                        (self._subtask_from_row(row), SubtaskState.PENDING)
+                    )
+            self._open_group(s, grupo, now=now, pending=pending)
+            started = self._subtask_from_row(grupo[0])
+            s.commit()
+        self._emit_subtask_events(pending)
+        return started
+
+    def fail_running_subtask(
+        self, task_id: str, *, error: str
+    ) -> dict[str, Any] | None:
+        """Marca o estágio em execução como FAILED (rejeição de infra)."""
+        pending: list[tuple[dict[str, Any], SubtaskState]] = []
+        with self.session() as s:
+            rows = self._chain_rows(s, task_id)
+            running = [r for r in rows if r.status == SubtaskState.RUNNING.value]
+            if not running:
+                return None
+            now = datetime.now(timezone.utc).isoformat()
+            for row in running:
+                self._finish_linked_agent_run(
+                    s,
+                    row,
+                    status="failed",
+                    finished_at=now,
+                    error=error,
+                )
+                self._set_subtask_state(
+                    row, SubtaskState.FAILED, when=now, error=error
+                )
+                pending.append((self._subtask_from_row(row), SubtaskState.FAILED))
+            s.commit()
+        self._emit_subtask_events(pending)
+        return pending[-1][0]
+
+    def begin_agent_runs(
+        self,
+        task_id: str,
+        *,
+        role: str,
+        agent: str,
+        model: str | None,
+        command_json: str,
+        cwd: str,
+        started_at: str,
+    ) -> list[int]:
+        """CLI assume UM AgentRun exclusivo por subtarefa RUNNING.
+
+        `_open_group` já abriu runs lógicos atômicos. A primeira execução troca
+        a identidade `runtime` pela do CLI real; nova execução no mesmo estágio
+        preserva o grupo anterior e abre uma tentativa nova inteira.
+        """
+        pending: list[tuple[dict[str, Any], SubtaskState]] = []
+        with self.session() as s:
+            rows = self._chain_rows(s, task_id)
+            running = [r for r in rows if r.status == SubtaskState.RUNNING.value]
+            if not running:
+                return []
+            running.sort(key=lambda r: (int(r.position or 0), int(r.id)))
+            linked = [
+                None
+                if row.agent_run_id is None
+                else s.get(AgentRunRow, int(row.agent_run_id))
+                for row in running
+            ]
+            claimed = any(run is not None and run.agent != "runtime" for run in linked)
+            if claimed:
+                now = datetime.now(timezone.utc).isoformat()
+                for row in running:
+                    error = f"nova tentativa do estágio {row.stage}"
+                    self._finish_linked_agent_run(
+                        s,
+                        row,
+                        status="failed",
+                        finished_at=now,
+                        error=error,
+                    )
+                    self._set_subtask_state(
+                        row, SubtaskState.FAILED, when=now, error=error
+                    )
+                    pending.append(
+                        (self._subtask_from_row(row), SubtaskState.FAILED)
+                    )
+                running = self._new_attempt_group(
+                    s, self._chain_rows(s, task_id), running
+                )
+                for row in running:
+                    pending.append(
+                        (self._subtask_from_row(row), SubtaskState.PENDING)
+                    )
+                self._open_group(s, running, now=started_at, pending=pending)
+
+            run_ids: list[int] = []
+            for row in running:
+                run_id = self._open_runtime_agent_run(s, row, now=started_at)
+                run = s.get(AgentRunRow, run_id)
+                if run is None:  # pragma: no cover - flush acima garante a linha
+                    raise SubtaskChainError(
+                        f"AgentRun {run_id} da subtarefa {row.id} não existe"
+                    )
+                run.role = role
+                run.agent = agent
+                run.model = model
+                run.command_json = command_json
+                run.cwd = cwd
+                run.started_at = started_at
+                run.status = "running"
+                run_ids.append(run_id)
+            if len(run_ids) != len(set(run_ids)):
+                raise SubtaskChainError(
+                    f"subtarefas RUNNING de {task_id} compartilham AgentRun: {run_ids}"
+                )
+            s.commit()
+        self._emit_subtask_events(pending)
+        return run_ids
+
+    @staticmethod
+    def _clone_agent_run(s: Session, template: AgentRunRow) -> AgentRunRow:
+        clone = AgentRunRow(
+            task_id=template.task_id,
+            role=template.role,
+            agent=template.agent,
+            model=template.model,
+            command_json=template.command_json,
+            cwd=template.cwd,
+            started_at=template.started_at,
+            finished_at=template.finished_at,
+            exit_code=template.exit_code,
+            timed_out=template.timed_out,
+            stdout=template.stdout,
+            stderr=template.stderr,
+            status=template.status,
+            changed_files_json=template.changed_files_json,
+        )
+        s.add(clone)
+        s.flush()
+        return clone
+
+    def attach_agent_run(
+        self, task_id: str, agent_run_id: int
+    ) -> dict[str, Any] | None:
+        """Compatibilidade: liga um run sem jamais compartilhar seu ID.
+
+        Para grupos paralelos, a primeira irmã usa o run informado e cada irmã
+        adicional recebe clone próprio. Nova chamada abre tentativa nova.
+        """
+        pending: list[tuple[dict[str, Any], SubtaskState]] = []
+        with self.session() as s:
+            template = s.get(AgentRunRow, int(agent_run_id))
+            if template is None or template.task_id != task_id:
+                raise SubtaskChainError(
+                    f"AgentRun {agent_run_id} não pertence à task {task_id}"
+                )
+            rows = self._chain_rows(s, task_id)
+            running = [r for r in rows if r.status == SubtaskState.RUNNING.value]
+            if not running:
+                return None
+            running.sort(key=lambda r: (int(r.position or 0), int(r.id)))
+            if any(int(row.agent_run_id or 0) == int(agent_run_id) for row in running):
+                return self._subtask_from_row(running[0])
+
+            linked = [
+                None
+                if row.agent_run_id is None
+                else s.get(AgentRunRow, int(row.agent_run_id))
+                for row in running
+            ]
+            placeholders = all(
+                run is not None and run.agent == "runtime" for run in linked
+            )
+            now = datetime.now(timezone.utc).isoformat()
+            if not placeholders:
+                for row in running:
+                    error = (
+                        f"nova tentativa do estágio {row.stage}: "
+                        f"AgentRun {row.agent_run_id} substituído"
+                    )
+                    self._finish_linked_agent_run(
+                        s,
+                        row,
+                        status="failed",
+                        finished_at=now,
+                        error=error,
+                    )
+                    self._set_subtask_state(
+                        row,
+                        SubtaskState.FAILED,
+                        when=now,
+                        error=error,
+                    )
+                    pending.append(
+                        (self._subtask_from_row(row), SubtaskState.FAILED)
+                    )
+                running = self._new_attempt_group(
+                    s, self._chain_rows(s, task_id), running
+                )
+                for row in running:
+                    pending.append(
+                        (self._subtask_from_row(row), SubtaskState.PENDING)
+                    )
+                self._open_group(s, running, now=now, pending=pending)
+
+            placeholder_ids = {
+                int(row.agent_run_id)
+                for row in running
+                if row.agent_run_id is not None
+            }
+            assigned: list[int] = []
+            for index, row in enumerate(running):
+                run = template if index == 0 else self._clone_agent_run(s, template)
+                row.agent_run_id = int(run.id)
+                assigned.append(int(run.id))
+            if len(assigned) != len(set(assigned)):
+                raise SubtaskChainError(
+                    f"subtarefas RUNNING de {task_id} compartilham AgentRun: {assigned}"
+                )
+            for placeholder_id in placeholder_ids - set(assigned):
+                placeholder = s.get(AgentRunRow, placeholder_id)
+                if placeholder is not None and placeholder.agent == "runtime":
+                    s.delete(placeholder)
+            s.commit()
+            atual = self._subtask_from_row(running[0])
+        self._emit_subtask_events(pending)
+        return atual
+
+    def close_chain(
+        self, task_id: str, *, final_state: TaskState
+    ) -> list[dict[str, Any]]:
+        """Fecha a cadeia inteira: nenhuma subtarefa fica RUNNING no terminal."""
+        pending: list[tuple[dict[str, Any], SubtaskState]] = []
+        with self.session() as s:
+            rows = self._chain_rows(s, task_id)
+            if not rows:
+                return []
+            now = datetime.now(timezone.utc).isoformat()
+            for row in rows:
+                estado = SubtaskState(row.status)
+                if estado in SUBTASK_TERMINAL_STATES:
+                    continue
+                if estado is SubtaskState.RUNNING:
+                    alvo = {
+                        TaskState.COMPLETED: SubtaskState.DONE,
+                        TaskState.CANCELLED: SubtaskState.CANCELLED,
+                    }.get(final_state, SubtaskState.FAILED)
+                else:
+                    # COMPLETED sem passar pelo estágio = estágio não aplicável
+                    # a este run (ex.: premissa incorreta encerra em EXECUTING).
+                    alvo = (
+                        SubtaskState.SKIPPED
+                        if final_state == TaskState.COMPLETED
+                        else SubtaskState.CANCELLED
+                    )
+                if estado is SubtaskState.RUNNING:
+                    run_status = {
+                        SubtaskState.DONE: "completed",
+                        SubtaskState.CANCELLED: "cancelled",
+                    }.get(alvo, "failed")
+                    self._finish_linked_agent_run(
+                        s,
+                        row,
+                        status=run_status,
+                        finished_at=now,
+                        error=(
+                            None
+                            if alvo is SubtaskState.DONE
+                            else f"task {final_state.value}"
+                        ),
+                    )
+                self._set_subtask_state(
+                    row,
+                    alvo,
+                    when=now,
+                    # Estágio que fechou bem não recebe "erro": só quem foi
+                    # interrompido pelo desfecho da task carrega o motivo.
+                    error=(
+                        None
+                        if alvo is SubtaskState.DONE
+                        else f"task {final_state.value}"
+                    ),
+                )
+                pending.append((self._subtask_from_row(row), alvo))
+            s.commit()
+            restantes = [
+                int(r.id)
+                for r in self._chain_rows(s, task_id)
+                if r.status == SubtaskState.RUNNING.value
+            ]
+        if restantes:
+            raise SubtaskChainError(
+                f"task {task_id} chegou a {final_state.value} com subtarefas "
+                f"ainda RUNNING: {restantes}"
+            )
+        self._emit_subtask_events(pending)
+        return [snapshot for snapshot, _ in pending]
 
     def add_test_run(self, **kwargs: Any) -> None:
         with self.session() as s:

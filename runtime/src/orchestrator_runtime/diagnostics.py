@@ -30,6 +30,8 @@ _FINGERPRINT_FILES = (
     "events.py",
     "memory/database.py",
     "tasks/repository.py",
+    # 0.4.88 - cadeia de subtarefas por estágio do laço
+    "planning/chain.py",
 )
 
 # Capabilities estáveis para o cliente IDE checar sem depender só de VERSION.
@@ -160,6 +162,11 @@ FEATURES: tuple[str, ...] = (
     "idempotent_event_ids",
     "durable_run_entity",
     "terminal_heartbeat_pruning",
+    # 0.4.88 - estágio do laço como subtarefa encadeada (Issue #18)
+    "loop_stage_subtask_chain",
+    "subtask_retry_creates_new_row",
+    "subtask_single_agent_run",
+    "no_running_subtask_at_terminal",
 )
 
 

@@ -40,6 +40,15 @@ EXISTING_EVENT_TYPES = {
     "documentation_started",
     "documentation_completed",
     "memory_updated",
+    # 0.4.88 (Issue #18) — namespace subtask_*: cada estágio do laço vira uma
+    # subtarefa encadeada e emite o próprio evento.
+    "subtask_created",
+    "subtask_ready",
+    "subtask_started",
+    "subtask_completed",
+    "subtask_failed",
+    "subtask_skipped",
+    "subtask_cancelled",
     "task_completed",
     "task_failed",
     "task_incomplete",

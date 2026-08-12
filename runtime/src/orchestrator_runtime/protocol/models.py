@@ -64,12 +64,26 @@ class Run(BaseModel):
 
 
 class Subtask(BaseModel):
+    """Estágio do laço como subtarefa encadeada (0.4.88, Issue #18).
+
+    `stage` vazio identifica a subtarefa de fan-out (decomposição horizontal,
+    por arquivo), que não pertence a cadeia nenhuma.
+    """
+
     id: int | None = None
     task_id: str
     role: str
     description: str
     status: str = "pending"
     payload: dict[str, Any] = Field(default_factory=dict)
+    stage: str | None = None
+    position: int | None = None
+    depends_on: int | None = None
+    attempt: int = 1
+    replaces_id: int | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+    agent_run_id: int | None = None
 
 
 class AgentRun(BaseModel):

@@ -31,3 +31,7 @@ class PathEscapeError(OrchestratorError):
 
 class CancelledError(OrchestratorError):
     """Tarefa cancelada."""
+
+
+class SubtaskChainError(OrchestratorError):
+    """Invariante da cadeia de subtarefas violada (0.4.88, Issue #18)."""

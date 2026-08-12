@@ -1,10 +1,52 @@
 {
   "$id": "https://starfusion.com.br/orchestrator/protocol/1.0.0/subtask.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Estágio do laço como subtarefa encadeada (0.4.88, Issue #18).\n\n`stage` vazio identifica a subtarefa de fan-out (decomposição horizontal,\npor arquivo), que não pertence a cadeia nenhuma.",
   "properties": {
+    "agent_run_id": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Agent Run Id"
+    },
+    "attempt": {
+      "default": 1,
+      "title": "Attempt",
+      "type": "integer"
+    },
+    "depends_on": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Depends On"
+    },
     "description": {
       "title": "Description",
       "type": "string"
+    },
+    "finished_at": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Finished At"
     },
     "id": {
       "anyOf": [
@@ -23,9 +65,57 @@
       "title": "Payload",
       "type": "object"
     },
+    "position": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Position"
+    },
+    "replaces_id": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Replaces Id"
+    },
     "role": {
       "title": "Role",
       "type": "string"
+    },
+    "stage": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Stage"
+    },
+    "started_at": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Started At"
     },
     "status": {
       "default": "pending",
