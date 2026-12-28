@@ -307,9 +307,27 @@ impl AiHost {
         }
     }
 
+    /// Os modelos do catálogo. Confere endereço, certificado e token sem usar um modelo.
+    pub fn models(&self) -> std::result::Result<Vec<String>, CallError> {
+        let response = self
+            .agent
+            .get(format!("{}/models", self.base))
+            .config()
+            .timeout_global(Some(Duration::from_secs(15)))
+            .build()
+            .header("Authorization", &self.authorization)
+            .call()
+            .map_err(transport)?;
+        let list = read(response)?;
+        let models = list["data"]
+            .as_array()
+            .ok_or_else(|| CallError::Contract("catálogo sem `data`".into()))?;
+        let ids = models.iter().filter_map(|m| m["id"].as_str());
+        Ok(ids.map(str::to_owned).collect())
+    }
+
     fn post(&self, body: &[u8], timeout: Duration) -> std::result::Result<Value, CallError> {
-        let transport = |e: ureq::Error| CallError::Transport(e.to_string());
-        let mut response = self
+        let response = self
             .agent
             .post(format!("{}/responses", self.base))
             .config()
@@ -319,30 +337,38 @@ impl AiHost {
             .header("Content-Type", "application/json")
             .send(body)
             .map_err(transport)?;
-        let status = response.status().as_u16();
-        let text = response
-            .body_mut()
-            .with_config()
-            .limit(MAX_BODY)
-            .read_to_string()
-            .map_err(transport)?;
-        let value: Option<Value> = serde_json::from_str(&text).ok();
-        if status == 200 {
-            return value.ok_or_else(|| CallError::Contract("corpo não é JSON".into()));
-        }
-        let field = |name: &str| {
-            value
-                .as_ref()
-                .and_then(|v| v["error"][name].as_str())
-                .unwrap_or("sem detalhe")
-                .to_owned()
-        };
-        Err(CallError::Status {
-            status,
-            code: field("code"),
-            message: field("message"),
-        })
+        read(response)
     }
+}
+
+fn transport(error: ureq::Error) -> CallError {
+    CallError::Transport(error.to_string())
+}
+
+fn read(mut response: ureq::http::Response<ureq::Body>) -> std::result::Result<Value, CallError> {
+    let status = response.status().as_u16();
+    let text = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_BODY)
+        .read_to_string()
+        .map_err(transport)?;
+    let value: Option<Value> = serde_json::from_str(&text).ok();
+    if status == 200 {
+        return value.ok_or_else(|| CallError::Contract("corpo não é JSON".into()));
+    }
+    let field = |name: &str| {
+        value
+            .as_ref()
+            .and_then(|v| v["error"][name].as_str())
+            .unwrap_or("sem detalhe")
+            .to_owned()
+    };
+    Err(CallError::Status {
+        status,
+        code: field("code"),
+        message: field("message"),
+    })
 }
 
 #[derive(Deserialize)]

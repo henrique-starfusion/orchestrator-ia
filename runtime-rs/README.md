@@ -29,10 +29,13 @@ aviso em todo pedido; um comando que o codifique antes ainda passaria.
 ```sh
 cargo build --release
 orchestrator-runtime-rs run --prompt "..."            # o fluxo inteiro
-orchestrator-runtime-rs resume <id> ...              # responde a uma pergunta e continua
+orchestrator-runtime-rs run --background --prompt "..." # volta logo; a tarefa segue sozinha
+orchestrator-runtime-rs resume <id> --message "..."   # responde a uma pergunta e continua
 orchestrator-runtime-rs cancel <id>
 orchestrator-runtime-rs agent run --role executor --model claude/default --prompt "..."
-orchestrator-runtime-rs task list|logs|artifacts     # somente leitura
+orchestrator-runtime-rs task list|status|result|logs|artifacts <id>  # somente leitura
+orchestrator-runtime-rs health                        # projeto e ai-host, sem usar um modelo
+orchestrator-runtime-rs mcp                           # servidor MCP por stdio
 ```
 
 O acesso ao ai-host vem de `~/.orchestrator-ia/ai-host.env`, com uma linha
@@ -47,6 +50,32 @@ O acesso ao ai-host vem de `~/.orchestrator-ia/ai-host.env`, com uma linha
 | `ORCHESTRATOR_AI_HOST_TIMEOUT_SECS` | Prazo de cada chamada, 240 por padrão |
 
 Este repositório é público. Não grave nele endereço, token ou certificado.
+
+## Uso pelo Claude
+
+O servidor MCP deixa o Claude executar o orquestrador sem passos manuais:
+
+```sh
+claude mcp add orchestrator-ia-rs -- <caminho>/orchestrator-runtime-rs mcp --project <projeto>
+```
+
+| Ferramenta | O que faz |
+|---|---|
+| `orchestrator_run` | Inicia uma tarefa e volta com o `task_id` |
+| `orchestrator_status`, `orchestrator_events` | Andamento, sinal de vida e pergunta pendente |
+| `orchestrator_result` | Relato, arquivos alterados, testes e veredito |
+| `orchestrator_message` | Responde à pergunta de uma tarefa |
+| `orchestrator_cancel` | Cancela |
+| `orchestrator_health` | Confere projeto, endereço, certificado e token |
+
+Os nomes são os do servidor em Python. O argumento `workspace` só aceita pastas dentro do
+projeto em que o servidor foi aberto. Faltam `orchestrator_analyze`, `_delegate`,
+`_agents`, `_memory_search` e `_handshake`.
+
+A tarefa roda em um processo próprio, fora da árvore de quem a pediu: encerrar o servidor
+MCP, o terminal ou a sessão do Claude não a interrompe. No Windows, se a sessão estiver em
+um job que proíbe a separação, a resposta traz um aviso. A saída fica em
+`.orchestrator/data/logs/<id>.log`.
 
 ## O fluxo de `run`
 
@@ -70,6 +99,7 @@ tarefa sem sinal de vida há 15 minutos é encerrada pela próxima.
   quando o ai-host troca a rota e o validador acaba no provedor de quem escreveu.
 - O plano do modelo chega ao executor. No Python ele se perdia.
 - Relatório do executor e veredito vêm em JSON com esquema, não extraídos por regex.
+- Projeto sem README não é reprovado por isso; no Python ele nunca concluía.
 - Projeto sem suíte de testes não é reprovado por isso, e a mera existência da pasta
   `tests` não vale como aprovação: o validador julga.
 - Suíte de subpasta roda mesmo quando a raiz também tem uma, se for de outra tecnologia.
@@ -96,10 +126,11 @@ orquestrador do projeto, que as migrações dele o convertem.
 | Eventos com sequência e Runs (0.4.87) | pronto |
 | Cadeia de estágios em `subtasks` (0.4.88) | encerra a do Python; ainda não cria a própria |
 | Engine Server (0.4.89) | falta |
-| Teste com o ai-host real e no Windows | falta |
+| Teste com o ai-host real | falta |
 | Skills, regras e agentes do projeto nos prompts, aprendizado na memória, execução paralela | falta |
-| Fila, concorrência, `status`, `watch` | falta |
-| Servidor MCP | falta |
+| Segundo plano, `task status`, `task result`, `health` | pronto |
+| Servidor MCP | executar e acompanhar: pronto; análise, delegação e busca na memória faltam |
+| Fila, concorrência, `watch` | falta |
 | Troca em `bin/orchestrator.js` e distribuição do binário | falta |
 
 ## Verificação

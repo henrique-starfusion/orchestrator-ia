@@ -2,13 +2,16 @@ use clap::{Parser, Subcommand};
 use orchestrator_runtime::{
     Error, Result, agent,
     ai_host::AiHost,
+    background,
     flow::{Flow, Models, Summary},
+    mcp,
     models::TaskRecord,
     policies::Policies,
     process,
-    repository::Repository,
+    repository::{Repository, TransitionNote},
+    request::{self, NewTask},
     state::TaskState,
-    text, workspace,
+    text, view, workspace,
 };
 use serde::Serialize;
 use std::{
@@ -58,24 +61,54 @@ enum Command {
     /// Consulta tarefas, sem alterar nada.
     #[command(subcommand)]
     Task(TaskCommand),
+    /// Confere o projeto e o acesso ao ai-host, sem usar um modelo.
+    Health {
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Servidor MCP por stdio, para o Claude e outros clientes.
+    Mcp {
+        /// Projeto padrão e limite do servidor. Sem ele, vale o diretório atual.
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Abre `work` em um processo solto e sai.
+    #[command(hide = true)]
+    Launch {
+        task_id: String,
+        #[arg(long)]
+        project: String,
+    },
+    /// Executa uma tarefa já gravada no banco.
+    #[command(hide = true)]
+    Work {
+        task_id: String,
+        #[arg(long)]
+        project: String,
+    },
     /// Agente que usa o ai-host e executa as ferramentas nesta máquina.
     #[command(subcommand)]
     Agent(AgentCommand),
 }
 
-/// Modelos do catálogo do ai-host. O validador precisa ser de outro provedor.
 #[derive(clap::Args)]
 struct RunOptions {
-    #[arg(long, default_value = "claude/default")]
-    planner: String,
-    #[arg(long, default_value = "codex/default")]
-    executor: String,
-    #[arg(long, default_value = "claude/default")]
-    validator: String,
+    /// Modelo de quem planeja. O padrão é `claude`.
+    #[arg(long)]
+    planner: Option<String>,
+    /// Modelo de quem desenvolve e corrige. O padrão é `codex`.
+    #[arg(long)]
+    executor: Option<String>,
+    /// Modelo de quem valida, de um provedor diferente do executor. O padrão é `claude`.
+    #[arg(long)]
+    validator: Option<String>,
     #[arg(long)]
     project: Option<String>,
     #[arg(long)]
     json: bool,
+    /// Roda em um processo próprio, que segue mesmo se este terminal fechar, e volta logo.
+    #[arg(long)]
+    background: bool,
 }
 
 #[derive(Subcommand)]
@@ -87,6 +120,18 @@ enum TaskCommand {
         json: bool,
         #[arg(long, default_value_t = 50)]
         limit: u32,
+    },
+    /// Estado, agente ativo e últimos passos, em JSON.
+    Status {
+        task_id: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// O que a tarefa entregou, em JSON.
+    Result {
+        task_id: String,
+        #[arg(long)]
+        project: Option<String>,
     },
     Logs {
         task_id: String,
@@ -156,44 +201,89 @@ fn exit_code(status: TaskState) -> ExitCode {
     }
 }
 
-fn run_flow(
-    options: &RunOptions,
-    prepare: impl FnOnce(&Repository, &Path, &Policies) -> Result<TaskRecord>,
-) -> Result<ExitCode> {
-    let models = Models {
-        planner: options.planner.clone(),
-        executor: options.executor.clone(),
-        validator: options.validator.clone(),
-    };
-    models.check()?;
-    let project = workspace::resolve_project(options.project.as_deref())?;
-    let policies = Policies::load(&project)?;
-    let host = AiHost::from_env()?;
-    let database = workspace::database_path(&project);
-    if let Some(folder) = database.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
-    let repo = Repository::open(&database)?;
-    let task = prepare(&repo, &project, &policies)?;
+/// Roda o fluxo de uma tarefa neste processo, até ela terminar ou fazer uma pergunta.
+fn run_flow(host: &AiHost, repo: Repository, project: &Path, task: TaskRecord) -> Result<Summary> {
+    let database = workspace::database_path(project);
     eprintln!("tarefa {}", task.id);
     cancel_on_interrupt(&database, &task.id)?;
-    let summary = Flow {
+    Flow {
         repo,
         database: &database,
-        host: &host,
-        project: &project,
-        policies,
-        models,
+        host,
+        project,
+        policies: Policies::load(project)?,
+        models: Models::of(&task.constraints),
         report: &mut |line| eprintln!("{line}"),
     }
-    .run(task)?;
-    let code = exit_code(summary.task.status);
+    .run(task)
+}
+
+/// `prepare` devolve a tarefa e se ela é nova.
+fn execute(
+    options: RunOptions,
+    prepare: impl FnOnce(&mut Repository, &Path, &RunOptions) -> Result<(TaskRecord, bool)>,
+) -> Result<ExitCode> {
+    let project = workspace::resolve_project(options.project.as_deref())?;
+    // Antes de criar a tarefa: sem acesso ao ai-host ela só nasceria para falhar.
+    let host = AiHost::from_env()?;
+    let mut repo = request::open(&project)?;
+    let (task, new) = prepare(&mut repo, &project, &options)?;
+    if options.background {
+        if new {
+            repo.register(&task)?;
+        }
+        let (task, warning) = background::start(&repo, &project, &task)?;
+        if let Some(warning) = warning {
+            eprintln!("[AVISO] {warning}");
+        }
+        if options.json {
+            print_json(&view::status(&repo, &project, &task.id)?)?;
+        } else {
+            writeln!(io::stdout(), "{} {}", task.id, task.status)?;
+        }
+        // Uma tarefa que já falhou não começou.
+        return Ok(match task.status {
+            TaskState::Failed => ExitCode::FAILURE,
+            _ => ExitCode::SUCCESS,
+        });
+    }
+    let summary = run_flow(&host, repo, &project, task)?;
     if options.json {
-        print_json(&summary)?;
+        let mut out = serde_json::to_value(&summary)?;
+        out["task"] = serde_json::to_value(&summary.task)?;
+        print_json(&out)?;
     } else {
         print_summary(&summary)?;
     }
-    Ok(code)
+    Ok(exit_code(summary.task.status))
+}
+
+/// O lado que roda em segundo plano. Quem pediu só enxerga o banco, então um erro antes
+/// de o fluxo começar precisa chegar lá.
+fn work(id: &str, project: &str) -> Result<ExitCode> {
+    let project = workspace::resolve_project(Some(project))?;
+    let repo = Repository::open(&workspace::database_path(&project))?;
+    let task = repo.require(id)?;
+    let done = AiHost::from_env().and_then(|host| run_flow(&host, repo, &project, task));
+    match done {
+        Ok(summary) => {
+            print_summary(&summary)?;
+            Ok(exit_code(summary.task.status))
+        }
+        Err(error) => {
+            let mut repo = Repository::open(&workspace::database_path(&project))?;
+            let mut task = repo.require(id)?;
+            if task.status == TaskState::Received {
+                let message = error.to_string();
+                let note = TransitionNote {
+                    error: Some(&message),
+                    ..TransitionNote::new("não iniciou")
+                };
+                repo.transition(&mut task, TaskState::Failed, note)?;
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Ctrl+C não pode deixar a tarefa ocupando o projeto nem um comando rodando sozinho.
@@ -262,36 +352,58 @@ fn run(cli: Cli) -> Result<ExitCode> {
             options,
             max_iterations,
             timeout,
-        } => run_flow(&options, |_, project, policies| {
-            let prompt = text::repair_mojibake(&prompt);
-            if prompt.trim().is_empty() {
-                return Err(Error::Usage("o pedido está vazio".into()));
-            }
-            let mut task = TaskRecord::new(&prompt, &project.to_string_lossy());
-            let limits = &mut task.constraints;
-            limits.maximum_iterations = max_iterations.unwrap_or(policies.maximum_iterations);
-            limits.maximum_duration_seconds = timeout.unwrap_or(policies.maximum_duration_seconds);
-            limits.planner = Some(options.planner.clone());
-            limits.executor = Some(options.executor.clone());
-            limits.validator = Some(options.validator.clone());
-            Ok(task)
+        } => execute(options, |_, project, options| {
+            let request = NewTask {
+                prompt,
+                planner: options.planner.clone(),
+                executor: options.executor.clone(),
+                validator: options.validator.clone(),
+                maximum_iterations: max_iterations,
+                maximum_duration_seconds: timeout,
+            };
+            Ok((request.into_task(project, &Policies::load(project)?)?, true))
         }),
         Command::Resume {
             task_id,
             message,
             options,
-        } => run_flow(&options, |repo, _, _| {
-            let mut task = repo.require(&task_id)?;
-            if task.status != TaskState::WaitingForUser {
-                return Err(Error::Usage(format!(
-                    "a tarefa {task_id} está em {}; `resume` responde a WAITING_FOR_USER",
-                    task.status
-                )));
+        } => execute(options, |repo, _, options| {
+            let mut task = request::answer(repo, &task_id, &message)?;
+            // Continua com os modelos da tarefa, salvo troca explícita.
+            let limits = &mut task.constraints;
+            for (current, new) in [
+                (&mut limits.planner, &options.planner),
+                (&mut limits.executor, &options.executor),
+                (&mut limits.validator, &options.validator),
+            ] {
+                if new.is_some() {
+                    current.clone_from(new);
+                }
             }
-            let analysis = task.analysis.get_or_insert_default();
-            analysis["user_message"] = text::repair_mojibake(&message).into();
-            Ok(task)
+            Models::of(limits).check()?;
+            repo.save(&mut task)?;
+            Ok((task, false))
         }),
+        Command::Health { project } => {
+            let health = mcp::health(&workspace::resolve_project(project.as_deref())?);
+            print_json(&health)?;
+            Ok(if health["status"] == "healthy" {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Command::Mcp { project } => {
+            mcp::serve(project.as_deref(), io::stdin().lock(), io::stdout().lock())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Launch { task_id, project } => {
+            if !background::launch(&workspace::resolve_project(Some(&project))?, &task_id)? {
+                writeln!(io::stdout(), "{}", background::TIED)?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Work { task_id, project } => work(&task_id, &project),
         Command::Cancel { task_id, project } => {
             let project = workspace::resolve_project(project.as_deref())?;
             let database = workspace::database_path(&project);
@@ -333,6 +445,15 @@ fn query(command: TaskCommand) -> Result<()> {
                 )?;
             }
             Ok(())
+        }
+        TaskCommand::Status { task_id, project } => {
+            let path = workspace::resolve_project(project.as_deref())?;
+            let repo = open(project.as_deref())?.ok_or_else(|| missing(&task_id))?;
+            print_json(&view::status(&repo, &path, &task_id)?)
+        }
+        TaskCommand::Result { task_id, project } => {
+            let repo = open(project.as_deref())?.ok_or_else(|| missing(&task_id))?;
+            print_json(&view::result(&repo, &task_id)?)
         }
         TaskCommand::Logs { task_id, project } => {
             let repo = open(project.as_deref())?.ok_or_else(|| missing(&task_id))?;

@@ -6,6 +6,7 @@
 pub mod agent;
 pub mod ai_host;
 pub mod analysis;
+pub mod background;
 pub mod documentation;
 pub mod error;
 pub mod flow;
@@ -13,16 +14,19 @@ pub mod git_workspace;
 pub mod integrity;
 pub mod json;
 pub mod loops;
+pub mod mcp;
 pub mod models;
 pub mod policies;
 pub mod process;
 mod prompts;
 pub mod repository;
+pub mod request;
 pub mod state;
 pub mod testing;
 pub mod text;
 pub mod tools;
 pub mod validation;
+pub mod view;
 pub mod workspace;
 
 pub use error::{Error, Result};

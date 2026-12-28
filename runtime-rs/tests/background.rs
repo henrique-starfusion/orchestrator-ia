@@ -1,0 +1,304 @@
+//! O executável como o Claude o usa: pelo MCP e em segundo plano, contra um ai-host de mentira.
+
+mod common;
+
+use common::{Reply, Server, calls, text};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::Path,
+    process::{Child, ChildStdout, Command, Output, Stdio},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+fn project() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(".orchestrator")).unwrap();
+    dir
+}
+
+/// O primeiro pedido é recusado por lotação: a tarefa dura pelo menos os 2 s da nova tentativa.
+fn replies() -> Vec<Reply> {
+    let done = json!({
+        "status": "done", "summary": "gravei", "remaining": [], "question": "", "options": [],
+    });
+    let approved = json!({
+        "approved": true, "score": 1.0, "blocking_issues": [], "non_blocking_issues": [],
+        "summary": "conferi",
+    });
+    vec![
+        (
+            429,
+            json!({"error": {"code": "cheio", "message": "espere"}}),
+        ),
+        text("1. gravar"),
+        calls(&[(
+            "write_file",
+            json!({"path": "valor.txt", "content": "certo"}),
+        )]),
+        text(&done.to_string()),
+        text(&approved.to_string()),
+    ]
+}
+
+fn command(project: &Path, url: &str) -> Command {
+    let config = project.join(".orchestrator/data/ai-host.env");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let lines = format!("ORCHESTRATOR_AI_HOST_URL={url}\nORCHESTRATOR_AI_HOST_TOKEN=segredo\n");
+    fs::write(&config, lines).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_orchestrator-runtime-rs"));
+    command
+        .current_dir(project)
+        .env("ORCHESTRATOR_AI_HOST_CONFIG", config)
+        .env_remove("ORCHESTRATOR_AI_HOST_URL")
+        .env_remove("ORCHESTRATOR_AI_HOST_TOKEN")
+        .env_remove("ORCHESTRATOR_PROJECT")
+        .env_remove("ORCHESTRATOR_WORKSPACE")
+        .env_remove("WORKSPACE_FOLDER_PATHS");
+    command
+}
+
+fn json_of(output: &Output) -> Value {
+    let error = String::from_utf8_lossy(&output.stderr);
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {error}"))
+}
+
+fn query(project: &Path, what: &str, id: &str) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_orchestrator-runtime-rs"))
+        .args(["task", what, id, "--project"])
+        .arg(project)
+        .output();
+    json_of(&output.unwrap())
+}
+
+fn wait_for_the_end(project: &Path, id: &str) -> Value {
+    let started = Instant::now();
+    loop {
+        let status = query(project, "status", id);
+        if status["terminal"] == true {
+            return status;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "{status}");
+        sleep(Duration::from_millis(100));
+    }
+}
+
+fn assert_delivered(project: &Path, id: &str) {
+    let status = wait_for_the_end(project, id);
+    let result = query(project, "result", id);
+    assert_eq!(status["status"], "COMPLETED", "{result}");
+    assert_eq!(result["report"], "gravei", "{result}");
+    assert_eq!(result["changed_files"], json!(["valor.txt"]));
+    assert_eq!(result["validation"]["status"], "approved");
+    assert_eq!(fs::read(project.join("valor.txt")).unwrap(), b"certo");
+}
+
+struct Client {
+    server: Child,
+    output: BufReader<ChildStdout>,
+}
+
+impl Client {
+    fn open(mut command: Command) -> Self {
+        command
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut server = command.spawn().unwrap();
+        let output = BufReader::new(server.stdout.take().unwrap());
+        Self { server, output }
+    }
+
+    fn send(&mut self, line: &str) -> Value {
+        writeln!(self.server.stdin.as_mut().unwrap(), "{line}").unwrap();
+        let mut reply = String::new();
+        self.output.read_line(&mut reply).unwrap();
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    fn ask(&mut self, method: &str, params: Value) -> Value {
+        self.send(
+            &json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}).to_string(),
+        )
+    }
+
+    /// O conteúdo da ferramenta e se ela falhou.
+    fn call(&mut self, name: &str, arguments: Value) -> (String, bool) {
+        let reply = self.ask("tools/call", json!({"name": name, "arguments": arguments}));
+        let result = &reply["result"];
+        let text = result["content"][0]["text"].as_str();
+        let text = text.unwrap_or_else(|| panic!("{reply}")).to_owned();
+        (text, result["isError"].as_bool().unwrap())
+    }
+
+    fn ok(&mut self, name: &str, arguments: Value) -> Value {
+        let (text, failed) = self.call(name, arguments);
+        assert!(!failed, "{text}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// Encerra o servidor e tudo que desce dele, como faz quem pausa a sessão.
+    fn kill_tree(mut self) {
+        let pid = self.server.id().to_string();
+        let mut kill = if cfg!(windows) {
+            let mut kill = Command::new("taskkill");
+            kill.args(["/T", "/F", "/PID", &pid]);
+            kill
+        } else {
+            let mut kill = Command::new("kill");
+            kill.args(["-9", "--", &format!("-{pid}")]);
+            kill
+        };
+        assert!(kill.output().unwrap().status.success());
+        self.server.wait().unwrap();
+    }
+}
+
+#[test]
+fn a_task_outlives_the_mcp_server_that_started_it() {
+    let dir = project();
+    let host = Server::start(replies());
+    let mut client = Client::open(command(dir.path(), &host.url));
+    let task = client.ok(
+        "orchestrator_run",
+        json!({"objective": "Grave o valor em valor.txt"}),
+    );
+    let id = task["task_id"].as_str().unwrap();
+    let status = client.ok("orchestrator_status", json!({"task_id": id}));
+    assert_eq!(status["terminal"], false, "{status}");
+    assert_eq!(status["models"]["executor"], "codex/default");
+    // Uma tarefa por projeto.
+    let (text, failed) = client.call("orchestrator_run", json!({"objective": "Outra coisa"}));
+    assert!(failed && text.contains(id), "{text}");
+    client.kill_tree();
+    assert_delivered(dir.path(), id);
+    host.finish();
+}
+
+#[test]
+fn the_background_command_returns_while_the_task_runs() {
+    let dir = project();
+    let host = Server::start(replies());
+    // `output` só volta quando ninguém mais segura a saída do comando.
+    let output = command(dir.path(), &host.url)
+        .args([
+            "run",
+            "--background",
+            "--json",
+            "--prompt",
+            "Grave o valor em valor.txt",
+        ])
+        .output()
+        .unwrap();
+    let status = json_of(&output);
+    assert_eq!(status["terminal"], false, "{status}");
+    assert_delivered(dir.path(), status["task_id"].as_str().unwrap());
+    host.finish();
+}
+
+#[test]
+fn a_question_is_answered_over_mcp() {
+    let dir = project();
+    let question = json!({
+        "status": "needs_decision", "summary": "há duas formas", "remaining": [],
+        "question": "Qual formato?", "options": ["txt", "json"],
+    });
+    let mut script = vec![text("plano"), text(&question.to_string())];
+    script.extend(replies());
+    let host = Server::start(script);
+    let mut client = Client::open(command(dir.path(), &host.url));
+    let run = json!({"objective": "Grave o valor", "planner": "claude/opus"});
+    let task = client.ok("orchestrator_run", run);
+    let id = task["task_id"].as_str().unwrap();
+    let started = Instant::now();
+    let status = loop {
+        let status = client.ok("orchestrator_status", json!({"task_id": id}));
+        if status["status"] == "WAITING_FOR_USER" {
+            break status;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "{status}");
+        sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status["question"], "Qual formato?");
+    assert_eq!(status["options"], json!(["txt", "json"]));
+    client.ok(
+        "orchestrator_message",
+        json!({"task_id": id, "message": "txt"}),
+    );
+    assert_delivered(dir.path(), id);
+    let bodies = host.finish();
+    // Continua com o modelo pedido no começo.
+    assert_eq!(bodies[3]["model"], "claude/opus");
+    assert!(bodies[3]["input"].to_string().contains("txt"));
+}
+
+#[test]
+fn a_task_can_be_cancelled_over_mcp() {
+    let dir = project();
+    let host = Server::start(vec![replies().remove(0)]);
+    let mut client = Client::open(command(dir.path(), &host.url));
+    let task = client.ok("orchestrator_run", json!({"objective": "Grave o valor"}));
+    let id = task["task_id"].as_str().unwrap();
+    client.ok(
+        "orchestrator_cancel",
+        json!({"task_id": id, "reason": "mudei de ideia"}),
+    );
+    let status = wait_for_the_end(dir.path(), id);
+    assert_eq!(status["status"], "CANCELLED");
+    assert_eq!(status["error"], "mudei de ideia");
+}
+
+#[test]
+fn speaks_the_protocol() {
+    let dir = project();
+    let catalog = json!({"data": [{"id": "claude/default"}, {"id": "codex/default"}]});
+    let host = Server::start(vec![(200, catalog)]);
+    let mut client = Client::open(command(dir.path(), &host.url));
+    // Um cliente da revisão de 2026 sonda antes de voltar ao `initialize`.
+    assert_eq!(
+        client.ask("server/discover", json!({}))["error"]["code"],
+        -32601
+    );
+    for (asked, given) in [("2025-06-18", "2025-06-18"), ("2099-01-01", "2025-11-25")] {
+        let reply = client.ask("initialize", json!({"protocolVersion": asked}));
+        assert_eq!(reply["result"]["protocolVersion"], given);
+        assert_eq!(reply["id"], 7);
+    }
+    // Notificação não tem resposta: a próxima linha já é a do `ping`.
+    let stdin = client.server.stdin.as_mut().unwrap();
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
+    assert_eq!(client.ask("ping", json!({}))["result"], json!({}));
+    assert_eq!(client.send("{quebrado")["error"]["code"], -32700);
+    let tools = client.ask("tools/list", json!({}));
+    let tools = tools["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
+    let unknown = client.ask("tools/call", json!({"name": "nada"}));
+    assert_eq!(unknown["error"]["code"], -32602);
+
+    let health = client.ok("orchestrator_health", json!({}));
+    assert_eq!(health["status"], "healthy", "{health}");
+    assert_eq!(
+        health["ai_host"]["models"],
+        json!(["claude/default", "codex/default"])
+    );
+    host.finish();
+
+    let (text, failed) = client.call("orchestrator_status", json!({"task_id": "nenhuma"}));
+    assert!(failed && text.contains("nenhuma"), "{text}");
+    let same = json!({"objective": "x", "executor": "claude"});
+    let (text, failed) = client.call("orchestrator_run", same);
+    assert!(failed && text.contains("provedor diferente"), "{text}");
+    let outside = project();
+    let run = json!({"objective": "x", "workspace": outside.path()});
+    let (text, failed) = client.call("orchestrator_run", run);
+    assert!(failed && text.contains("fora do projeto"), "{text}");
+}

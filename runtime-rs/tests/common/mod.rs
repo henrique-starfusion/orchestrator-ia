@@ -66,7 +66,8 @@ fn answer(stream: TcpStream, (status, reply): Reply) -> Value {
     let (mut length, mut authorized) = (0, false);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    assert_eq!(line.trim(), "POST /v1/responses HTTP/1.1");
+    let known = ["POST /v1/responses HTTP/1.1", "GET /v1/models HTTP/1.1"];
+    assert!(known.contains(&line.trim()), "{line}");
     loop {
         line.clear();
         reader.read_line(&mut line).unwrap();
@@ -89,7 +90,7 @@ fn answer(stream: TcpStream, (status, reply): Reply) -> Value {
         reply.len()
     )
     .unwrap();
-    serde_json::from_slice(&body).unwrap()
+    serde_json::from_slice(&body).unwrap_or_default()
 }
 
 pub fn calls(list: &[(&str, Value)]) -> Reply {

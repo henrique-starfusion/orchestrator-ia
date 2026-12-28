@@ -38,7 +38,8 @@ pub fn resolve_project(explicit: Option<&str>) -> Result<PathBuf> {
     }
 }
 
-fn locate(explicit: Option<&str>) -> Result<PathBuf> {
+/// Como `resolve_project`, sem exigir que o orquestrador esteja instalado nele.
+pub fn locate(explicit: Option<&str>) -> Result<PathBuf> {
     if let Some(path) = explicit.filter(|p| !p.trim().is_empty()) {
         return Ok(resolve(path));
     }

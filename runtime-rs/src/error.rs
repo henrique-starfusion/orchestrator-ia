@@ -38,6 +38,8 @@ pub enum Error {
         status: TaskState,
         hint: &'static str,
     },
+    #[error("A tarefa não iniciou em segundo plano: {0}")]
+    Background(String),
     #[error("Cancelamento pedido.")]
     CancelRequested,
     #[error("Pedido inválido: {0}")]

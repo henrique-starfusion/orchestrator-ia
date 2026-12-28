@@ -206,47 +206,21 @@ impl Repository {
         Ok(())
     }
 
+    /// Grava uma task nova, para outro processo executar. Recusa se o projeto está ocupado.
+    pub fn register(&mut self, task: &TaskRecord) -> Result<()> {
+        let tx = self.write()?;
+        ensure_free(&tx, task)?;
+        insert_new(&tx, task)?;
+        Ok(tx.commit()?)
+    }
+
     /// Ocupa o projeto e leva a task a ANALYZING, criando-a se for nova. A conferência
     /// e a ocupação são uma transação só, então duas execuções nunca entram juntas.
     pub fn admit(&mut self, task: &mut TaskRecord, note: TransitionNote<'_>) -> Result<()> {
         let tx = self.write()?;
-        let active = tx
-            .prepare("SELECT id, status FROM tasks WHERE project_path = ?1 AND id <> ?2")?
-            .query_map([&task.project_path, &task.id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .into_iter()
-            .filter_map(|(id, status)| Some((id, status.parse::<TaskState>().ok()?)))
-            .filter(|(_, status)| status.is_active());
-        for (id, status) in active {
-            // Sem isto, uma queda de energia deixaria o projeto ocupado para sempre.
-            if status != TaskState::WaitingForUser && is_stale(&tx, &id)? {
-                cancel_task(
-                    &tx,
-                    &id,
-                    "processo dono morreu; sem sinal de vida há 15 min",
-                )?;
-                continue;
-            }
-            return Err(Error::WorkspaceBusy {
-                id,
-                status,
-                hint: if status == TaskState::WaitingForUser {
-                    ", responda a ela com `resume`"
-                } else {
-                    ""
-                },
-            });
-        }
+        ensure_free(&tx, task)?;
         if get_task(&tx, &task.id)?.is_none() {
-            insert_task(&tx, task)?;
-            let prompt: String = task.prompt.chars().take(200).collect();
-            insert_event(
-                &tx,
-                &task.id,
-                &Event::new("task_created", json!({"prompt": prompt})),
-            )?;
+            insert_new(&tx, task)?;
         }
         let next = transition(&tx, task, TaskState::Analyzing, note)?;
         tx.commit()?;
@@ -478,6 +452,19 @@ impl Repository {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn add_artifact(&mut self, task_id: &str, artifact: &Artifact) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO artifacts (task_id, kind, path, meta_json) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                task_id,
+                artifact.kind,
+                artifact.path,
+                dumps(&artifact.meta)?
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn list_artifacts(&self, task_id: &str) -> Result<Vec<Artifact>> {
         let mut stmt = self.conn.prepare(
             "SELECT kind, path, meta_json FROM artifacts WHERE task_id = ?1 ORDER BY id",
@@ -581,6 +568,43 @@ fn get_task(conn: &Connection, id: &str) -> Result<Option<TaskRecord>> {
             task_from_row,
         )
         .optional()?)
+}
+
+/// Uma tarefa por projeto. Encerra a que perdeu o dono em vez de esperar por ela.
+fn ensure_free(tx: &Connection, task: &TaskRecord) -> Result<()> {
+    let active = tx
+        .prepare("SELECT id, status FROM tasks WHERE project_path = ?1 AND id <> ?2")?
+        .query_map([&task.project_path, &task.id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(|(id, status)| Some((id, status.parse::<TaskState>().ok()?)))
+        .filter(|(_, status)| status.is_active());
+    for (id, status) in active {
+        // Sem isto, uma queda de energia deixaria o projeto ocupado para sempre.
+        if status != TaskState::WaitingForUser && is_stale(tx, &id)? {
+            cancel_task(tx, &id, "processo dono morreu; sem sinal de vida há 15 min")?;
+            continue;
+        }
+        return Err(Error::WorkspaceBusy {
+            id,
+            status,
+            hint: if status == TaskState::WaitingForUser {
+                ", responda a ela com `resume`"
+            } else {
+                ""
+            },
+        });
+    }
+    Ok(())
+}
+
+fn insert_new(conn: &Connection, task: &TaskRecord) -> Result<()> {
+    insert_task(conn, task)?;
+    let prompt: String = task.prompt.chars().take(200).collect();
+    let event = Event::new("task_created", json!({"prompt": prompt}));
+    insert_event(conn, &task.id, &event)
 }
 
 fn insert_task(conn: &Connection, task: &TaskRecord) -> Result<()> {

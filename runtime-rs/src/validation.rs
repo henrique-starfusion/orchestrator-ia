@@ -147,13 +147,21 @@ fn satisfied(
             }
         }
         CriterionKind::DocsExample => {
-            fs::read(project.join(text("path", "README.md"))).is_ok_and(|bytes| {
+            let must = params.get("must_contain").and_then(Value::as_array);
+            let mut must = must
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .peekable();
+            let readme = fs::read(project.join(text("path", "README.md")));
+            // Sem exigência concreta, faltar README não reprova: o validador julga. No
+            // Python, um projeto sem README nunca concluía uma tarefa.
+            if readme.is_err() && must.peek().is_none() {
+                return None;
+            }
+            readme.is_ok_and(|bytes| {
                 let readme = String::from_utf8_lossy(&bytes).to_lowercase();
-                let must = params.get("must_contain").and_then(Value::as_array);
-                must.into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .all(|word| readme.contains(&word.to_lowercase()))
+                must.all(|word| readme.contains(&word.to_lowercase()))
             })
         }
         CriterionKind::WorkspaceChanges => !changed.is_empty(),

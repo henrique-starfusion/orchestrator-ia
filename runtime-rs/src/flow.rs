@@ -9,10 +9,10 @@ use crate::{
     documentation::{self, Review},
     git_workspace::Baseline,
     integrity,
-    models::{TaskRecord, now_iso},
+    models::{TaskConstraints, TaskRecord, now_iso},
     policies::Policies,
     prompts::{self, Evidence, Execution, Report, ReportStatus},
-    repository::{AgentRun, Event, Repository, TransitionNote},
+    repository::{AgentRun, Artifact, Event, Repository, TransitionNote},
     state::TaskState,
     testing::{self, TestRun},
     validation::{self, Issue, Judgement, Verdict},
@@ -31,6 +31,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Artefato com o `Summary` de uma execução.
+pub const RESULT_ARTIFACT: &str = "task_result";
+
 const STRATEGY: &str = "execute_review_repair";
 const MAX_ROUNDS: usize = 120;
 /// Menos que isto não dá para um agente concluir nada.
@@ -43,6 +46,25 @@ pub struct Models {
     pub planner: String,
     pub executor: String,
     pub validator: String,
+}
+
+impl Models {
+    /// O que foi pedido para a tarefa, ou o padrão. `claude` sozinho é `claude/default`.
+    pub fn of(limits: &TaskConstraints) -> Self {
+        let pick = |choice: &Option<String>, default: &str| {
+            let name = choice.as_deref().unwrap_or(default);
+            if name.contains('/') {
+                name.to_owned()
+            } else {
+                format!("{name}/default")
+            }
+        };
+        Self {
+            planner: pick(&limits.planner, "claude"),
+            executor: pick(&limits.executor, "codex"),
+            validator: pick(&limits.validator, "claude"),
+        }
+    }
 }
 
 /// `codex/default` -> `codex`.
@@ -65,6 +87,7 @@ impl Models {
 
 #[derive(Debug, Serialize)]
 pub struct Summary {
+    #[serde(skip)]
     pub task: TaskRecord,
     pub changed_files: BTreeSet<String>,
     pub tests: Vec<TestRun>,
@@ -151,14 +174,22 @@ impl Flow<'_> {
         if let Err(error) = self.stages(&mut run) {
             self.stop(&mut run, error)?;
         }
-        Ok(Summary {
+        let summary = Summary {
             task: run.task,
             changed_files: run.changed,
             tests: run.tests,
             validation: run.verdict,
             report: run.report,
             warnings: run.warnings,
-        })
+        };
+        // Quem pediu pode não ser quem executa: o resultado precisa estar no banco.
+        let result = Artifact {
+            kind: RESULT_ARTIFACT.into(),
+            path: String::new(),
+            meta: serde_json::to_value(&summary)?,
+        };
+        self.repo.add_artifact(&summary.task.id, &result)?;
+        Ok(summary)
     }
 
     fn stages(&mut self, run: &mut Run) -> Result<()> {
