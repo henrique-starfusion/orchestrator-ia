@@ -92,6 +92,11 @@ impl Policies {
             .map_or(1800, |(_, s)| *s)
     }
 
+    /// O que testar e validar uma volta pode levar.
+    pub fn checks(&self) -> Duration {
+        Duration::from_secs(self.seconds("tester") + self.seconds("validator"))
+    }
+
     pub fn timeout(&self, role: Role) -> Duration {
         Duration::from_secs(self.seconds(role.name()))
     }

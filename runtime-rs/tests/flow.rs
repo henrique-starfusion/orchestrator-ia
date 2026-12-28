@@ -435,6 +435,52 @@ fn a_cancelled_task_does_not_return_the_report_from_its_pause() {
 }
 
 #[test]
+fn malformed_model_answers_do_not_lose_the_conversation() {
+    let dir = project();
+    let bad = || error(502);
+    let replies = vec![
+        text("plano"),
+        write("valor.txt", "1"),
+        bad(),
+        bad(),
+        done(),
+        verdict(true, &[]),
+    ];
+    let (summary, bodies) = run(dir.path(), replies);
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(bodies[2], bodies[4]);
+}
+
+/// Com pouco prazo, quem escreve não pode gastar o de testar e validar.
+#[test]
+fn the_executor_leaves_time_for_the_checks() {
+    let dir = project();
+    let mut task = task(dir.path(), "Implemente o valor em valor.txt");
+    task.constraints.maximum_duration_seconds = 1000;
+    let id = task.id.clone();
+    let replies = vec![
+        text("plano"),
+        write("valor.txt", "1"),
+        done(),
+        verdict(true, &[]),
+    ];
+    let (result, bodies) = start(dir.path(), task, models(), replies, &mut |_| {});
+    assert_eq!(result.unwrap().task.status, TaskState::Completed);
+    let repo = Repository::open(&database_path(dir.path())).unwrap();
+    let limits: Vec<u64> = repo
+        .list_events(&id)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "agent_started")
+        .map(|e| e.data["timeout_s"].as_u64().unwrap())
+        .collect();
+    assert_eq!(limits[0], 900);
+    assert!((450..=500).contains(&limits[1]), "{limits:?}");
+    assert!(limits[2] > 900, "{limits:?}");
+    assert!(prompt(&bodies[1]).contains("Prazo: 9 min"));
+}
+
+#[test]
 fn a_cancel_from_another_process_stops_the_agent() {
     let dir = project();
     let task = task(dir.path(), "Implemente o valor em valor.txt");

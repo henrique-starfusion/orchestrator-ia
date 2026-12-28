@@ -239,7 +239,8 @@ impl Flow<'_> {
     fn stages(&mut self, run: &mut Run) -> Result<()> {
         self.plan(run)?;
         loop {
-            if run.left() < MIN_AGENT_TIME {
+            // Metade é para testar e validar.
+            if run.left() < 2 * MIN_AGENT_TIME {
                 return self.finish(run, TaskState::Incomplete, "maximum_duration_seconds");
             }
             if run.task.iteration >= run.task.constraints.maximum_iterations {
@@ -486,7 +487,7 @@ impl Flow<'_> {
             run.done.report = report.summary.clone();
             let again = report.status == ReportStatus::Incomplete
                 && run.done.continuations < self.policies.max_plan_continuations
-                && run.left() >= MIN_AGENT_TIME;
+                && run.left() >= 2 * MIN_AGENT_TIME;
             if !again {
                 let pending = match report.status {
                     ReportStatus::Incomplete => Some(report.remaining.join("; ")),
@@ -784,6 +785,19 @@ impl Flow<'_> {
         Ok(Step::Finished)
     }
 
+    /// Quem escreve deixa tempo para testar e validar: sem isso a volta não serve para nada.
+    /// Quando falta prazo para tudo, fica com metade.
+    fn time_for(&self, role: Role, left: Duration) -> Duration {
+        let left = match role {
+            Role::Executor | Role::Corrector => {
+                let checks = self.policies.checks().min(left / 2);
+                left - checks
+            }
+            Role::Planner | Role::Validator => left,
+        };
+        self.policies.timeout(role).min(left)
+    }
+
     fn agent(
         &mut self,
         run: &Run,
@@ -792,16 +806,20 @@ impl Flow<'_> {
         prompt: &str,
         format: Option<&Value>,
     ) -> Result<Attempt> {
-        let timeout = self.policies.timeout(role).min(run.left());
+        let timeout = self.time_for(role, run.left());
         let id = run.task.id.as_str();
         let started_at = now_iso();
         (self.report)(&format!("{}: {model}", role.name()));
         let data = json!({"model": model, "timeout_s": timeout.as_secs()});
         self.event(run, "agent_started", Some(role), data)?;
+        let prompt = format!(
+            "{prompt}\n\nPrazo: {} min. Sem a resposta final dentro dele, o seu relato se perde.",
+            timeout.as_secs().div_ceil(60)
+        );
         let job = Job {
             role,
             model,
-            prompt,
+            prompt: &prompt,
             project: self.project,
             timeout,
             max_rounds: MAX_ROUNDS,

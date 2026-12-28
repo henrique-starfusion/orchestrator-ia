@@ -225,6 +225,12 @@ pub fn executor(
         ));
     }
     text.push_str(&suites(available));
+    if !available.is_empty() {
+        text.push_str(
+            "Elas rodam logo depois de você, com prazo próprio. Não as repita inteiras: rode só \
+             os testes do que alterou.\n",
+        );
+    }
     text.push_str("Nunca enfraqueça, pule ou apague um teste para ele passar.\n\n");
     text.push_str(REPORT_RULES);
     text

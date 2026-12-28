@@ -66,7 +66,10 @@ impl CallError {
         match self {
             Self::Status { status, .. } => match status {
                 429 | 503 => 6,
-                502 | 504 => 2,
+                // O modelo respondeu fora do formato: outra amostra costuma vir certa, e
+                // desistir aqui perderia a conversa inteira do agente.
+                502 => 4,
+                504 => 2,
                 _ => 1,
             },
             Self::Transport(_) => 2,
