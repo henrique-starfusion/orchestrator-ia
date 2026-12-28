@@ -1,0 +1,887 @@
+//! O fluxo de uma tarefa: planejar, desenvolver, testar, validar e corrigir, voltando a
+//! testar e validar até aprovar ou esgotar os limites (`tasks/service.py`).
+
+use crate::{
+    Error, Result,
+    agent::{self, Attempt, Job, Role},
+    ai_host::AiHost,
+    analysis::{self, Analysis},
+    documentation::{self, Review},
+    git_workspace::Baseline,
+    integrity,
+    models::{TaskRecord, now_iso},
+    policies::Policies,
+    prompts::{self, Evidence, Execution, Report, ReportStatus},
+    repository::{AgentRun, Event, Repository, TransitionNote},
+    state::TaskState,
+    testing::{self, TestRun},
+    validation::{self, Issue, Judgement, Verdict},
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs,
+    path::Path,
+    sync::mpsc,
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+const STRATEGY: &str = "execute_review_repair";
+const MAX_ROUNDS: usize = 120;
+/// Menos que isto não dá para um agente concluir nada.
+const MIN_AGENT_TIME: Duration = Duration::from_secs(60);
+/// O runtime Python usa este sinal para saber que a tarefa tem dono vivo.
+const HEARTBEAT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Models {
+    pub planner: String,
+    pub executor: String,
+    pub validator: String,
+}
+
+/// `codex/default` -> `codex`.
+fn provider(model: &str) -> &str {
+    model.split('/').next().unwrap_or(model)
+}
+
+impl Models {
+    /// Quem valida não pode ser quem fez.
+    pub fn check(&self) -> Result<()> {
+        if provider(&self.executor) == provider(&self.validator) {
+            return Err(Error::Usage(format!(
+                "o validador ({}) precisa ser de um provedor diferente do executor ({})",
+                self.validator, self.executor
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Summary {
+    pub task: TaskRecord,
+    pub changed_files: BTreeSet<String>,
+    pub tests: Vec<TestRun>,
+    pub validation: Option<Verdict>,
+    /// Relato do último executor.
+    pub report: String,
+    pub warnings: BTreeSet<String>,
+}
+
+pub struct Flow<'a> {
+    pub repo: Repository,
+    pub database: &'a Path,
+    pub host: &'a AiHost,
+    pub project: &'a Path,
+    pub policies: Policies,
+    pub models: Models,
+    /// Acompanhamento ao vivo, uma linha por acontecimento.
+    pub report: &'a mut dyn FnMut(&str),
+}
+
+/// O que uma execução do fluxo acumula.
+struct Run {
+    task: TaskRecord,
+    analysis: Analysis,
+    memories: Vec<String>,
+    plan: Option<String>,
+    deadline: Instant,
+    /// Estado do git antes da primeira alteração; base do diff do validador.
+    start: Option<Baseline>,
+    changed: BTreeSet<String>,
+    baseline_tests: Vec<TestRun>,
+    tests: Vec<TestRun>,
+    verdict: Option<Verdict>,
+    report: String,
+    warnings: BTreeSet<String>,
+    /// Provedores que de fato escreveram: o ai-host pode trocar de rota.
+    authors: BTreeSet<String>,
+    repeated: HashMap<String, usize>,
+    continuations: usize,
+}
+
+impl Run {
+    fn left(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+}
+
+/// Como terminou uma volta do ciclo.
+enum Step {
+    Correct,
+    Finished,
+}
+
+impl Flow<'_> {
+    /// Roda a tarefa até um estado final ou uma pergunta ao usuário. Falha de um agente ou
+    /// do ai-host vira o estado da tarefa; `Err` é só para o que impede até de registrá-lo.
+    pub fn run(&mut self, mut task: TaskRecord) -> Result<Summary> {
+        self.models.check()?;
+        let reason = if task.status == TaskState::WaitingForUser {
+            "resume after user input"
+        } else {
+            "start analysis"
+        };
+        self.repo.admit(&mut task, TransitionNote::new(reason))?;
+        let _heartbeat = Heartbeat::start(self.database, &task.id);
+        let limit = task.constraints.maximum_duration_seconds.max(0) as u64;
+        let mut run = Run {
+            analysis: analysis::analyze(&task.prompt, &root_entries(self.project)),
+            task,
+            memories: vec![],
+            plan: None,
+            deadline: Instant::now() + Duration::from_secs(limit),
+            start: None,
+            changed: BTreeSet::new(),
+            baseline_tests: vec![],
+            tests: vec![],
+            verdict: None,
+            report: String::new(),
+            warnings: BTreeSet::new(),
+            authors: BTreeSet::new(),
+            repeated: HashMap::new(),
+            continuations: 0,
+        };
+        if let Err(error) = self.stages(&mut run) {
+            self.stop(&mut run, error)?;
+        }
+        Ok(Summary {
+            task: run.task,
+            changed_files: run.changed,
+            tests: run.tests,
+            validation: run.verdict,
+            report: run.report,
+            warnings: run.warnings,
+        })
+    }
+
+    fn stages(&mut self, run: &mut Run) -> Result<()> {
+        self.plan(run)?;
+        loop {
+            if run.left() < MIN_AGENT_TIME {
+                return self.finish(run, TaskState::Incomplete, "maximum_duration_seconds");
+            }
+            if run.task.iteration >= run.task.constraints.maximum_iterations {
+                return self.finish(run, TaskState::Incomplete, "maximum_iterations");
+            }
+            run.task.iteration += 1;
+            self.repo.save(&mut run.task)?;
+            if let Step::Finished = self.iterate(run)? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Um cancelamento ou erro no meio do fluxo.
+    fn stop(&mut self, run: &mut Run, error: Error) -> Result<()> {
+        match error {
+            Error::CancelRequested | Error::AlreadyTerminal { .. } => {
+                run.task = self.repo.require(&run.task.id)?;
+                if run.task.status.is_terminal() {
+                    return Ok(()); // quem encerrou já registrou
+                }
+                run.task = self.repo.cancel(&run.task.id, "cancel requested")?;
+                self.repo.add_episode(&run.task, STRATEGY)
+            }
+            error => {
+                let message = error.to_string();
+                let note = TransitionNote {
+                    error: Some(&message),
+                    ..TransitionNote::new("unhandled error")
+                };
+                match self.repo.transition(&mut run.task, TaskState::Failed, note) {
+                    Ok(()) => {
+                        self.event(run, "task_failed", None, json!({"error": message}))?;
+                        self.repo.add_episode(&run.task, STRATEGY)
+                    }
+                    // Outro processo encerrou a tarefa neste meio-tempo.
+                    Err(Error::AlreadyTerminal { .. }) => {
+                        run.task = self.repo.require(&run.task.id)?;
+                        Ok(())
+                    }
+                    Err(_) => Err(error),
+                }
+            }
+        }
+    }
+
+    fn plan(&mut self, run: &mut Run) -> Result<()> {
+        let found = run.analysis.clone();
+        run.task.task_type = found.task_type.clone();
+        run.task.languages = found.languages.clone();
+        run.task.risk = found.risk.clone();
+        run.task.complexity = found.complexity.clone();
+        run.task.requirements = found.requirements.clone();
+        run.task.acceptance_criteria = found.acceptance_criteria.clone();
+        // A pergunta e a resposta do usuário sobrevivem à nova análise.
+        let previous = run.task.analysis.take();
+        let mut analysis = serde_json::to_value(&found)?;
+        for (key, value) in previous
+            .as_ref()
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            if key.starts_with("user_") || key == "requires_input_count" {
+                analysis[key] = value.clone();
+            }
+        }
+        run.task.analysis = Some(analysis);
+        self.repo.save(&mut run.task)?;
+
+        self.move_to(run, TaskState::RetrievingMemory, "memory lookup", None)?;
+        run.memories = self.repo.search_memories(&run.task.prompt, 3)?;
+
+        self.move_to(run, TaskState::Planning, "planning", None)?;
+        let models = serde_json::to_value(&self.models)?;
+        let mut plan = json!({
+            "strategy": STRATEGY,
+            "models": models,
+            "steps": ["plan", "develop", "test", "validate", "correct"],
+            "acceptance_criteria": run.task.acceptance_criteria,
+            "maximum_iterations": run.task.constraints.maximum_iterations,
+        });
+        if let Some(script) = analysis::compatible_loop(&run.analysis) {
+            plan["loop"] = json!(script.id);
+        }
+        run.task.plan = Some(plan);
+        self.repo.save(&mut run.task)?;
+        self.repo.add_routing(&run.task.id, STRATEGY, &models)?;
+
+        self.move_to(run, TaskState::SelectingAgents, "select agents", None)?;
+        self.event(run, "routing_decided", None, models)?;
+        let suites = testing::discover(self.project, []);
+        let prompt = prompts::planner(&run.task, &run.analysis, &suites, &run.memories);
+        let model = self.models.planner.clone();
+        let attempt = self.agent(run, Role::Planner, &model, &prompt, None)?;
+        // O plano ajuda, mas não é condição: sem ele o executor ainda tem os critérios.
+        let refined = match attempt.result {
+            Ok(text) => {
+                run.plan = Some(text.clone());
+                json!({"plan_refined": true, "plan_text": text})
+            }
+            Err(error) => {
+                run.warnings.insert(format!("Sem plano do modelo: {error}"));
+                json!({"plan_refined": false, "plan_refine_failure": error.to_string()})
+            }
+        };
+        self.annotate(run, refined)?;
+        self.event(run, "plan_created", None, json!({"plan": run.task.plan}))
+    }
+
+    /// Desenvolver ou corrigir, testar e validar, uma vez.
+    fn iterate(&mut self, run: &mut Run) -> Result<Step> {
+        let first = run.start.is_none();
+        let role = if run.task.iteration > 1 {
+            Role::Corrector
+        } else {
+            Role::Executor
+        };
+        let reason = format!("{} iter={}", role.name(), run.task.iteration);
+        self.move_to(run, TaskState::Executing, &reason, Some(role))?;
+        if first {
+            // Antes de o executor tocar o projeto: o que já falha não é culpa dele (bug-065).
+            // O git vem depois, para os arquivos que a suíte gera não parecerem entrega.
+            run.baseline_tests = self.test(run, "baseline:", &[])?;
+            run.start = Some(Baseline::capture(self.project));
+        }
+        let (report, failure) = self.develop(run, role)?;
+        if let Some(report) = &report {
+            match report.status {
+                ReportStatus::PremiseWrong if run.changed.is_empty() => {
+                    return self.premise_wrong(run, &report.summary);
+                }
+                ReportStatus::NeedsDecision if run.changed.is_empty() => {
+                    return self.needs_decision(run, report);
+                }
+                _ => {}
+            }
+        }
+        if let Some(error) = failure.as_ref().filter(|_| run.changed.is_empty()) {
+            let issue = Issue::blocking("AGENT-FAILED", format!("{}: {error}", role.name()));
+            run.verdict = Some(Verdict::rejected(issue, "o agente falhou sem alterar nada"));
+            run.tests.clear();
+            return self.decide(run);
+        }
+
+        self.move_to(run, TaskState::Testing, "deterministic tests", None)?;
+        self.event(run, "test_started", None, json!({}))?;
+        let baseline = std::mem::take(&mut run.baseline_tests);
+        let tests = self.test(run, "", &baseline);
+        run.baseline_tests = baseline;
+        run.tests = tests?;
+        let results: Vec<Value> = run
+            .tests
+            .iter()
+            .map(|t| json!({"command": t.command, "status": t.status}))
+            .collect();
+        self.event(run, "test_completed", None, json!({"results": results}))?;
+
+        self.move_to(
+            run,
+            TaskState::Validating,
+            "independent validation",
+            Some(Role::Validator),
+        )?;
+        if self.validate(run, failure.as_ref())? {
+            self.decide(run)
+        } else {
+            self.finish(
+                run,
+                TaskState::Incomplete,
+                "independent_validation_unavailable",
+            )?;
+            Ok(Step::Finished)
+        }
+    }
+
+    /// Roda o executor, mandando continuar enquanto ele disser que parou no meio.
+    /// Devolve o relatório e, se o agente não chegou ao fim, o erro dele.
+    fn develop(&mut self, run: &mut Run, role: Role) -> Result<(Option<Report>, Option<Error>)> {
+        let model = self.models.executor.clone();
+        let format = prompts::report_format();
+        let mut remaining: Option<Vec<String>> = None;
+        loop {
+            let suites = testing::discover(self.project, &run.changed);
+            let prompt = prompts::executor(
+                &run.task,
+                &run.analysis,
+                &suites,
+                &run.memories,
+                &Execution {
+                    plan: run.plan.as_deref(),
+                    issues: run.verdict.as_ref().map_or(&[], |v| &v.blocking_issues),
+                    tests: &run.tests,
+                    changed: &run.changed,
+                    remaining: remaining.as_deref(),
+                },
+            );
+            let attempt = self.agent(run, role, &model, &prompt, Some(&format))?;
+            run.changed.extend(attempt.changed_files);
+            run.warnings.extend(attempt.warnings);
+            let models = attempt.models.iter().map(|m| provider(m).to_owned());
+            run.authors.extend(models);
+            let text = match attempt.result {
+                Ok(text) => text,
+                Err(error) => return Ok((None, Some(error))),
+            };
+            let report: Report = match serde_json::from_str(&text) {
+                Ok(report) => report,
+                Err(error) => {
+                    run.report = text;
+                    let error = Error::AgentAnswer(error.to_string());
+                    return Ok((None, Some(error)));
+                }
+            };
+            run.report = report.summary.clone();
+            let again = report.status == ReportStatus::Incomplete
+                && run.continuations < self.policies.max_plan_continuations
+                && run.left() >= MIN_AGENT_TIME;
+            if !again {
+                let pending = match report.status {
+                    ReportStatus::Incomplete => Some(report.remaining.join("; ")),
+                    // Com arquivos já alterados não dá para pausar sem perder o rastro deles.
+                    ReportStatus::NeedsDecision if !run.changed.is_empty() => {
+                        Some(format!("espera uma decisão: {}", report.question))
+                    }
+                    _ => None,
+                };
+                return Ok((Some(report), pending.map(Error::AgentUnfinished)));
+            }
+            run.continuations += 1;
+            (self.report)(&format!(
+                "plano incompleto, continuando ({}/{})",
+                run.continuations, self.policies.max_plan_continuations
+            ));
+            remaining = Some(report.remaining);
+        }
+    }
+
+    fn test(&mut self, run: &Run, phase: &str, baseline: &[TestRun]) -> Result<Vec<TestRun>> {
+        let suites = testing::discover(self.project, &run.changed);
+        let Self { repo, report, .. } = self;
+        let id = &run.task.id;
+        testing::run(
+            self.project,
+            &suites,
+            baseline,
+            run.left(),
+            &mut |result: &TestRun| {
+                repo.add_test_run(id, result, phase)?;
+                let label = if phase.is_empty() {
+                    "teste"
+                } else {
+                    "teste antes da tarefa"
+                };
+                let kind = result
+                    .failure_kind
+                    .map(|k| format!(" ({k})"))
+                    .unwrap_or_default();
+                report(&format!(
+                    "{label}: {} -> {}{kind}",
+                    result.command, result.status
+                ));
+                let data =
+                    json!({"command": result.command, "status": result.status, "phase": phase});
+                repo.add_event(id, &Event::new("test_completed", data))?;
+                check_cancelled(repo, id)
+            },
+        )
+    }
+
+    /// Regras e depois o modelo. `false` quando tudo dependia do modelo e ele não respondeu:
+    /// trabalho que ninguém conferiu não pode sair como aprovado (bug-089).
+    fn validate(&mut self, run: &mut Run, failure: Option<&Error>) -> Result<bool> {
+        self.event(run, "validation_started", None, json!({}))?;
+        let mut verdict = validation::check(
+            &mut run.task.acceptance_criteria,
+            &run.changed,
+            &run.tests,
+            self.project,
+        );
+        if let Some(error) = failure {
+            let text = format!(
+                "O agente parou antes de concluir ({error}). Continue do que já está no disco."
+            );
+            verdict.block(Issue::blocking("AGENT-UNFINISHED", text), 0.2);
+        }
+        let docs = documentation::review(self.project, &run.changed);
+        if docs.validation != "passed" {
+            verdict.block(Issue::blocking("DOC-LINKS", docs.reason.as_str()), 0.8);
+        }
+        let diff = run
+            .start
+            .as_ref()
+            .map_or(String::new(), |b| b.diff(&run.changed));
+        let findings = integrity::analyze(&diff);
+        for (i, finding) in findings.iter().enumerate() {
+            let text = format!("{}: {}", finding.path, finding.detail);
+            verdict
+                .non_blocking_issues
+                .push(Issue::note(&format!("TEST-INTEGRITY-{:02}", i + 1), text));
+        }
+        let prompt = prompts::validator(
+            &run.task,
+            &Evidence {
+                report: &run.report,
+                changed: &run.changed,
+                diff: &diff,
+                tests: &run.tests,
+                issues: &verdict.blocking_issues,
+                integrity: &findings,
+            },
+        );
+        let judged = match self.judge(run, &prompt)? {
+            Ok(judgement) => {
+                verdict.judge(judgement, self.policies.minimum_validation_score);
+                true
+            }
+            Err(reason) => {
+                verdict.summary = format!("Sem validação independente: {reason}");
+                run.warnings.insert(verdict.summary.clone());
+                false
+            }
+        };
+        let usable = judged || !verdict.approved;
+        if !usable {
+            let issue = Issue::blocking("VALIDATOR-UNAVAILABLE", verdict.summary.as_str());
+            verdict.block(issue, 0.5);
+        }
+        run.task.last_score = Some(verdict.score);
+        self.repo.save(&mut run.task)?;
+        self.repo
+            .add_validation(&run.task.id, run.task.iteration, &verdict)?;
+        let data = json!({"status": verdict.status(), "score": verdict.score});
+        self.event(run, "validation_completed", Some(Role::Validator), data)?;
+        run.verdict = Some(verdict);
+        Ok(usable)
+    }
+
+    /// O erro de dentro é o motivo de não haver julgamento.
+    fn judge(&mut self, run: &Run, prompt: &str) -> Result<std::result::Result<Judgement, String>> {
+        if run.left() < MIN_AGENT_TIME {
+            return Ok(Err("o prazo da tarefa acabou".into()));
+        }
+        let model = self.models.validator.clone();
+        let format = validation::judgement_format();
+        let attempt = self.agent(run, Role::Validator, &model, prompt, Some(&format))?;
+        let same = attempt
+            .models
+            .iter()
+            .any(|m| run.authors.contains(provider(m)));
+        if same {
+            return Ok(Err(
+                "o ai-host respondeu com o mesmo provedor que escreveu o código".into(),
+            ));
+        }
+        Ok(attempt
+            .result
+            .and_then(|text| {
+                serde_json::from_str(&text).map_err(|e| Error::AgentAnswer(e.to_string()))
+            })
+            .map_err(|e| e.to_string()))
+    }
+
+    /// Conclui, manda corrigir ou desiste, conforme o último veredito.
+    fn decide(&mut self, run: &mut Run) -> Result<Step> {
+        let Some(verdict) = run.verdict.clone() else {
+            return Ok(Step::Correct);
+        };
+        for issue in &verdict.blocking_issues {
+            // O número da issue é só a posição dela na rodada; o texto é que identifica (bug-052).
+            let text = issue.description.to_lowercase();
+            let key: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let key = key.chars().take(160).collect();
+            *run.repeated.entry(key).or_default() += 1;
+        }
+        let repeated = run
+            .repeated
+            .values()
+            .any(|n| *n >= self.policies.same_issue_repeat_limit);
+        let (action, reason) = if verdict.approved {
+            ("approve", "validation approved")
+        } else if repeated {
+            ("stop_incomplete", "same_issue_repeat_limit")
+        } else if run.task.iteration >= run.task.constraints.maximum_iterations {
+            ("stop_incomplete", "maximum_iterations")
+        } else {
+            ("correct", "blocking issues present")
+        };
+        let issues: Vec<&str> = verdict
+            .blocking_issues
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        let notes = json!({"reason": reason, "issues": issues});
+        self.repo
+            .add_iteration(&run.task, verdict.score, action, &notes)?;
+        (self.report)(&format!(
+            "validação: {} (nota {:.2})",
+            if verdict.approved {
+                "aprovada"
+            } else {
+                "reprovada"
+            },
+            verdict.score
+        ));
+        for issue in &verdict.blocking_issues {
+            (self.report)(&format!("  {}: {}", issue.id, issue.description));
+        }
+        match action {
+            "approve" => {
+                self.conclude(run)?;
+                Ok(Step::Finished)
+            }
+            "correct" => {
+                self.event(run, "correction_requested", None, notes)?;
+                self.move_to(run, TaskState::Correcting, reason, Some(Role::Corrector))?;
+                Ok(Step::Correct)
+            }
+            _ => {
+                self.finish(run, TaskState::Incomplete, reason)?;
+                Ok(Step::Finished)
+            }
+        }
+    }
+
+    fn conclude(&mut self, run: &mut Run) -> Result<()> {
+        self.move_to(
+            run,
+            TaskState::UpdatingDocumentation,
+            "documentation gate",
+            None,
+        )?;
+        let docs: Review = documentation::review(self.project, &run.changed);
+        run.task.documentation_review = Some(serde_json::to_value(&docs)?);
+        self.repo.save(&mut run.task)?;
+        self.repo.add_documentation(&run.task.id, &docs)?;
+        self.event(
+            run,
+            "documentation_completed",
+            None,
+            serde_json::to_value(&docs)?,
+        )?;
+        self.move_to(run, TaskState::Consolidating, "completion gate", None)?;
+        self.finish(run, TaskState::Completed, "all gates passed")
+    }
+
+    /// O pedido partia de algo falso. É um resultado legítimo, mas ninguém o validou:
+    /// fica sem nota, e não vale depois de uma reprovação (bug-107).
+    fn premise_wrong(&mut self, run: &mut Run, explanation: &str) -> Result<Step> {
+        run.task.last_score = None;
+        self.annotate(
+            run,
+            json!({"premise_mismatch": explanation, "premise_verified": false}),
+        )?;
+        run.warnings.insert(
+            "O executor diz que o pedido parte de algo falso; ninguém validou isso.".into(),
+        );
+        if self.repo.was_rejected(&run.task.id)? {
+            self.finish(
+                run,
+                TaskState::Incomplete,
+                "premise_mismatch_after_rejection",
+            )?;
+        } else {
+            self.finish(run, TaskState::Completed, "premise_mismatch")?;
+        }
+        Ok(Step::Finished)
+    }
+
+    fn needs_decision(&mut self, run: &mut Run, report: &Report) -> Result<Step> {
+        let question = if report.question.trim().is_empty() {
+            &report.summary
+        } else {
+            &report.question
+        };
+        let asked = run
+            .task
+            .analysis
+            .as_ref()
+            .and_then(|a| a["requires_input_count"].as_i64())
+            .unwrap_or(0);
+        if asked > 0 {
+            let text = format!("O executor voltou a perguntar em vez de executar: {question}");
+            let issue = Issue::blocking("AGENT-REQUIRES-INPUT", text);
+            run.verdict = Some(Verdict::rejected(issue, "pergunta repetida"));
+            return self.decide(run);
+        }
+        // Perguntar não gasta uma volta do ciclo.
+        run.task.iteration -= 1;
+        self.annotate(
+            run,
+            json!({
+                "requires_input_count": 1, "user_question": question,
+                "user_options": report.options,
+            }),
+        )?;
+        self.move_to(
+            run,
+            TaskState::WaitingForUser,
+            "executor requires_input",
+            Some(Role::Executor),
+        )?;
+        Ok(Step::Finished)
+    }
+
+    fn agent(
+        &mut self,
+        run: &Run,
+        role: Role,
+        model: &str,
+        prompt: &str,
+        format: Option<&Value>,
+    ) -> Result<Attempt> {
+        let timeout = self.policies.timeout(role).min(run.left());
+        let id = run.task.id.as_str();
+        let started_at = now_iso();
+        (self.report)(&format!("{}: {model}", role.name()));
+        let data = json!({"model": model, "timeout_s": timeout.as_secs()});
+        self.event(run, "agent_started", Some(role), data)?;
+        let job = Job {
+            role,
+            model,
+            prompt,
+            project: self.project,
+            timeout,
+            max_rounds: MAX_ROUNDS,
+            format,
+        };
+        let Self { repo, report, .. } = self;
+        let mut attempt = agent::attempt(self.host, &job, &mut |call, ok| {
+            let target = target(&call.arguments);
+            report(&format!(
+                "  {} {target}{}",
+                call.name,
+                if ok { "" } else { " (erro)" }
+            ));
+            let data = json!({"tool": call.name, "target": target, "ok": ok});
+            let event = Event {
+                role: Some(role.name().into()),
+                agent: Some(provider(model).into()),
+                ..Event::new("agent_progress", data)
+            };
+            repo.add_event(id, &event)?;
+            check_cancelled(repo, id)
+        })?;
+        let error = attempt.result.as_ref().err().map(ToString::to_string);
+        // Uma rota de reserva do ai-host aparece aqui.
+        let answered: Vec<&str> = attempt.models.iter().map(String::as_str).collect();
+        let answered = if answered.is_empty() {
+            model.to_owned()
+        } else {
+            answered.join(", ")
+        };
+        self.repo.add_agent_run(
+            id,
+            &AgentRun {
+                role: role.name(),
+                agent: provider(model),
+                model: &answered,
+                cwd: &self.project.to_string_lossy(),
+                started_at: &started_at,
+                text: attempt.result.as_deref().unwrap_or_default(),
+                error: error.as_deref(),
+                timed_out: matches!(attempt.result, Err(Error::AgentDeadline(_))),
+                changed_files: &attempt.changed_files,
+            },
+        )?;
+        let data = json!({
+            "status": if error.is_none() { "completed" } else { "failed" },
+            "model": answered, "rounds": attempt.rounds, "tool_calls": attempt.tool_calls,
+            "changed_files": attempt.changed_files, "error": error,
+        });
+        self.event(run, "agent_completed", Some(role), data)?;
+        if let Some(error) = &error {
+            (self.report)(&format!("  {} falhou: {error}", role.name()));
+        }
+        // Estes não são falha do agente: encerram a tarefa.
+        let ends_task = match &attempt.result {
+            Err(Error::AiHost(e)) => e.is_permanent(),
+            Err(Error::CancelRequested | Error::Database(_) | Error::TaskNotFound(_)) => true,
+            _ => false,
+        };
+        if ends_task {
+            std::mem::replace(&mut attempt.result, Ok(String::new()))?;
+        }
+        check_cancelled(&self.repo, id)?;
+        Ok(attempt)
+    }
+
+    fn move_to(
+        &mut self,
+        run: &mut Run,
+        to: TaskState,
+        reason: &str,
+        role: Option<Role>,
+    ) -> Result<()> {
+        check_cancelled(&self.repo, &run.task.id)?;
+        let agent = role.map(|r| provider(self.model(r)).to_owned());
+        let note = TransitionNote {
+            agent: agent.as_deref(),
+            ..TransitionNote::new(reason)
+        };
+        self.repo.transition(&mut run.task, to, note)?;
+        (self.report)(&format!("[{to}]"));
+        Ok(())
+    }
+
+    fn finish(&mut self, run: &mut Run, to: TaskState, reason: &str) -> Result<()> {
+        let error = (to != TaskState::Completed).then_some(reason);
+        let note = TransitionNote {
+            error,
+            ..TransitionNote::new(reason)
+        };
+        self.repo.transition(&mut run.task, to, note)?;
+        let kind = match to {
+            TaskState::Completed => "task_completed",
+            _ => "task_incomplete",
+        };
+        self.event(run, kind, None, json!({"reason": reason}))?;
+        self.repo.add_episode(&run.task, STRATEGY)
+    }
+
+    fn model(&self, role: Role) -> &str {
+        match role {
+            Role::Planner => &self.models.planner,
+            Role::Executor | Role::Corrector => &self.models.executor,
+            Role::Validator => &self.models.validator,
+        }
+    }
+
+    fn event(&mut self, run: &Run, kind: &str, role: Option<Role>, data: Value) -> Result<()> {
+        let event = Event {
+            role: role.map(|r| r.name().into()),
+            agent: role.map(|r| provider(self.model(r)).into()),
+            ..Event::new(kind, data)
+        };
+        self.repo.add_event(&run.task.id, &event)
+    }
+
+    /// Acrescenta campos à análise gravada na tarefa.
+    fn annotate(&mut self, run: &mut Run, fields: Value) -> Result<()> {
+        let analysis = run.task.analysis.get_or_insert_with(|| json!({}));
+        for (key, value) in fields.as_object().into_iter().flatten() {
+            analysis[key] = value.clone();
+        }
+        self.repo.save(&mut run.task)
+    }
+}
+
+fn check_cancelled(repo: &Repository, id: &str) -> Result<()> {
+    let task = repo.require(id)?;
+    if task.cancel_requested || task.status.is_terminal() {
+        return Err(Error::CancelRequested);
+    }
+    Ok(())
+}
+
+/// Nomes na raiz do projeto, para reconhecer tecnologia e caminhos citados no pedido.
+fn root_entries(project: &Path) -> Vec<String> {
+    let entries = fs::read_dir(project).into_iter().flatten().flatten();
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names
+}
+
+/// O caminho, o comando ou a busca de uma chamada, para acompanhamento.
+fn target(arguments: &str) -> String {
+    let value: Value = serde_json::from_str(arguments).unwrap_or_default();
+    let text = ["command", "pattern", "path"]
+        .iter()
+        .find_map(|name| value[*name].as_str())
+        .unwrap_or_default();
+    text.lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(120)
+        .collect()
+}
+
+/// Sinal periódico de que o dono da tarefa está vivo, em conexão própria.
+struct Heartbeat {
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Heartbeat {
+    fn start(database: &Path, id: &str) -> Self {
+        let (stop, stopped) = mpsc::channel();
+        let (database, id) = (database.to_owned(), id.to_owned());
+        let thread = std::thread::spawn(move || {
+            // Perder um sinal não derruba a tarefa.
+            let Ok(mut repo) = Repository::open(&database) else {
+                return;
+            };
+            let started = Instant::now();
+            loop {
+                let data = json!({
+                    "pid": std::process::id(), "elapsed_s": started.elapsed().as_secs(),
+                });
+                let _ = repo.add_event(&id, &Event::new("loop_progress", data));
+                if stopped.recv_timeout(HEARTBEAT) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    return;
+                }
+            }
+        });
+        Self {
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}

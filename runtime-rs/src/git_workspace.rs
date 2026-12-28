@@ -20,6 +20,8 @@ struct Snapshot {
     /// Raiz do repositório. Os caminhos do git são relativos a ela, e não ao
     /// projeto, quando o projeto é uma subpasta.
     root: PathBuf,
+    /// Pasta do projeto dentro do repositório ("" na raiz, "sub/pasta/" abaixo dela).
+    inside: String,
     /// `None` em repositório ainda sem commit.
     head: Option<String>,
     status: BTreeMap<String, String>,
@@ -58,12 +60,47 @@ impl Baseline {
         !self.repos.is_empty()
     }
 
+    /// Diff dos arquivos versionados de `files` desde o baseline, commitados ou não.
+    pub fn diff(&self, files: &BTreeSet<String>) -> String {
+        let mut text = String::new();
+        for (prefix, snapshot) in &self.repos {
+            let dir = snapshot.root.join(&snapshot.inside);
+            let paths: Vec<&str> = files
+                .iter()
+                .filter(|f| {
+                    // O arquivo do repositório filho não é do pai.
+                    !prefix.is_empty()
+                        || !self
+                            .repos
+                            .iter()
+                            .any(|(p, _)| !p.is_empty() && f.starts_with(p))
+                })
+                .filter_map(|f| f.strip_prefix(prefix.as_str()))
+                .collect();
+            // Em lotes: a linha de comando do Windows tem limite.
+            for batch in paths.chunks(100) {
+                let mut args = vec![
+                    "--literal-pathspecs",
+                    "diff",
+                    "--relative",
+                    "--no-color",
+                    "--no-ext-diff",
+                ];
+                args.push(snapshot.head.as_deref().unwrap_or("--cached"));
+                args.push("--");
+                args.extend(batch);
+                text.push_str(&git(&dir, &args).unwrap_or_default());
+            }
+        }
+        text
+    }
+
     pub fn changes(&self) -> Changes {
         let mut all = Changes::default();
         for (prefix, snapshot) in &self.repos {
             let (files, warning) = snapshot.changes();
-            all.files
-                .extend(files.into_iter().map(|f| format!("{prefix}{f}")));
+            let files = files.iter().map(|f| snapshot.project_relative(f));
+            all.files.extend(files.map(|f| format!("{prefix}{f}")));
             all.warnings.extend(warning.map(|w| {
                 let name = if prefix.is_empty() { "raiz" } else { prefix };
                 format!("{name}: {w}")
@@ -77,6 +114,7 @@ impl Snapshot {
     fn take(dir: &Path) -> Option<Self> {
         let root = git(dir, &["rev-parse", "--show-toplevel"])?;
         let root = PathBuf::from(root.trim_end_matches(['\r', '\n']));
+        let inside = git(dir, &["rev-parse", "--show-prefix"])?;
         let status = status(&root)?;
         let hashes = status
             .keys()
@@ -85,9 +123,18 @@ impl Snapshot {
         Some(Self {
             head: head(&root),
             root,
+            inside: inside.trim_end_matches(['\r', '\n']).to_owned(),
             status,
             hashes,
         })
+    }
+
+    /// De relativo ao repositório para relativo ao projeto.
+    fn project_relative(&self, path: &str) -> String {
+        path.strip_prefix(&self.inside).map_or_else(
+            || format!("{}{path}", "../".repeat(self.inside.matches('/').count())),
+            str::to_owned,
+        )
     }
 
     fn changes(&self) -> (BTreeSet<String>, Option<String>) {
@@ -180,8 +227,14 @@ fn split_nul(text: &str) -> impl Iterator<Item = &str> {
 
 /// Caminho -> código de status. O `-z` traz os nomes crus; sem ele o git
 /// escapa acentos ("a\303\247") e o caminho não existe no disco.
+///
+/// `--untracked-files=all`: sem ele uma pasta nova vira uma linha só, e um arquivo
+/// criado dentro de uma pasta que já não era versionada passaria despercebido.
 fn status(root: &Path) -> Option<BTreeMap<String, String>> {
-    let text = git(root, &["status", "--porcelain", "-z"])?;
+    let text = git(
+        root,
+        &["status", "--porcelain", "-z", "--untracked-files=all"],
+    )?;
     let mut entries = split_nul(&text);
     let mut map = BTreeMap::new();
     while let Some(entry) = entries.next() {

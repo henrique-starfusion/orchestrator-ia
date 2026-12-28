@@ -3,9 +3,12 @@
 
 use crate::{
     Error, Result,
+    documentation::Review,
     json::dumps,
     models::{TaskRecord, now_iso},
     state::TaskState,
+    testing::TestRun,
+    validation::Verdict,
 };
 use chrono::Utc;
 use rusqlite::{
@@ -14,7 +17,7 @@ use rusqlite::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{collections::BTreeSet, path::Path, time::Duration};
 
 /// Uma escrita é de uma linha só: esperar a vez é sempre melhor que falhar (0.4.74).
 const BUSY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -69,6 +72,18 @@ impl<'a> TransitionNote<'a> {
             error: None,
         }
     }
+}
+
+pub struct AgentRun<'a> {
+    pub role: &'a str,
+    pub agent: &'a str,
+    pub model: &'a str,
+    pub cwd: &'a str,
+    pub started_at: &'a str,
+    pub text: &'a str,
+    pub error: Option<&'a str>,
+    pub timed_out: bool,
+    pub changed_files: &'a BTreeSet<String>,
 }
 
 pub struct Repository {
@@ -161,44 +176,244 @@ impl Repository {
         note: TransitionNote<'_>,
     ) -> Result<()> {
         let tx = self.write()?;
-        if let Some(fresh) = get_task(&tx, &task.id)? {
-            task.status = fresh.status;
-            task.cancel_requested |= fresh.cancel_requested;
-            if task.error.is_none() {
-                task.error = fresh.error;
-            }
-        }
-        let from = task.status;
-        if from == to {
-            return Ok(());
-        }
-        if from.is_terminal() {
-            return Err(Error::AlreadyTerminal {
-                id: task.id.clone(),
-                status: from,
-                ignored: to,
-                reason: note.reason.to_owned(),
-            });
-        }
-        from.check_transition(to)?;
-        let mut next = task.clone();
-        next.status = to;
-        if let Some(error) = note.error {
-            next.error = Some(error.to_owned());
-        }
-        save_task(&tx, &mut next)?;
-        let mut event = Event::new(
-            "state_changed",
-            json!({
-                "from": from, "to": to, "reason": note.reason, "evidence": note.evidence,
-                "error": note.error, "summary": format!("{from} -> {to}"),
-            }),
-        );
-        event.agent = note.agent.map(str::to_owned);
-        insert_event(&tx, &task.id, &event)?;
+        let next = transition(&tx, task, to, note)?;
         tx.commit()?;
         *task = next;
         Ok(())
+    }
+
+    /// Ocupa o projeto e leva a task a ANALYZING, criando-a se for nova. A conferência
+    /// e a ocupação são uma transação só, então duas execuções nunca entram juntas.
+    pub fn admit(&mut self, task: &mut TaskRecord, note: TransitionNote<'_>) -> Result<()> {
+        let tx = self.write()?;
+        let active = tx
+            .prepare("SELECT id, status FROM tasks WHERE project_path = ?1 AND id <> ?2")?
+            .query_map([&task.project_path, &task.id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|(id, status)| Some((id, status.parse::<TaskState>().ok()?)))
+            .find(|(_, status)| status.is_active());
+        if let Some((id, status)) = active {
+            return Err(Error::WorkspaceBusy {
+                id,
+                status,
+                hint: if status == TaskState::WaitingForUser {
+                    " ou responda a ela com `resume`"
+                } else {
+                    ""
+                },
+            });
+        }
+        if get_task(&tx, &task.id)?.is_none() {
+            insert_task(&tx, task)?;
+            let prompt: String = task.prompt.chars().take(200).collect();
+            insert_event(
+                &tx,
+                &task.id,
+                &Event::new("task_created", json!({"prompt": prompt})),
+            )?;
+        }
+        let next = transition(&tx, task, TaskState::Analyzing, note)?;
+        tx.commit()?;
+        *task = next;
+        Ok(())
+    }
+
+    /// Cancela se a task ainda não terminou.
+    pub fn cancel(&mut self, id: &str, reason: &str) -> Result<TaskRecord> {
+        let mut task = self.require(id)?;
+        task.cancel_requested = true;
+        let note = TransitionNote {
+            agent: Some("runtime"),
+            error: Some(reason),
+            ..TransitionNote::new(reason)
+        };
+        match self.transition(&mut task, TaskState::Cancelled, note) {
+            Ok(()) => {
+                self.add_event(id, &Event::new("task_cancelled", json!({"reason": reason})))?;
+                Ok(task)
+            }
+            Err(Error::AlreadyTerminal { .. }) => self.require(id),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn add_agent_run(&mut self, task_id: &str, run: &AgentRun<'_>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO agent_runs (task_id, role, agent, model, command_json, cwd, started_at, \
+             finished_at, exit_code, timed_out, stdout, stderr, status, changed_files_json) \
+             VALUES (?1, ?2, ?3, ?4, '[]', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                task_id,
+                run.role,
+                run.agent,
+                run.model,
+                run.cwd,
+                run.started_at,
+                now_iso(),
+                i64::from(run.error.is_some()),
+                i64::from(run.timed_out),
+                run.text,
+                run.error.unwrap_or_default(),
+                if run.error.is_some() {
+                    "failed"
+                } else {
+                    "completed"
+                },
+                dumps(run.changed_files)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// `phase` marca as execuções anteriores à tarefa, como o Python faz.
+    pub fn add_test_run(&mut self, task_id: &str, run: &TestRun, phase: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO test_runs (task_id, command, category, exit_code, duration_s, stdout, \
+             stderr, status, discovery_source, failure_kind) \
+             VALUES (?1, ?2, 'unit', ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                task_id,
+                run.command,
+                run.exit_code,
+                run.duration_s,
+                run.stdout,
+                run.stderr,
+                run.status,
+                format!("{phase}{}", run.discovery_source),
+                run.failure_kind,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_validation(&mut self, task_id: &str, iteration: i64, v: &Verdict) -> Result<()> {
+        let tx = self.write()?;
+        tx.execute(
+            "INSERT INTO validation_rounds (task_id, iteration, status, score, payload_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![task_id, iteration, v.status(), v.score, dumps(v)?],
+        )?;
+        for issue in &v.blocking_issues {
+            tx.execute(
+                "INSERT INTO validation_issues (task_id, issue_id, severity, description, resolved) \
+                 VALUES (?1, ?2, 'blocking', ?3, 0)",
+                params![task_id, issue.id, issue.description],
+            )?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    pub fn was_rejected(&self, task_id: &str) -> Result<bool> {
+        let last: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM validation_rounds WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
+                [task_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(last.as_deref() == Some("rejected"))
+    }
+
+    pub fn add_iteration(
+        &mut self,
+        task: &TaskRecord,
+        score: f64,
+        action: &str,
+        notes: &Value,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO task_iterations (task_id, iteration, score, status, notes_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![task.id, task.iteration, score, action, dumps(notes)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_routing(&mut self, task_id: &str, strategy: &str, decision: &Value) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO routing_decisions (task_id, strategy, decision_json) VALUES (?1, ?2, ?3)",
+            params![task_id, strategy, dumps(decision)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_documentation(&mut self, task_id: &str, review: &Review) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO documentation_updates (task_id, required, reason, files_updated_json, \
+             files_reviewed_json, validation, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                task_id,
+                i64::from(review.required),
+                review.reason,
+                dumps(&review.files_updated)?,
+                dumps(&review.files_reviewed)?,
+                review.validation,
+                dumps(review)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Registro da task para as próximas e o placar da estratégia.
+    pub fn add_episode(&mut self, task: &TaskRecord, strategy: &str) -> Result<()> {
+        let success = task.status == TaskState::Completed;
+        let prompt: String = task.prompt.chars().take(300).collect();
+        let content = format!(
+            "task={} status={} success={} type={} prompt={prompt}",
+            task.id,
+            task.status,
+            if success { "True" } else { "False" },
+            task.task_type,
+        );
+        let meta = json!({
+            "status": task.status, "score": task.last_score,
+            "documentation": task.documentation_review,
+        });
+        let tx = self.write()?;
+        tx.execute(
+            "INSERT INTO memories (task_id, kind, content, meta_json, created_at) \
+             VALUES (?1, 'episode', ?2, ?3, ?4)",
+            params![task.id, content, dumps(&meta)?, db_now()],
+        )?;
+        tx.execute(
+            "INSERT INTO strategy_performance (strategy, runs, successes, failures, avg_score) \
+             VALUES (?1, 0, 0, 0, 0.0) ON CONFLICT (strategy) DO NOTHING",
+            [strategy],
+        )?;
+        tx.execute(
+            "UPDATE strategy_performance SET runs = runs + 1, successes = successes + ?2, \
+             failures = failures + 1 - ?2, \
+             avg_score = avg_score + coalesce((?3 - avg_score) / (runs + 1), 0) \
+             WHERE strategy = ?1",
+            params![strategy, i64::from(success), task.last_score],
+        )?;
+        Ok(tx.commit()?)
+    }
+
+    /// Memórias com mais palavras em comum com o pedido, entre as 100 mais recentes.
+    pub fn search_memories(&self, query: &str, limit: usize) -> Result<Vec<String>> {
+        let query = query.to_lowercase();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT content FROM memories ORDER BY id DESC LIMIT 100")?;
+        let contents = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut scored: Vec<(usize, String)> = contents
+            .into_iter()
+            .map(|content| {
+                let text = content.to_lowercase();
+                let hits = query.split_whitespace().filter(|w| text.contains(w));
+                (hits.count(), content)
+            })
+            .filter(|(hits, _)| *hits > 0)
+            .collect();
+        scored.sort_by_key(|(hits, _)| std::cmp::Reverse(*hits));
+        Ok(scored.into_iter().take(limit).map(|(_, c)| c).collect())
     }
 
     pub fn add_event(&mut self, task_id: &str, event: &Event) -> Result<()> {
@@ -390,6 +605,50 @@ fn save_task(conn: &Connection, task: &mut TaskRecord) -> Result<()> {
     }
     task.cancel_requested |= stored.cancel_requested;
     update_task(conn, task, &db_now())
+}
+
+fn transition(
+    conn: &Connection,
+    task: &mut TaskRecord,
+    to: TaskState,
+    note: TransitionNote<'_>,
+) -> Result<TaskRecord> {
+    if let Some(fresh) = get_task(conn, &task.id)? {
+        task.status = fresh.status;
+        task.cancel_requested |= fresh.cancel_requested;
+        if task.error.is_none() {
+            task.error = fresh.error;
+        }
+    }
+    let from = task.status;
+    if from == to {
+        return Ok(task.clone());
+    }
+    if from.is_terminal() {
+        return Err(Error::AlreadyTerminal {
+            id: task.id.clone(),
+            status: from,
+            ignored: to,
+            reason: note.reason.to_owned(),
+        });
+    }
+    from.check_transition(to)?;
+    let mut next = task.clone();
+    next.status = to;
+    if let Some(error) = note.error {
+        next.error = Some(error.to_owned());
+    }
+    save_task(conn, &mut next)?;
+    let mut event = Event::new(
+        "state_changed",
+        json!({
+            "from": from, "to": to, "reason": note.reason, "evidence": note.evidence,
+            "error": note.error, "summary": format!("{from} -> {to}"),
+        }),
+    );
+    event.agent = note.agent.map(str::to_owned);
+    insert_event(conn, &task.id, &event)?;
+    Ok(next)
 }
 
 fn insert_event(conn: &Connection, task_id: &str, event: &Event) -> Result<()> {

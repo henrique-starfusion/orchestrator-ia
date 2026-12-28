@@ -348,12 +348,10 @@ impl Toolbox {
             c.args(["-c", &a.command]);
             c
         };
+        ai_host::hide_credentials(&mut command);
         command
             .current_dir(&self.root)
-            // O comando vem do modelo: não herda a credencial do ai-host, e não
-            // pode abrir outra orquestração dentro desta.
-            .env_remove(ai_host::TOKEN_VAR)
-            .env_remove(ai_host::TOKEN_FILE_VAR)
+            // O comando não pode abrir outra orquestração dentro desta.
             .env("ORCHESTRATOR_CHILD_AGENT", "1");
         let keep = MAX_RESULT as u64 / 2;
         let output = process::run(&mut command, limit, Some(keep)).map_err(|e| e.to_string())?;

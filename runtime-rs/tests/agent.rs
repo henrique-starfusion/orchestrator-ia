@@ -1,89 +1,23 @@
 //! O laço contra um ai-host de mentira, que segue o contrato de `/v1/responses`.
 
+mod common;
+
+use common::{Server, calls, text};
 use orchestrator_runtime::{
     Error,
     agent::{self, Job, Outcome, Role},
     ai_host::AiHost,
 };
 use serde_json::{Value, json};
-use std::{
-    fs,
-    io::{BufRead, BufReader, Read, Write},
-    net::TcpListener,
-    path::Path,
-    thread::JoinHandle,
-    time::Duration,
-};
-
-/// Responde na ordem e devolve os corpos recebidos.
-fn serve(replies: Vec<(u16, Value)>) -> (String, JoinHandle<Vec<Value>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        let mut bodies = vec![];
-        for (status, reply) in replies {
-            let (stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream);
-            let (mut length, mut authorized) = (0, false);
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            assert_eq!(line.trim(), "POST /v1/responses HTTP/1.1");
-            loop {
-                line.clear();
-                reader.read_line(&mut line).unwrap();
-                let lower = line.trim().to_lowercase();
-                if lower.is_empty() {
-                    break;
-                }
-                if let Some(v) = lower.strip_prefix("content-length:") {
-                    length = v.trim().parse().unwrap();
-                }
-                authorized |= lower == "authorization: bearer segredo";
-            }
-            assert!(authorized);
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            bodies.push(serde_json::from_slice(&body).unwrap());
-            let reply = reply.to_string();
-            write!(
-                reader.get_mut(),
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                reply.len()
-            )
-            .unwrap();
-        }
-        bodies
-    });
-    (url, server)
-}
-
-fn calls(list: &[(&str, Value)]) -> (u16, Value) {
-    let output: Vec<Value> = list
-        .iter()
-        .enumerate()
-        .map(|(i, (name, args))| {
-            json!({"type": "function_call", "status": "completed", "id": format!("fc_{name}_{i}"),
-                "call_id": format!("call_{name}_{i}"), "name": name, "arguments": args.to_string()})
-        })
-        .collect();
-    (200, json!({"status": "completed", "output": output}))
-}
-
-fn text(content: &str) -> (u16, Value) {
-    (
-        200,
-        json!({"status": "completed", "output": [{"type": "message", "role": "assistant",
-            "content": [{"type": "output_text", "text": content}]}]}),
-    )
-}
+use std::{fs, path::Path, time::Duration};
 
 fn run(
     project: &Path,
     role: Role,
     replies: Vec<(u16, Value)>,
 ) -> (Result<Outcome, Error>, Vec<Value>) {
-    let (url, server) = serve(replies);
-    let host = AiHost::new(&url, "segredo", None, Duration::from_secs(10)).unwrap();
+    let server = Server::start(replies);
+    let host = AiHost::new(&server.url, "segredo", None, Duration::from_secs(10)).unwrap();
     let job = Job {
         role,
         model: "codex/default",
@@ -91,9 +25,10 @@ fn run(
         project,
         timeout: Duration::from_secs(60),
         max_rounds: 5,
+        format: None,
     };
-    let result = agent::run(&host, &job, &mut |_, _| {});
-    (result, server.join().unwrap())
+    let result = agent::run(&host, &job, &mut |_, _| Ok(()));
+    (result, server.finish())
 }
 
 fn result_of(body: &Value, call_id: &str) -> String {

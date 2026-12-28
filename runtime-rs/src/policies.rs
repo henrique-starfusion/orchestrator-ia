@@ -1,0 +1,98 @@
+//! Limites do fluxo, lidos de `.orchestrator/config/policies.json` (`config.py`).
+
+use crate::{Error, Result, agent::Role};
+use serde_json::Value;
+use std::{fs, path::Path, time::Duration};
+
+#[derive(Clone, Debug)]
+pub struct Policies {
+    pub maximum_iterations: i64,
+    pub same_issue_repeat_limit: usize,
+    pub max_plan_continuations: usize,
+    pub minimum_validation_score: f64,
+    pub maximum_duration_seconds: i64,
+    /// Planejador, executor, corretor, validador e testes, em segundos.
+    timeouts: [(&'static str, u64); 5],
+}
+
+impl Default for Policies {
+    fn default() -> Self {
+        Self {
+            maximum_iterations: 3,
+            same_issue_repeat_limit: 2,
+            max_plan_continuations: 5,
+            minimum_validation_score: 0.9,
+            maximum_duration_seconds: 3600,
+            timeouts: [
+                ("planner", 900),
+                ("executor", 2400),
+                ("corrector", 2400),
+                ("validator", 1200),
+                ("tester", 600),
+            ],
+        }
+    }
+}
+
+impl Policies {
+    /// Arquivo ausente vale o padrão. Arquivo ilegível é erro: ignorá-lo trocaria
+    /// em silêncio os limites que o dono escolheu.
+    pub fn load(project: &Path) -> Result<Self> {
+        let path = project.join(".orchestrator/config/policies.json");
+        let mut policies = Self::default();
+        if path.is_file() {
+            let bytes = fs::read(&path)?;
+            let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+            let raw: Value = serde_json::from_slice(text)
+                .map_err(|e| Error::Workspace(format!("{}: {e}", path.display())))?;
+            policies.apply(&raw);
+        }
+        // Uma volta com correção precisa caber no prazo da tarefa (bug-104).
+        let time = |name| policies.seconds(name) as i64;
+        let floor = time("planner")
+            + time("executor")
+            + time("corrector")
+            + 2 * time("validator")
+            + time("tester");
+        policies.maximum_duration_seconds = policies.maximum_duration_seconds.max(floor);
+        Ok(policies)
+    }
+
+    fn apply(&mut self, raw: &Value) {
+        let positive = |name: &str| raw[name].as_i64().filter(|n| *n > 0);
+        if let Some(n) = positive("maximum_iterations") {
+            self.maximum_iterations = n;
+        }
+        if let Some(n) = positive("same_issue_repeat_limit") {
+            self.same_issue_repeat_limit = n as usize;
+        }
+        if let Some(n) = raw["max_plan_continuations"].as_u64() {
+            self.max_plan_continuations = n as usize;
+        }
+        if let Some(n) = raw["minimum_validation_score"].as_f64() {
+            self.minimum_validation_score = n;
+        }
+        if let Some(n) = positive("maximum_duration_seconds") {
+            self.maximum_duration_seconds = n;
+        }
+        for (name, seconds) in &mut self.timeouts {
+            // Inteiro ou {"run_timeout": N, "idle_timeout": M}.
+            let value = &raw["agent_timeout_by_role"][*name];
+            let limit = value.as_u64().or(value["run_timeout"].as_u64());
+            if let Some(n) = limit.filter(|n| *n > 0) {
+                *seconds = n;
+            }
+        }
+    }
+
+    fn seconds(&self, name: &str) -> u64 {
+        self.timeouts
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map_or(1800, |(_, s)| *s)
+    }
+
+    pub fn timeout(&self, role: Role) -> Duration {
+        Duration::from_secs(self.seconds(role.name()))
+    }
+}

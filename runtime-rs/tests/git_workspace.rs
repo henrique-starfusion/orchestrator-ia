@@ -143,7 +143,33 @@ fn project_in_a_subfolder_of_the_repository() {
     let baseline = Baseline::capture(&project);
     fs::write(project.join("a.txt"), "3").unwrap();
     commit(dir.path(), "sub/a.txt");
-    assert_eq!(files(&baseline), ["sub/a.txt"]);
+    fs::write(dir.path().join("fora.txt"), "x").unwrap();
+    assert_eq!(files(&baseline), ["../fora.txt", "a.txt"]);
+    let diff = baseline.diff(&baseline.changes().files);
+    assert!(diff.contains("+++ b/a.txt\n@@ -1 +1 @@\n-1\n"), "{diff}");
+}
+
+#[test]
+fn new_file_in_an_untracked_folder() {
+    let dir = repo();
+    fs::create_dir(dir.path().join("pasta")).unwrap();
+    fs::write(dir.path().join("pasta/velho.txt"), "x").unwrap();
+    let baseline = Baseline::capture(dir.path());
+    fs::write(dir.path().join("pasta/novo.txt"), "x").unwrap();
+    assert_eq!(files(&baseline), ["pasta/novo.txt"]);
+}
+
+#[test]
+fn diff_covers_committed_and_loose_work_of_each_repository() {
+    let dir = repo();
+    let child = dir.path().join("api");
+    repo_at(&child);
+    let baseline = Baseline::capture(dir.path());
+    fs::write(dir.path().join("seed.txt"), "pai\n").unwrap();
+    fs::write(child.join("seed.txt"), "filho\n").unwrap();
+    commit(&child, "seed.txt");
+    let diff = baseline.diff(&baseline.changes().files);
+    assert!(diff.contains("+pai") && diff.contains("+filho"), "{diff}");
 }
 
 #[test]

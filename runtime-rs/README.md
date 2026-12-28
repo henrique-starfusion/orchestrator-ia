@@ -25,6 +25,8 @@ provedor do modelo, também como antes.
 
 ```sh
 cargo build --release
+orchestrator-runtime-rs run --prompt "..."            # o fluxo inteiro
+orchestrator-runtime-rs resume <id> ...              # responde a uma pergunta e continua
 orchestrator-runtime-rs agent run --role executor --model claude/default --prompt "..."
 orchestrator-runtime-rs task list|logs|artifacts     # somente leitura
 ```
@@ -38,7 +40,29 @@ orchestrator-runtime-rs task list|logs|artifacts     # somente leitura
 
 Este repositório é público. Não grave nele endereço, token ou certificado.
 
+## O fluxo de `run`
+
+1. **Planejar**: um agente que só lê escreve o plano, entregue a quem desenvolve.
+2. **Desenvolver**: o executor altera os arquivos.
+3. **Testar**: as suítes encontradas no projeto rodam. Falha que já existia antes da
+   tarefa não conta contra ela.
+4. **Validar**: um modelo de outro provedor lê o resultado, o diff e a saída dos testes.
+5. **Corrigir**: suíte quebrada ou reprovação volta ao executor e repete 3 e 4, até
+   aprovar ou chegar ao limite de voltas.
+
+`run` sai com 0 só quando a tarefa foi concluída, com 3 quando espera uma resposta
+(use `resume`) e com 130 em Ctrl+C, que cancela a tarefa. Um projeto executa uma tarefa
+por vez: enquanto não há fila, a segunda é recusada.
+
 ## Diferenças intencionais em relação ao Python
+
+- Sem validação independente a tarefa termina INCOMPLETE, nunca aprovada. Vale também
+  quando o ai-host troca a rota e o validador acaba no provedor de quem escreveu.
+- O plano do modelo chega ao executor. No Python ele se perdia.
+- Relatório do executor e veredito vêm em JSON com esquema, não extraídos por regex.
+- Projeto sem suíte de testes não é reprovado por isso, e a mera existência da pasta
+  `tests` não vale como aprovação: o validador julga.
+- A revisão de documentação só confere os links dos `.md` alterados.
 
 - Trabalho commitado pelo executor aparece nos arquivos alterados (issue #30). Se o
   histórico for reescrito ou a branch mudar, o resultado traz um aviso.
@@ -56,9 +80,11 @@ Base de comparação: runtime Python 0.4.85. Um banco de versão mais nova é re
 | Arquivos alterados | pronto |
 | Cliente do ai-host, ferramentas e laço de um agente | pronto, testado contra servidor simulado |
 | `task list`, `logs`, `artifacts` | pronto |
+| Planejar, desenvolver, testar, validar e corrigir: `run` e `resume` | pronto, testado contra servidor simulado |
 | Esquema de eventos e subtarefas posterior à 0.4.85 | falta |
-| Fluxo completo: `run`, planejamento, roteamento, testes, validação, correção, memória | falta |
-| Fila, concorrência, `status`, `watch`, `cancel`, `resume` | falta |
+| Teste com o ai-host real e no Windows | falta |
+| Skills, regras e agentes do projeto nos prompts, aprendizado na memória, execução paralela | falta |
+| Fila, concorrência, `status`, `watch`, `cancel` | falta |
 | Servidor MCP | falta |
 | Troca em `bin/orchestrator.js` e distribuição do binário | falta |
 

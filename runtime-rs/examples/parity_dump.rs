@@ -1,10 +1,11 @@
 //! Apoio a `parity/check.py`: expõe funções internas para comparar com o Python.
 
 use orchestrator_runtime::{
+    analysis, integrity,
     models::TaskRecord,
     repository::{Repository, TransitionNote},
     state::TaskState,
-    text,
+    testing, text,
 };
 use serde_json::{Value, json};
 use std::{env, io, path::Path};
@@ -32,6 +33,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|t| (text::task_preview(t), text::repair_mojibake(t)))
                 .collect();
             println!("{}", serde_json::to_string(&rows)?);
+        }
+        "analysis" => {
+            let input: Vec<(String, Vec<String>)> = serde_json::from_reader(io::stdin())?;
+            let rows: Vec<_> = input
+                .iter()
+                .map(|(prompt, entries)| analysis::analyze(prompt, entries))
+                .collect();
+            println!("{}", serde_json::to_string(&rows)?);
+        }
+        "integrity" => {
+            let input: Vec<String> = serde_json::from_reader(io::stdin())?;
+            let rows: Vec<_> = input.iter().map(|diff| integrity::analyze(diff)).collect();
+            println!("{}", serde_json::to_string(&rows)?);
+        }
+        "suites" => {
+            let suites = testing::discover(Path::new(&args[2]), &args[3..]);
+            println!("{}", serde_json::to_string(&suites)?);
         }
         "write" => {
             let mut repo = Repository::open(Path::new(&args[2]))?;

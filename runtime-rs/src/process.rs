@@ -4,9 +4,11 @@
 //! leitura aberta depois de o pai morrer (bug-059). No prazo, a árvore inteira morre.
 
 use std::{
+    collections::BTreeSet,
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     process::{Child, Command, Stdio},
+    sync::{Mutex, PoisonError},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -36,6 +38,7 @@ pub fn run(command: &mut Command, limit: Duration, keep_last: Option<u64>) -> io
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(command, 0);
     let mut child = command.spawn()?;
+    let _running = Running::register(child.id());
     let deadline = Instant::now() + limit;
     let mut pause = Duration::from_millis(2);
     let (code, timed_out) = loop {
@@ -67,21 +70,57 @@ fn read_back(file: &mut File, keep_last: Option<u64>) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Filhos em execução, para que um Ctrl+C não deixe nenhum para trás.
+static RUNNING: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+struct Running(u32);
+
+impl Running {
+    fn register(pid: u32) -> Self {
+        RUNNING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(pid);
+        Self(pid)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// Encerra todos os filhos deste processo. Só para quando ele vai sair.
+pub fn kill_running() {
+    let running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+    for pid in running.iter() {
+        kill_group(*pid);
+    }
+}
+
 fn kill_tree(child: &mut Child) {
+    kill_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn kill_group(pid: u32) {
     #[cfg(unix)]
     {
         use nix::{
             sys::signal::{Signal, killpg},
             unistd::Pid,
         };
-        let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+        let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
     }
     #[cfg(windows)]
     let _ = Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .args(["/T", "/F", "/PID", &pid.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    let _ = child.kill();
-    let _ = child.wait();
 }

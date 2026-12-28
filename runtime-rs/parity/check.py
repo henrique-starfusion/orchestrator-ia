@@ -7,15 +7,23 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import sqlite3
 import subprocess
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from orchestrator_runtime.cli import _task_preview
 from orchestrator_runtime.errors import InvalidTransitionError
+from orchestrator_runtime.events import EventType
 from orchestrator_runtime.memory.database import create_session_factory
+from orchestrator_runtime.planning.analyzer import CriteriaBuilder, TaskAnalyzer
+from orchestrator_runtime.planning.loops import LOOPS
 from orchestrator_runtime.tasks.models import AcceptanceCriterion, TaskRecord
 from orchestrator_runtime.tasks.repository import TaskRepository
 from orchestrator_runtime.tasks.state_machine import (
@@ -23,7 +31,9 @@ from orchestrator_runtime.tasks.state_machine import (
     TaskState,
     assert_transition,
 )
+from orchestrator_runtime.testing.discovery import TestRunner
 from orchestrator_runtime.textutil import repair_mojibake
+from orchestrator_runtime.validation.test_integrity import analyze_diff
 
 CRATE = Path(__file__).resolve().parents[1]
 BIN = CRATE / "target" / "debug"
@@ -80,6 +90,165 @@ def check_text() -> None:
     wrong = [(s, r, p) for s, r, p in zip(samples, rust, python) if r != p]
     assert not wrong, f"{len(wrong)} textos divergem, por exemplo {wrong[:3]}"
     print(f"ok  prévia e mojibake em {len(samples)} textos")
+
+
+def check_analysis() -> None:
+    """Tipo, risco, roteiro, escopo e critérios do mesmo pedido, nos dois."""
+    rng = random.Random(11)
+    words = [k.rstrip("*") for loop in LOOPS.values() for k in loop.keywords]
+    pieces = words + [
+        "Implemente", "corrigir o erro", "corrige", "não corrigir", "se for bug,", "trata-se de",
+        "auditar", "analisar", "Revisar a segurança", "security review", "arquitetura",
+        "design do sistema", "documentação", "README", "changelog", "testes", "pytest", "fix",
+        "sem criar função soma", "criar função soma(a, b)", "src/api/a.py", "./docs/x.md,",
+        "outro/lugar", "C:/abs/x", "../fora/y", "0.4.1", "C#", "rust", " go ", "crie o módulo",
+        "\n", "\n", ". ", "; ", ": ", "\nAC-001: a suite de testes passa\n",
+        "\n- AC-2 (obrigatório) - gerar relatório em docs/r.md.\n", "\nAC-3: curto\n",
+        "Critérios: abrir o arquivo; responder em docs/a.md; ok. Depois", "\nCritérios de aceite:\n",
+        "\n- primeiro item da lista.\n2) segundo item da lista\n", "/bug", "/loop-review x",
+        "palavra qualquer sem sentido algum " * 4,
+    ]
+    roots = [[], ["src", "docs", "package.json"], ["pyproject.toml", "src"], ["App.csproj"]]
+    samples = [
+        (rng.choice([" ", " ", "", "-"]).join(rng.choices(pieces, k=rng.randint(1, 9))),
+         rng.choice(roots))
+        for _ in range(20000)
+    ]
+    samples = [s for s in samples if s[0].strip()]
+    rust = json.loads(run("examples/parity_dump", "analysis", stdin=json.dumps(samples)))
+    wrong = []
+    for (prompt, entries), got in zip(samples, rust):
+        expected = TaskAnalyzer().analyze(prompt, entries)
+        expected.acceptance_criteria = CriteriaBuilder().build(prompt, expected)
+        expected = expected.model_dump(mode="json")
+        if got != expected:
+            wrong.append((prompt, {k: (got[k], v) for k, v in expected.items() if got[k] != v}))
+    assert not wrong, f"{len(wrong)} análises divergem, por exemplo {wrong[:3]}"
+    print(f"ok  análise e critérios de {len(samples)} pedidos")
+
+
+def check_integrity() -> None:
+    rng = random.Random(13)
+    lines = [
+        "+    assert x == 1", "-    assert x == 1", "-  expect(a).toBe(1)", "+  expect(a).toBe(2)",
+        "-def test_a():", "+def test_b():", "+@pytest.mark.skip", "+ it.skip('x', () => {",
+        "- it('x', () => {", "+[Ignore]", "-[Fact]", " contexto", "@@ -1 +1 @@", "+nada", "-func TestX(t",
+    ]
+    paths = ["tests/test_a.py", "src/a.py", "web/a.spec.ts", "Api/ContaTests.cs", "contest/a.go"]
+
+    def diff() -> str:
+        out = []
+        for path in rng.sample(paths, k=rng.randint(1, 3)):
+            out += [f"diff --git a/{path} b/{path}", f"--- a/{path}", f"+++ b/{path}"]
+            out += rng.choices(lines, k=rng.randint(0, 8))
+        return "\n".join(out)
+
+    diffs = [diff() for _ in range(3000)]
+    rust = json.loads(run("examples/parity_dump", "integrity", stdin=json.dumps(diffs)))
+    same(
+        f"sinais de teste enfraquecido em {len(diffs)} diffs",
+        [[(f["kind"], f["path"]) for f in found] for found in rust],
+        [[(f.kind, f.path) for f in analyze_diff(d)] for d in diffs],
+    )
+
+
+def check_suites(tmp: Path) -> None:
+    """Descoberta das suítes. O Python só a expõe junto da execução, então troca o executor."""
+
+    def python(project: Path, dirs: list[str]) -> list[tuple[str, str]]:
+        seen: list[tuple[str, str]] = []
+
+        class Recorder:
+            def run(self, command, cwd, **_):
+                where = Path(cwd).relative_to(project).as_posix()
+                seen.append((" ".join(command), "" if where == "." else where))
+                return SimpleNamespace(exit_code=0, timed_out=False, stdout="", stderr="")
+
+        with mock.patch("orchestrator_runtime.testing.discovery.which", lambda name: name):
+            TestRunner(Recorder()).run_all(project, extra_dirs=dirs)
+        return seen
+
+    layouts = {
+        "raiz": ["package.json", "node_modules/x/test_a.py", "Cargo.toml", "go.mod", "pom.xml"],
+        "dotnet": ["B.csproj", "A.slnx", "src/x/C.csproj"],
+        "subpastas": [
+            "src/back/App.sln", "src/web/package.json", "src/web/node_modules/a.js",
+            "a/b/c/go.mod", ".oculta/go.mod", "build/go.mod", "py/tests/unit/a.py",
+        ],
+        "filhos": ["api/.git/HEAD", "api/go.mod", "web/.git/HEAD", "web/build.gradle.kts"],
+        "makefile": ["Makefile"],
+        "vazio": [],
+    }
+    for name, files in layouts.items():
+        project = tmp / "suites" / name
+        project.mkdir(parents=True)
+        for file in files:
+            (project / file).parent.mkdir(parents=True, exist_ok=True)
+            (project / file).write_text("test:\n" if file == "Makefile" else "{}")
+        changed = ["api/main.go", "solto.txt"] if name == "filhos" else []
+        rust = json.loads(run("examples/parity_dump", "suites", str(project), *changed))
+        got = [(" ".join(s["command"]), s["dir"]) for s in rust]
+        got = [(c.replace("python -m pytest", "pytest"), d) for c, d in got]
+        same(f"suítes em '{name}'", got, python(project, ["api"] if changed else []))
+
+
+def check_run(tmp: Path) -> None:
+    """O binário de ponta a ponta, e o Python lendo a tarefa que ele deixou."""
+
+    def text(content: str) -> dict:
+        return {"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": content}]}
+
+    write = {"type": "function_call", "call_id": "c1", "name": "write_file",
+             "arguments": json.dumps({"path": "valor.txt", "content": "1"})}
+    report = {"status": "done", "summary": "gravei", "remaining": [], "question": "", "options": []}
+    verdict = {"approved": True, "score": 0.95, "blocking_issues": [],
+               "non_blocking_issues": [], "summary": "ok"}
+    replies = [text("plano"), write, text(json.dumps(report)), text(json.dumps(verdict))]
+
+    class Host(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = json.dumps({"status": "completed", "output": [replies.pop(0)]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    project = tmp / "fluxo"
+    (project / ".orchestrator").mkdir(parents=True)
+    (project / "README.md").write_text("# x\n")
+    server = HTTPServer(("127.0.0.1", 0), Host)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {
+        "ORCHESTRATOR_AI_HOST_URL": f"http://127.0.0.1:{server.server_port}/v1",
+        "ORCHESTRATOR_AI_HOST_TOKEN": "t",
+    }
+    with mock.patch.dict(os.environ, env):
+        raw = run("orchestrator-runtime-rs", "run", "--json", "--project", str(project),
+                  "--prompt", "Implemente valor.txt")
+    server.shutdown()
+    written = json.loads(raw)
+    repo = TaskRepository(str(project / ".orchestrator/data/orchestrator.db"))
+    task = repo.get(written["task"]["id"])
+    assert task is not None
+    clock = {"created_at", "updated_at"}
+    same(
+        "Python lê a tarefa executada pelo Rust",
+        {k: v for k, v in written["task"].items() if k not in clock},
+        task.model_dump(mode="json", exclude=clock),
+    )
+    assert task.status is TaskState.COMPLETED and written["changed_files"] == ["valor.txt"]
+    last = repo.last_validation_round(task.id)
+    assert last is not None and (last["status"], last["score"]) == ("approved", 0.95), last
+    assert repo.changed_files_reported(task.id) == ["valor.txt"]
+    assert repo.search_memories("valor.txt")[0]["kind"] == "episode"
+    known = {e.value for e in EventType}
+    assert {e["type"] for e in repo.list_events(task.id)} <= known
+    print("ok  validação, arquivos, memória e eventos dessa tarefa")
 
 
 def schema(path: Path) -> list[str]:
@@ -163,8 +332,12 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as raw:
         check_states()
         check_text()
+        check_analysis()
+        check_integrity()
+        check_suites(Path(raw))
         check_database(Path(raw))
         check_cli(Path(raw))
+        check_run(Path(raw))
 
 
 if __name__ == "__main__":

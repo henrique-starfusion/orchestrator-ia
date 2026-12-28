@@ -1,0 +1,430 @@
+//! O fluxo inteiro contra um ai-host de mentira: planejar, desenvolver, testar, validar e corrigir.
+
+mod common;
+
+use common::{Reply, Server, calls, text};
+use orchestrator_runtime::{
+    Error, Result,
+    ai_host::AiHost,
+    flow::{Flow, Models, Summary},
+    models::TaskRecord,
+    policies::Policies,
+    repository::Repository,
+    state::TaskState,
+    workspace::database_path,
+};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::{fs, path::Path, process::Command, time::Duration};
+use tempfile::TempDir;
+
+fn project() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(".orchestrator/data")).unwrap();
+    fs::write(dir.path().join("README.md"), "# Projeto\n").unwrap();
+    dir
+}
+
+fn write(path: &str, content: &str) -> Reply {
+    calls(&[("write_file", json!({"path": path, "content": content}))])
+}
+
+fn report(status: &str, summary: &str, extra: Value) -> Reply {
+    let mut body = json!({
+        "status": status, "summary": summary, "remaining": [], "question": "", "options": [],
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    text(&body.to_string())
+}
+
+fn done() -> Reply {
+    report("done", "fiz", json!({}))
+}
+
+fn verdict(approved: bool, issues: &[&str]) -> Reply {
+    text(
+        &json!({
+            "approved": approved, "score": if approved { 1.0 } else { 0.5 },
+            "blocking_issues": issues, "non_blocking_issues": [], "summary": "li o código",
+        })
+        .to_string(),
+    )
+}
+
+fn error(status: u16) -> Reply {
+    (status, json!({"error": {"code": "x", "message": "falhou"}}))
+}
+
+fn models() -> Models {
+    Models {
+        planner: "claude/default".into(),
+        executor: "codex/default".into(),
+        validator: "claude/default".into(),
+    }
+}
+
+fn start(
+    project: &Path,
+    task: TaskRecord,
+    models: Models,
+    replies: Vec<Reply>,
+    observe: &mut dyn FnMut(&str),
+) -> (Result<Summary>, Vec<Value>) {
+    let server = Server::start(replies);
+    let host = AiHost::new(&server.url, "segredo", None, Duration::from_secs(10)).unwrap();
+    let database = database_path(project);
+    let result = Flow {
+        repo: Repository::open(&database).unwrap(),
+        database: &database,
+        host: &host,
+        project,
+        policies: Policies::load(project).unwrap(),
+        models,
+        report: observe,
+    }
+    .run(task);
+    (result, server.finish())
+}
+
+fn task(project: &Path, prompt: &str) -> TaskRecord {
+    TaskRecord::new(prompt, &project.to_string_lossy())
+}
+
+fn run(project: &Path, replies: Vec<Reply>) -> (Summary, Vec<Value>) {
+    let task = task(project, "Implemente o valor em valor.txt");
+    let (result, bodies) = start(project, task, models(), replies, &mut |_| {});
+    let summary = result.unwrap();
+    println!("{:?} {:?}", summary.task.status, summary.task.error);
+    (summary, bodies)
+}
+
+fn prompt(body: &Value) -> &str {
+    body["input"][0]["content"].as_str().unwrap()
+}
+
+fn states(project: &Path, id: &str) -> Vec<String> {
+    let repo = Repository::open(&database_path(project)).unwrap();
+    let events = repo.list_events(id).unwrap();
+    events
+        .iter()
+        .filter(|e| e.kind == "state_changed")
+        .map(|e| e.data["to"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn count(project: &Path, table: &str) -> i64 {
+    Connection::open(database_path(project))
+        .unwrap()
+        .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+#[cfg(unix)] // a suíte é um Makefile
+#[test]
+fn plans_develops_tests_validates_and_corrects() {
+    let dir = project();
+    fs::write(
+        dir.path().join("Makefile"),
+        "test:\n\t@test ! -f valor.txt || grep -q certo valor.txt || (echo valor ruim; exit 1)\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("AGENTS.md"), "Use tabs.").unwrap();
+    let (summary, bodies) = run(
+        dir.path(),
+        vec![
+            text("1. gravar o valor"),
+            write("valor.txt", "errado"),
+            done(),
+            verdict(false, &["valor.txt:1 deveria dizer certo"]),
+            write("valor.txt", "certo"),
+            report("done", "corrigi", json!({})),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(summary.task.iteration, 2);
+    assert_eq!(summary.task.last_score, Some(1.0));
+    assert_eq!(summary.report, "corrigi");
+    assert!(summary.changed_files.iter().eq(["valor.txt"]));
+    assert_eq!(
+        states(dir.path(), &summary.task.id),
+        [
+            "ANALYZING",
+            "RETRIEVING_MEMORY",
+            "PLANNING",
+            "SELECTING_AGENTS",
+            "EXECUTING",
+            "TESTING",
+            "VALIDATING",
+            "CORRECTING",
+            "EXECUTING",
+            "TESTING",
+            "VALIDATING",
+            "UPDATING_DOCUMENTATION",
+            "CONSOLIDATING",
+            "COMPLETED",
+        ]
+    );
+    let used: Vec<_> = bodies
+        .iter()
+        .map(|b| b["model"].as_str().unwrap())
+        .collect();
+    let (claude, codex) = ("claude/default", "codex/default");
+    assert_eq!(used, [claude, codex, codex, claude, codex, codex, claude]);
+    assert!(prompt(&bodies[1]).contains("1. gravar o valor"));
+    assert!(
+        bodies[1]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Use tabs.")
+    );
+    assert_eq!(bodies[1]["text"]["format"]["type"], "json_schema");
+    // O corretor recebe a saída da suíte e o que o validador apontou.
+    let correction = prompt(&bodies[4]);
+    assert!(correction.contains("valor ruim"), "{correction}");
+    assert!(correction.contains("deveria dizer certo"), "{correction}");
+    // O validador só lê.
+    let tools = bodies[3]["tools"].as_array().unwrap();
+    assert!(
+        tools
+            .iter()
+            .all(|t| t["name"] != "write_file" && t["name"] != "run_command")
+    );
+    // Uma antes da tarefa e uma por volta.
+    assert_eq!(count(dir.path(), "test_runs"), 3);
+    assert_eq!(count(dir.path(), "validation_rounds"), 2);
+    assert_eq!(count(dir.path(), "agent_runs"), 5);
+    assert_eq!(count(dir.path(), "memories"), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_suite_that_already_failed_does_not_count_against_the_task() {
+    let dir = project();
+    fs::write(dir.path().join("Makefile"), "test:\n\t@exit 1\n").unwrap();
+    let (summary, _) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(summary.tests[0].failure_kind, Some("preexisting"));
+}
+
+/// Issue #30: o executor commita e a árvore fica limpa.
+#[test]
+fn committed_work_reaches_the_validator() {
+    let dir = project();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .status();
+        assert!(status.unwrap().success());
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Teste"]);
+    git(&["config", "user.email", "teste@example.com"]);
+    fs::write(dir.path().join(".gitignore"), ".orchestrator/\n").unwrap();
+    fs::write(dir.path().join("valor.txt"), "antigo\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "inicial"]);
+    let commit = json!({"command": "git add valor.txt; git commit -q -m entrega"});
+    let (summary, bodies) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            write("valor.txt", "novo\n"),
+            calls(&[("run_command", commit)]),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert!(summary.changed_files.iter().eq(["valor.txt"]));
+    let seen = prompt(&bodies[4]);
+    assert!(seen.contains("-antigo\n+novo"), "{seen}");
+}
+
+#[test]
+fn work_nobody_validated_is_not_approved() {
+    let dir = project();
+    let replies = || vec![text("plano"), write("valor.txt", "1"), done()];
+    let mut dead = replies();
+    dead.push(error(500));
+    let (summary, _) = run(dir.path(), dead);
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    let reason = Some("independent_validation_unavailable");
+    assert_eq!(summary.task.error.as_deref(), reason);
+
+    // O ai-host trocou o validador para o provedor que escreveu.
+    let mut rerouted = replies();
+    let (status, mut body) = verdict(true, &[]);
+    body["model"] = json!("codex/default");
+    rerouted.push((status, body));
+    let (summary, _) = run(dir.path(), rerouted);
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    assert_eq!(summary.task.error.as_deref(), reason);
+}
+
+#[test]
+fn asks_waits_and_resumes_with_the_answer() {
+    let dir = project();
+    let ask = json!({"question": "Qual moeda?", "options": ["real", "dólar"]});
+    let (summary, _) = run(
+        dir.path(),
+        vec![text("plano"), report("needs_decision", "", ask)],
+    );
+    let mut waiting = summary.task;
+    assert_eq!(waiting.status, TaskState::WaitingForUser);
+    assert_eq!(waiting.iteration, 0);
+
+    // Enquanto espera, o projeto continua ocupado.
+    let other = task(dir.path(), "Outra tarefa qualquer");
+    let (busy, _) = start(dir.path(), other, models(), vec![], &mut |_| {});
+    assert!(matches!(busy, Err(Error::WorkspaceBusy { .. })));
+
+    waiting.analysis.as_mut().unwrap()["user_message"] = json!("real");
+    let replies = vec![
+        text("plano"),
+        write("valor.txt", "R$"),
+        done(),
+        verdict(true, &[]),
+    ];
+    let (result, bodies) = start(dir.path(), waiting, models(), replies, &mut |_| {});
+    assert_eq!(result.unwrap().task.status, TaskState::Completed);
+    assert!(prompt(&bodies[1]).contains("Pergunta: Qual moeda?\nResposta: real"));
+}
+
+#[test]
+fn an_unfinished_plan_continues_without_spending_an_iteration() {
+    let dir = project();
+    let (summary, bodies) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            write("a.txt", "1"),
+            report(
+                "incomplete",
+                "metade",
+                json!({"remaining": ["criar b.txt"]}),
+            ),
+            write("b.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(summary.task.iteration, 1);
+    assert!(summary.changed_files.iter().eq(["a.txt", "b.txt"]));
+    assert!(prompt(&bodies[3]).contains("Falta:\n- criar b.txt"));
+}
+
+#[test]
+fn stops_at_the_limits() {
+    let dir = project();
+    let mut replies = vec![text("plano")];
+    for problem in ["um problema", "outro problema", "mais um problema"] {
+        replies.extend([
+            write("valor.txt", problem),
+            done(),
+            verdict(false, &[problem]),
+        ]);
+    }
+    let (summary, _) = run(dir.path(), replies);
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    assert_eq!(summary.task.error.as_deref(), Some("maximum_iterations"));
+
+    // O mesmo problema duas vezes: insistir não vai resolver.
+    let mut replies = vec![text("plano")];
+    for value in ["1", "2"] {
+        replies.extend([
+            write("valor.txt", value),
+            done(),
+            verdict(false, &["igual"]),
+        ]);
+    }
+    let (summary, _) = run(dir.path(), replies);
+    assert_eq!(
+        summary.task.error.as_deref(),
+        Some("same_issue_repeat_limit")
+    );
+}
+
+#[test]
+fn a_false_premise_ends_without_a_score() {
+    let dir = project();
+    let (summary, _) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            report("premise_wrong", "já existe em a.rs:1", json!({})),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(summary.task.last_score, None);
+    assert_eq!(summary.warnings.len(), 1);
+}
+
+#[test]
+fn a_refused_token_fails_the_task_at_once() {
+    let dir = project();
+    let (summary, _) = run(dir.path(), vec![error(401)]);
+    assert_eq!(summary.task.status, TaskState::Failed);
+    assert!(summary.task.error.unwrap().contains("401"));
+}
+
+#[test]
+fn a_lost_plan_does_not_stop_the_work() {
+    let dir = project();
+    let (summary, _) = run(
+        dir.path(),
+        vec![
+            error(500),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(summary.task.analysis.unwrap()["plan_refined"], false);
+}
+
+#[test]
+fn a_cancel_from_another_process_stops_the_agent() {
+    let dir = project();
+    let task = task(dir.path(), "Implemente o valor em valor.txt");
+    let id = task.id.clone();
+    let database = database_path(dir.path());
+    let mut cancel = |line: &str| {
+        if line.contains("write_file") {
+            let mut other = Repository::open(&database).unwrap();
+            other.cancel(&id, "desisti").unwrap();
+        }
+    };
+    let replies = vec![text("plano"), write("valor.txt", "1")];
+    let (result, _) = start(dir.path(), task, models(), replies, &mut cancel);
+    let task = result.unwrap().task;
+    assert_eq!(task.status, TaskState::Cancelled);
+    assert_eq!(task.error.as_deref(), Some("desisti"));
+}
+
+#[test]
+fn nobody_validates_their_own_work() {
+    let dir = project();
+    let same = Models {
+        validator: "codex/outro".into(),
+        ..models()
+    };
+    let task = task(dir.path(), "Implemente o valor em valor.txt");
+    let (result, bodies) = start(dir.path(), task, same, vec![], &mut |_| {});
+    assert!(matches!(result, Err(Error::Usage(_))));
+    assert!(bodies.is_empty());
+    assert_eq!(count(dir.path(), "tasks"), 0);
+}

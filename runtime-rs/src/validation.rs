@@ -1,0 +1,218 @@
+//! O veredito de uma rodada: o que dá para conferir por regra
+//! (`validation/deterministic.py`) somado ao julgamento de outro modelo.
+
+use crate::{
+    models::{AcceptanceCriterion, CriterionKind},
+    testing::TestRun,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, fs, path::Path};
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Issue {
+    pub id: String,
+    pub severity: &'static str,
+    pub description: String,
+}
+
+impl Issue {
+    pub fn blocking(id: &str, description: impl Into<String>) -> Self {
+        Self {
+            id: id.to_owned(),
+            severity: "blocking",
+            description: description.into(),
+        }
+    }
+
+    pub fn note(id: &str, description: impl Into<String>) -> Self {
+        Self {
+            severity: "non_blocking",
+            ..Self::blocking(id, description)
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Verdict {
+    #[serde(rename = "status", serialize_with = "status_name")]
+    pub approved: bool,
+    pub score: f64,
+    pub blocking_issues: Vec<Issue>,
+    pub non_blocking_issues: Vec<Issue>,
+    pub summary: String,
+}
+
+fn status_name<S: serde::Serializer>(approved: &bool, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(if *approved { "approved" } else { "rejected" })
+}
+
+impl Verdict {
+    pub fn status(&self) -> &'static str {
+        if self.approved {
+            "approved"
+        } else {
+            "rejected"
+        }
+    }
+
+    /// Reprova. `ceiling` é a maior nota possível com este problema.
+    pub fn block(&mut self, issue: Issue, ceiling: f64) {
+        self.blocking_issues.push(issue);
+        self.approved = false;
+        self.score = self.score.min(ceiling);
+    }
+
+    pub fn rejected(issue: Issue, summary: &str) -> Self {
+        Self {
+            approved: false,
+            score: 0.0,
+            blocking_issues: vec![issue],
+            non_blocking_issues: vec![],
+            summary: summary.to_owned(),
+        }
+    }
+}
+
+/// Confere critérios e suítes. Grava em `satisfied` o que apurou de cada critério.
+pub fn check(
+    criteria: &mut [AcceptanceCriterion],
+    changed: &BTreeSet<String>,
+    tests: &[TestRun],
+    project: &Path,
+) -> Verdict {
+    let mut verdict = Verdict {
+        approved: true,
+        score: 1.0,
+        blocking_issues: vec![],
+        non_blocking_issues: vec![],
+        summary: String::new(),
+    };
+    let mut problems = vec![];
+    for criterion in criteria {
+        criterion.satisfied = satisfied(criterion, changed, tests, project);
+        if criterion.required && criterion.satisfied == Some(false) {
+            problems.push((
+                format!("Critério não atendido: {}", criterion.description),
+                0.2,
+            ));
+        }
+    }
+    for run in tests.iter().filter(|t| t.is_blocking()) {
+        problems.push((
+            format!("Teste falhou: {} ({})", run.command, run.status),
+            0.6,
+        ));
+    }
+    for (i, (description, cost)) in problems.into_iter().enumerate() {
+        let score = verdict.score - cost;
+        verdict.block(
+            Issue::blocking(&issue_id(i + 1), description),
+            score.max(0.0),
+        );
+    }
+    verdict
+}
+
+fn issue_id(number: usize) -> String {
+    format!("VAL-{number:03}")
+}
+
+/// `None`: não dá para saber por regra, o validador decide (bug-051).
+fn satisfied(
+    criterion: &AcceptanceCriterion,
+    changed: &BTreeSet<String>,
+    tests: &[TestRun],
+    project: &Path,
+) -> Option<bool> {
+    let params = &criterion.check.params;
+    let text = |name: &str, default: &str| {
+        let value = params.get(name).and_then(Value::as_str);
+        value.unwrap_or(default).to_owned()
+    };
+    let passed = tests.iter().any(|t| t.status == "passed");
+    Some(match criterion.check.kind {
+        CriterionKind::SomaModule => {
+            let symbol = text("symbol", "soma");
+            fs::read_to_string(project.join(text("path", "soma/core.py")))
+                .is_ok_and(|code| code.contains(&format!("def {symbol}")))
+        }
+        CriterionKind::TestsPass => {
+            // Sem suíte que tenha rodado, nem aprova nem reprova: o validador julga. O
+            // Python reprovava projeto sem testes e aprovava pela mera pasta `tests`.
+            if tests.iter().any(TestRun::is_blocking) {
+                false
+            } else {
+                return passed.then_some(true);
+            }
+        }
+        CriterionKind::DocsExample => {
+            fs::read(project.join(text("path", "README.md"))).is_ok_and(|bytes| {
+                let readme = String::from_utf8_lossy(&bytes).to_lowercase();
+                let must = params.get("must_contain").and_then(Value::as_array);
+                must.into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .all(|word| readme.contains(&word.to_lowercase()))
+            })
+        }
+        CriterionKind::WorkspaceChanges => !changed.is_empty(),
+        CriterionKind::Evidence | CriterionKind::Custom => {
+            return (!changed.is_empty() || passed).then_some(true);
+        }
+    })
+}
+
+/// O que o modelo validador responde, no esquema de `judgement_format`.
+#[derive(Debug, Deserialize)]
+pub struct Judgement {
+    approved: bool,
+    score: f64,
+    blocking_issues: Vec<String>,
+    #[serde(default)]
+    non_blocking_issues: Vec<String>,
+    #[serde(default)]
+    summary: String,
+}
+
+pub fn judgement_format() -> Value {
+    let texts = json!({"type": "array", "items": {"type": "string"}});
+    json!({
+        "type": "json_schema", "name": "veredito", "strict": true,
+        "schema": {
+            "type": "object", "additionalProperties": false,
+            "required": ["approved", "score", "blocking_issues", "non_blocking_issues", "summary"],
+            "properties": {
+                "approved": {"type": "boolean"},
+                "score": {"type": "number", "minimum": 0, "maximum": 1},
+                "blocking_issues": texts,
+                "non_blocking_issues": texts,
+                "summary": {"type": "string"},
+            },
+        },
+    })
+}
+
+impl Verdict {
+    /// Junta o julgamento. Ele pode reprovar o que as regras aceitaram, nunca o contrário.
+    pub fn judge(&mut self, judgement: Judgement, minimum: f64) {
+        let score = judgement.score.clamp(0.0, 1.0);
+        self.score = self.score.min(score);
+        let first = self.blocking_issues.len() + 1;
+        for (i, text) in judgement.blocking_issues.iter().enumerate() {
+            self.block(Issue::blocking(&issue_id(first + i), text.as_str()), score);
+        }
+        if self.blocking_issues.is_empty() && (!judgement.approved || score < minimum) {
+            // Sem um problema escrito o corretor não teria o que corrigir.
+            let text = format!(
+                "O validador não aprovou (nota {score}): {}",
+                judgement.summary
+            );
+            self.block(Issue::blocking(&issue_id(1), text), score);
+        }
+        let notes = judgement.non_blocking_issues.into_iter().enumerate();
+        self.non_blocking_issues
+            .extend(notes.map(|(i, text)| Issue::note(&format!("OBS-{:03}", i + 1), text)));
+        self.summary = judgement.summary;
+    }
+}

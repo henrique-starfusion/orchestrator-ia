@@ -1,0 +1,304 @@
+//! O que cada papel recebe no fluxo.
+
+use crate::{
+    analysis::{self, Analysis},
+    integrity::Finding,
+    models::{AcceptanceCriterion, TaskRecord},
+    testing::{Suite, TestRun},
+    validation::Issue,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+const MAX_DIFF: usize = 40_000;
+const MAX_TEST_OUTPUT: usize = 3_000;
+const MAX_FILES: usize = 200;
+
+/// Como o executor encerra. As CLIs terminavam em texto livre e o Python tentava
+/// reconhecer frases como "posso continuar?"; aqui o ai-host garante o formato.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Report {
+    pub status: ReportStatus,
+    pub summary: String,
+    #[serde(default)]
+    pub remaining: Vec<String>,
+    #[serde(default)]
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportStatus {
+    Done,
+    Incomplete,
+    NeedsDecision,
+    PremiseWrong,
+}
+
+pub fn report_format() -> Value {
+    let texts = json!({"type": "array", "items": {"type": "string"}});
+    json!({
+        "type": "json_schema", "name": "relatorio", "strict": true,
+        "schema": {
+            "type": "object", "additionalProperties": false,
+            "required": ["status", "summary", "remaining", "question", "options"],
+            "properties": {
+                "status": {"enum": ["done", "incomplete", "needs_decision", "premise_wrong"]},
+                "summary": {"type": "string"},
+                "remaining": texts,
+                "question": {"type": "string"},
+                "options": texts,
+            },
+        },
+    })
+}
+
+const REPORT_RULES: &str = "Trabalhe até cumprir todos os critérios, sem parar para perguntar se \
+deve continuar. Encerre com um destes status:
+- done: tudo feito e conferido. Em summary, diga o que mudou e como verificou.
+- incomplete: algo ficou pendente. Liste em remaining.
+- needs_decision: só se uma decisão que não é sua impede o trabalho. Não altere arquivos; \
+escreva question e options.
+- premise_wrong: o pedido parte de algo falso, como um defeito que não existe ou uma entrega \
+que já está pronta. Não altere arquivos; explique em summary com arquivo e linha.
+Use texto e listas vazios nos campos que não se aplicam.";
+
+fn bullets<T: AsRef<str>>(items: impl IntoIterator<Item = T>) -> String {
+    items
+        .into_iter()
+        .map(|item| format!("- {}\n", item.as_ref()))
+        .collect()
+}
+
+fn criteria(list: &[AcceptanceCriterion]) -> String {
+    bullets(list.iter().map(|c| format!("{}: {}", c.id, c.description)))
+}
+
+fn suites(list: &[Suite]) -> String {
+    if list.is_empty() {
+        return "Nenhuma suíte de testes detectada no projeto.\n".into();
+    }
+    let lines = list.iter().map(|s| {
+        let dir = if s.dir.is_empty() { "raiz" } else { &s.dir };
+        format!("`{}` em {dir}", s.command.join(" "))
+    });
+    format!(
+        "Suítes que o orquestrador vai rodar:\n{}Não exija outras.\n",
+        bullets(lines)
+    )
+}
+
+/// O começo do texto, com aviso quando corta.
+fn head(text: &str, max: usize) -> String {
+    let end = text.floor_char_boundary(max);
+    if end == text.len() {
+        return text.to_owned();
+    }
+    format!(
+        "{}\n[cortado: faltam {} bytes]",
+        &text[..end],
+        text.len() - end
+    )
+}
+
+/// O fim do texto: é onde as suítes escrevem o motivo da falha.
+fn tail(text: &str, max: usize) -> &str {
+    &text[text.ceil_char_boundary(text.len().saturating_sub(max))..]
+}
+
+pub fn planner(
+    task: &TaskRecord,
+    analysis: &Analysis,
+    tests: &[Suite],
+    memories: &[String],
+) -> String {
+    let mut text = format!(
+        "Pedido:\n{}\n\nCritérios de aceite:\n{}\n{}\n",
+        task.prompt,
+        criteria(&task.acceptance_criteria),
+        suites(tests),
+    );
+    extras(&mut text, task, analysis, memories);
+    text.push_str(
+        "Leia o código envolvido e escreva o plano para quem vai desenvolver: passos em ordem, \
+         arquivos e pontos a alterar, testes a criar ou ajustar e riscos. Não invente requisitos.",
+    );
+    text
+}
+
+/// Roteiro do tipo de pedido, memórias e a resposta que o usuário já deu.
+fn extras(text: &mut String, task: &TaskRecord, analysis: &Analysis, memories: &[String]) {
+    if let Some(script) = analysis::compatible_loop(analysis) {
+        text.push_str(&script.briefing());
+        text.push_str("\n\n");
+    }
+    if !memories.is_empty() {
+        let lines = memories
+            .iter()
+            .map(|m| m.chars().take(200).collect::<String>());
+        text.push_str(&format!(
+            "Tarefas anteriores parecidas:\n{}\n",
+            bullets(lines)
+        ));
+    }
+    let answer = |name: &str| task.analysis.as_ref().and_then(|a| a[name].as_str());
+    if let Some(reply) = answer("user_message") {
+        let question = answer("user_question").unwrap_or("não registrada");
+        text.push_str(&format!(
+            "O usuário já decidiu.\nPergunta: {question}\nResposta: {reply}\n\n"
+        ));
+    }
+}
+
+pub struct Execution<'a> {
+    pub plan: Option<&'a str>,
+    pub issues: &'a [Issue],
+    pub tests: &'a [TestRun],
+    pub changed: &'a BTreeSet<String>,
+    /// Preenchido quando o agente anterior parou antes de terminar.
+    pub remaining: Option<&'a [String]>,
+}
+
+pub fn executor(
+    task: &TaskRecord,
+    analysis: &Analysis,
+    available: &[Suite],
+    memories: &[String],
+    e: &Execution<'_>,
+) -> String {
+    let mut text = format!(
+        "Pedido:\n{}\n\nCritérios de aceite:\n{}\n",
+        task.prompt,
+        criteria(&task.acceptance_criteria),
+    );
+    if let Some(plan) = e.plan {
+        text.push_str(&format!(
+            "Plano, feito por quem só leu o código. Confira antes de seguir:\n{plan}\n\n"
+        ));
+    }
+    extras(&mut text, task, analysis, memories);
+    if !e.changed.is_empty() {
+        text.push_str(&format!(
+            "Esta tarefa já alterou os arquivos abaixo. Continue deles, sem recomeçar:\n{}\n",
+            bullets(e.changed.iter().take(MAX_FILES))
+        ));
+    }
+    if let Some(remaining) = e.remaining {
+        text.push_str(&format!(
+            "A execução anterior parou antes do fim. Falta:\n{}\n",
+            if remaining.is_empty() {
+                "- conferir os critérios e concluir o que não estiver pronto\n".into()
+            } else {
+                bullets(remaining)
+            }
+        ));
+    }
+    if !e.issues.is_empty() {
+        let lines = e
+            .issues
+            .iter()
+            .map(|i| format!("{}: {}", i.id, i.description));
+        text.push_str(&format!("Corrija estes problemas:\n{}\n", bullets(lines)));
+    }
+    for run in e.tests.iter().filter(|t| t.is_blocking()) {
+        text.push_str(&format!(
+            "Saída de `{}` ({}):\n{}\n{}\n\n",
+            run.command,
+            run.status,
+            tail(&run.stdout, MAX_TEST_OUTPUT),
+            tail(&run.stderr, MAX_TEST_OUTPUT),
+        ));
+    }
+    let known: Vec<&str> = e
+        .tests
+        .iter()
+        .filter(|t| t.failure_kind == Some("preexisting"))
+        .map(|t| t.command.as_str())
+        .collect();
+    if !known.is_empty() {
+        text.push_str(&format!(
+            "Já falhavam antes da tarefa e não precisam de correção:\n{}\n",
+            bullets(known)
+        ));
+    }
+    text.push_str(&suites(available));
+    text.push_str("Nunca enfraqueça, pule ou apague um teste para ele passar.\n\n");
+    text.push_str(REPORT_RULES);
+    text
+}
+
+pub struct Evidence<'a> {
+    pub report: &'a str,
+    pub changed: &'a BTreeSet<String>,
+    pub diff: &'a str,
+    pub tests: &'a [TestRun],
+    pub issues: &'a [Issue],
+    pub integrity: &'a [Finding],
+}
+
+pub fn validator(task: &TaskRecord, e: &Evidence<'_>) -> String {
+    let tests = e.tests.iter().map(|t| {
+        let kind = t.failure_kind.map(|k| format!(", {k}")).unwrap_or_default();
+        let code = t
+            .exit_code
+            .map_or("sem código".into(), |c| format!("código {c}"));
+        format!("`{}`: {} ({code}{kind})", t.command, t.status)
+    });
+    let mut text = format!(
+        "Pedido:\n{}\n\nCritérios de aceite:\n{}\nTestes, rodados pelo orquestrador:\n{}\n",
+        task.prompt,
+        criteria(&task.acceptance_criteria),
+        if e.tests.is_empty() {
+            "- nenhuma suíte detectada\n".into()
+        } else {
+            bullets(tests)
+        },
+    );
+    text.push_str(&format!(
+        "Arquivos alterados pela tarefa ({}):\n{}\n",
+        e.changed.len(),
+        bullets(e.changed.iter().take(MAX_FILES))
+    ));
+    text.push_str(&format!(
+        "Diff dos arquivos versionados. Arquivo novo não aparece aqui; leia-o:\n{}\n\n",
+        if e.diff.is_empty() {
+            "[vazio]".into()
+        } else {
+            head(e.diff, MAX_DIFF)
+        }
+    ));
+    if !e.issues.is_empty() {
+        let lines = e.issues.iter().map(|i| i.description.as_str());
+        text.push_str(&format!(
+            "Problemas já encontrados por regra. Não repita; procure outros:\n{}\n",
+            bullets(lines)
+        ));
+    }
+    if !e.integrity.is_empty() {
+        let lines = e
+            .integrity
+            .iter()
+            .map(|f| format!("{}: {}", f.path, f.detail));
+        text.push_str(&format!(
+            "Possível enfraquecimento de teste. Confira cada item: sem justificativa no pedido, \
+             é motivo de reprovação:\n{}\n",
+            bullets(lines)
+        ));
+    }
+    text.push_str(&format!(
+        "O executor afirma, sem prova:\n{}\n\n",
+        head(e.report, 4_000)
+    ));
+    text.push_str(
+        "Julgue pelo que está no projeto, não pelo relato. Leia os arquivos alterados e quem os \
+         usa. Reprove defeito real, critério não atendido ou alteração fora do pedido, sempre com \
+         arquivo e linha e com o que corrigir. O que não der para verificar vai em \
+         non_blocking_issues. `preexisting` já falhava antes da tarefa e não é motivo de \
+         reprovação. Ignore .orchestrator/ e as pastas de configuração de agentes. Em score, \
+         1 é tudo atendido; abaixo de 0.9 reprova.",
+    );
+    text
+}

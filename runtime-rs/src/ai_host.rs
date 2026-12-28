@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::{
     env, fs,
     path::Path,
+    process::Command,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -43,6 +44,19 @@ pub enum CallError {
 }
 
 impl CallError {
+    /// Token, modelo ou pedido recusado: tentar de novo dá o mesmo erro.
+    pub fn is_permanent(&self) -> bool {
+        match self {
+            Self::Status { status, code, .. } => match status {
+                401 | 403 | 404 => true,
+                // Conversa longa demais: outro agente recomeça com uma curta.
+                400 => code != "context_length_exceeded",
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Repetir um turno só custa cota do modelo: nenhuma função foi executada ainda.
     fn attempts(&self) -> u32 {
         match self {
@@ -64,6 +78,12 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
+/// Resposta e o modelo que de fato respondeu: o ai-host pode ter usado outra rota.
+pub struct Answer {
+    pub reply: Reply,
+    pub model: String,
+}
+
 pub enum Reply {
     Text(String),
     Calls {
@@ -78,6 +98,13 @@ pub struct Turn<'a> {
     pub instructions: &'a str,
     pub input: &'a [Value],
     pub tools: &'a [Value],
+    /// `text.format`: o ai-host valida a resposta final contra o esquema.
+    pub format: Option<&'a Value>,
+}
+
+/// Tira a credencial do ai-host de um processo cujo código veio do modelo.
+pub fn hide_credentials(command: &mut Command) {
+    command.env_remove(TOKEN_VAR).env_remove(TOKEN_FILE_VAR);
 }
 
 pub struct AiHost {
@@ -165,13 +192,16 @@ impl AiHost {
         &self,
         turn: &Turn<'_>,
         deadline: Instant,
-    ) -> std::result::Result<Reply, CallError> {
-        let body = json!({
+    ) -> std::result::Result<Answer, CallError> {
+        let mut body = json!({
             "model": turn.model,
             "instructions": turn.instructions,
             "input": turn.input,
             "tools": turn.tools,
         });
+        if let Some(format) = turn.format {
+            body["text"] = json!({"format": format});
+        }
         let mut attempt = 1;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -179,7 +209,13 @@ impl AiHost {
                 return Err(CallError::Transport("prazo do agente esgotado".into()));
             }
             let error = match self.post(&body, self.timeout.min(left)) {
-                Ok(value) => return parse(value),
+                Ok(value) => {
+                    let model = value["model"].as_str().unwrap_or(turn.model).to_owned();
+                    return Ok(Answer {
+                        reply: parse(value)?,
+                        model,
+                    });
+                }
                 Err(error) => error,
             };
             let pause = Duration::from_secs(1 << attempt.min(5));

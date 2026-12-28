@@ -29,8 +29,25 @@ pub enum Error {
     AiHostConfig(String),
     #[error(transparent)]
     AiHost(#[from] crate::ai_host::CallError),
+    #[error(
+        "A tarefa {id} está em {status} neste projeto. A fila ainda não existe nesta versão; \
+         espere ela terminar{hint}."
+    )]
+    WorkspaceBusy {
+        id: String,
+        status: TaskState,
+        hint: &'static str,
+    },
+    #[error("Cancelamento pedido.")]
+    CancelRequested,
+    #[error("Pedido inválido: {0}")]
+    Usage(String),
     #[error("O agente passou de {0} rodadas sem concluir.")]
     TooManyRounds(usize),
+    #[error("A resposta final do agente fugiu do formato: {0}")]
+    AgentAnswer(String),
+    #[error("O agente parou com trabalho pendente: {0}")]
+    AgentUnfinished(String),
     #[error("O prazo de {0} s do agente terminou.")]
     AgentDeadline(u64),
     #[error("Banco de dados: {0}")]
