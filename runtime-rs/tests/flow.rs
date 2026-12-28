@@ -104,6 +104,7 @@ fn prompt(body: &Value) -> &str {
     body["input"][0]["content"].as_str().unwrap()
 }
 
+#[cfg(unix)]
 fn states(project: &Path, id: &str) -> Vec<String> {
     let repo = Repository::open(&database_path(project)).unwrap();
     let events = repo.list_events(id).unwrap();
