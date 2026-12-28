@@ -1,6 +1,10 @@
 # Workspace install artifacts at project root only (not package/template)
 /.orchestrator/
-/.claude/
+# A configuracao do Claude Code deste repo E versionada (rules, agents, skills,
+# hooks, settings). Fora: o worktree do git (copia inteira do repo) e o settings
+# de maquina.
+/.claude/worktrees/
+/.claude/settings.local.json
 /.codex/
 # Gerado no workspace; rules versionadas do pacote ficam rastreadas
 /.cursor/*
@@ -49,6 +53,10 @@ Desktop.ini
 *.tmp
 .vs/
 .idea/
+
+# Resgate do historico do PrintBee (nao pertence a este repo; mover para o
+# repo do PrintBee e depois apagar).
+/.backup-claude-printbee-2026-08-12/
 
 # Test leftovers
 orchestrator-tests-*/

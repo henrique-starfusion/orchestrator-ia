@@ -1,0 +1,53 @@
+---
+description: Fluxo git do repositório — branch main produção e develop desenvolvimento, issue depois branch depois pull request, commit e push ao concluir com stage apenas dos caminhos da tarefa, bump obrigatório quando muda pacote runtime ou instalador
+globs: []
+alwaysApply: true
+---
+
+# Fluxo git
+
+## Branches
+
+| Branch | Papel |
+|---|---|
+| `main` | Produção / releases estáveis |
+| `develop` | Desenvolvimento ativo (trabalho padrão) |
+
+Fonte: `docs/repo-layout.md:8-15` (seção "Branches Git"). Instalação via
+npm/GitHub aponta para `#latest` ou `#vX.Y.Z`; `#develop` só para tip de
+desenvolvimento.
+
+## Issue → branch → PR
+
+O histórico recente mostra o fluxo em uso: cada entrega chega por pull request
+numerado a partir de uma branch própria — `(#18)`, `(#17)`, `(#16)`, `(#14)` em
+`git log --oneline`, com a branch corrente `feat/13-plataforma-orchestrator`.
+
+1. Abrir a Issue no GitHub descrevendo escopo e critério de aceite.
+2. Criar branch própria a partir de `develop`.
+3. Abrir PR da branch para `develop`.
+4. Promover `develop` → `main` em release consciente, com tag.
+
+<!-- verificar com o dono: padrão exato de nome de branch (o convencionado parece `feat/<issue>-<slug>`, mas não há regra versionada) e se hotfix sai de `main` ou de `develop` -->
+
+## Commit e push ao concluir
+
+Ao concluir e validar uma tarefa: commit + push na branch corrente, sem esperar
+pedido explícito (`package/template/adapters/cursor/.cursor/rules/git-workflow.mdc:18-27`).
+
+- `git add` **apenas os caminhos da própria tarefa**. `git add -A`, `git add .`
+  e `git commit -a` são bloqueados pelo guard — misturam frentes paralelas num
+  commit (`.claude/hooks/bash-guard.mjs:47-53`).
+- Tarefa de só análise, revisão ou diff não commita.
+- Não use `push --force` em `main`. Não altere `git config`
+  (`package/template/adapters/cursor/.cursor/rules/git-workflow.mdc:35`).
+- Operação destrutiva ou global (`stash`, `reset --hard`, `checkout -- .`,
+  `clean -f`, `rebase`) exige confirmação do dono — ver `quality_and_security.mdc`.
+
+## Bump antes do commit final
+
+Mudança que altera **pacote, runtime ou instalador** exige subir a versão semver
+antes do commit final
+(`package/template/adapters/cursor/.cursor/rules/version-bump.mdc:8`).
+Checklist completo dos arquivos a tocar: **`version_bump.mdc`**, neste mesmo
+diretório. Não entregar fix ou feature do runtime sem bump.

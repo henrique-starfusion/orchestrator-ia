@@ -1,0 +1,63 @@
+---
+description: Checklist do bump semver conjunto — VERSION raiz e workspace, package.json, pyproject, __init__, checksums do template, entrada no CHANGELOG e script de migração entre versões do pacote instalador runtime
+globs: []
+alwaysApply: false
+---
+
+# Version bump
+
+Mudança que altera **pacote, runtime ou instalador** sobe a versão semver antes
+do commit final. Default **PATCH** (`x.y.Z+1`), salvo pedido de minor/major
+(`package/template/adapters/cursor/.cursor/rules/version-bump.mdc:8-18`).
+
+Versão corrente: **0.4.89**.
+
+## Arquivos que sobem juntos
+
+| Arquivo | O que muda |
+|---|---|
+| `VERSION` | Versão publicada do pacote (linha única) |
+| `package.json` | Campo `version` (linha 3) |
+| `runtime/pyproject.toml` | `[project] version` (linha 7) |
+| `runtime/src/orchestrator_runtime/__init__.py` | `__version__` (linha 3) |
+| `package/template/.orchestrator/VERSION` | Versão que o template carrega para o workspace |
+| `package/checksums.json` | Checksums das fontes do template; refresque quando o template mudar |
+| `CHANGELOG.md` | Nova seção no topo |
+| `package/migrations/<from>-to-<to>.ps1` | Script de migração da versão |
+
+Os quatro primeiros mais o template devem ficar **idênticos** — hoje todos em
+`0.4.89`.
+
+`package/checksums.json` não carrega a versão do produto: é o mapa
+`path → checksum` das fontes do template, lido por `Get-ManagedChecksumRecord`
+(`scripts/Orchestrator.Common.ps1:225-251`) e usado na verificação de
+integridade do pacote.
+
+<!-- verificar com o dono: qual comando/script regenera package/checksums.json — não achei gerador versionado em scripts/, só o consumidor Get-ManagedChecksumRecord -->
+
+## CHANGELOG
+
+Seção nova no topo, logo abaixo de `## Unreleased`, no formato
+`## <versão> - <AAAA-MM-DD>` seguida das subseções usadas no arquivo:
+`### Added`, `### Changed`, `### Migration`, `### Tests`
+(`CHANGELOG.md:3-44`, exemplo real do bloco `## 0.4.89 - 2026-08-12`).
+
+## Migração
+
+Script `package/migrations/<from>-to-<to>.ps1`
+(`docs/installer-architecture.md:196`). Exemplo real:
+`package/migrations/0.4.88-to-0.4.89.ps1` — cabeçalho `#Requires -Version 5.1`,
+comentário explicando por que nada precisa ser transformado, `param()` e uma
+linha de confirmação. Migração **declarativa** é legítima quando os defaults
+novos são compatíveis com a ausência do campo.
+
+## VERSION raiz × VERSION do workspace
+
+Significados distintos (`docs/installer-architecture.md:185-198`):
+
+- `VERSION` na raiz do pacote = versão publicada do bootstrap;
+- `.orchestrator/VERSION` no workspace = versão instalada naquele projeto.
+
+Regras: `install` recusa quando o workspace é mais novo que o pacote (exit 6);
+`upgrade` faz backup prévio, aplica tree + manifest e sincroniza a VERSION do
+workspace.

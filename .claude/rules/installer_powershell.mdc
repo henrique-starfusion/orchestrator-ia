@@ -1,0 +1,82 @@
+---
+description: Instalador PowerShell — cabeçalho obrigatório StrictMode, encoding UTF8 também na leitura, funções compartilhadas de Orchestrator.Common, modos do manifest managed merge generated user-owned runtime, suíte de testes em processo separado
+globs: ["**/*.ps1", "**/*.psm1", "**/*.bat"]
+alwaysApply: false
+---
+
+# Instalador PowerShell (`scripts/`, `tests/`, `install.ps1`)
+
+## Cabeçalho obrigatório
+
+Todo script novo começa assim
+(`scripts/Generate-Adapters.ps1:1-11`, `tests/Test-Adapters.ps1:1-3`):
+
+```powershell
+#Requires -Version 5.1
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+```
+
+O preflight exige PowerShell ≥ 5.1 (`docs/installer-architecture.md:218-225`) —
+não use sintaxe exclusiva de PowerShell 7 (`??`, `?.`, ternário, `&&`/`||`).
+
+## `-Encoding UTF8` também na LEITURA
+
+Obrigatório em `Get-Content`, não só na escrita. Sem isso o PS 5.1 decodifica os
+bytes UTF-8 como CP1252 e o `Add-Content -Encoding UTF8` re-encoda o resultado,
+gravando **dupla codificação** (`documentação` → `documentaAAo`). Medido em
+2026-07-26: 65 sequências corrompidas por arquivo em 9 projetos
+(`scripts/Generate-Adapters.ps1:63-68`, uso em `:68` e `:72`).
+
+## Reuse `Orchestrator.Common.ps1`
+
+Biblioteca compartilhada, carregada com dot-source
+(`scripts/Generate-Adapters.ps1:13`). Antes de escrever lógica nova, procure a
+função existente (`docs/installer-architecture.md:127-146`):
+
+| Função | Papel |
+|---|---|
+| `Get-PackageRoot` / `Get-ProjectRoot` / `Get-OrchestratorRoot` | Resolve caminhos |
+| `Read-PackageVersion` / `Read-WorkspaceVersion` / `Compare-SemVer` | Versões e comparação semver |
+| `Import-Manifest` / `Apply-Manifest` / `Copy-ManagedFile` | Aplica entradas do manifest |
+| `Copy-TemplateTree` | Copia a árvore do template (skip se existe, salvo `-Force`) |
+| `Test-PackageIntegrity` | Valida manifest + sources |
+| `New-BackupBundle` | Snapshots em `.orchestrator/backups/` |
+| `New-InstallationLock` | Evita installs concorrentes |
+| `Get-AdapterVendorMap` | Mapeia agente → vendor de adaptador |
+| `Sync-WorkspaceVersion` | Grava `.orchestrator/VERSION` |
+
+## Modos do manifest
+
+Cada entrada de `package/manifest.json` declara um `mode`
+(`docs/installer-architecture.md:148-162`):
+
+| Modo | Comportamento no install |
+|---|---|
+| `managed` | Copia se ausente; skip se existe (`-Force` sobrescreve) |
+| `merge` | Copia só se o destino estiver ausente (preserva customização) |
+| `generated` | Copia se ausente; skip se existe (ex.: `detected.json`) |
+| `user-owned` | Nunca sobrescreve destino existente |
+| `runtime` | Reservado para artefatos de execução |
+
+`repair` força re-aplicação com `-Force` nos modos gerenciados. Prefira `merge`
+para JSON que o usuário pode customizar.
+
+## Suíte
+
+`tests/Run-AllTests.ps1` descobre todo `Test-*.ps1` do diretório **exceto
+`Test-Helpers.ps1`** (que é biblioteca), roda cada um em processo separado com
+`-NoProfile -ExecutionPolicy Bypass` e sai com código 1 se qualquer teste falhar
+(`tests/Run-AllTests.ps1:12-13`, `:55`; `docs/testes.md:101-126`). O runner
+limpa `ORCHESTRATOR_CHILD_AGENT` antes de começar
+(`tests/Run-AllTests.ps1:5-9`), porque a suíte pode estar rodando sob o próprio
+orquestrador.
+
+Teste novo usa as helpers, não `$env:TEMP` cru: `New-TestProjectDirectory` para
+criar a fixture e `Remove-TestProjectDirectory` no `finally`
+(`tests/Test-Adapters.ps1:13` e `:56-60`). Fixtures versionadas ficam em
+`tests/fixtures/`.
+
+Rodar: `npm test` (suíte inteira) ou
+`powershell -NoProfile -ExecutionPolicy Bypass -File tests/Test-Install.ps1`
+para um arquivo (`docs/testes.md:143-147`).

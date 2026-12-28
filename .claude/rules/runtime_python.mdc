@@ -1,0 +1,86 @@
+---
+description: Runtime Python do orquestrador — fronteiras internas do engine verificadas por grafo de imports, configuração pytest asyncio, convenção de nome dos testes, fixtures do conftest e máquina de estados da task
+globs: ["**/*.py"]
+alwaysApply: false
+---
+
+# Runtime Python (`runtime/src/orchestrator_runtime/`)
+
+## Fronteiras internas do engine
+
+Um teste percorre o grafo de imports com AST e falha quando alguém cruza uma
+fronteira não declarada
+(`runtime/tests/unit/test_0485_engine_internal_boundaries.py:13-81`). Antes de
+criar um import novo entre módulos, confira a tabela:
+
+| Fronteira | Membros | Quem pode importar |
+|---|---|---|
+| `engine.core` | `tasks`, `planning`, `routing`, `execution` | `engine.core`, `engine.protocol`, `engine.server`, `engine.cli` |
+| `engine.agents` | `agents` | `engine.agents`, `engine.core` |
+| `engine.memory` | `memory` | `engine.memory`, `engine.core` |
+| `engine.persistence` | `tasks.repository`, `memory.database` | `engine.persistence`, `engine.core` |
+| `engine.server` | `server` | só `engine.server` |
+| `engine.cli` | `cli` | só `engine.cli` |
+| `engine.mcp` | `mcp` | só `engine.mcp` |
+| `engine.protocol` | `protocol` | `engine.protocol`, `engine.core`, `engine.persistence`, `engine.server`, `engine.cli`, `engine.mcp` |
+
+`engine.persistence` tem **precedência** na classificação: é subconjunto de
+`tasks/` e `memory/` e é resolvida primeiro (`runtime/tests/unit/test_0485_engine_internal_boundaries.py:241-244`).
+
+`server`, `cli` e `mcp` são interfaces públicas — folhas do grafo. Nenhuma
+outra fronteira interna pode importá-las.
+
+Dívida legada mora em `EXISTING_BOUNDARY_EXCEPTIONS`
+(`runtime/tests/unit/test_0485_engine_internal_boundaries.py:85-158`), um par `(origem, destino) → motivo`. O teste é
+bidirecional: exceção sem motivo falha, e **exceção que deixou de corresponder
+a uma violação real também falha** (`runtime/tests/unit/test_0485_engine_internal_boundaries.py:289-294`). Ao remover uma
+dívida, remova também a exceção.
+
+## pytest
+
+Configuração em `runtime/pyproject.toml:33-36`:
+
+```toml
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["src"]
+```
+
+Dependências de desenvolvimento: `pytest>=8.0` e `pytest-asyncio>=0.23`
+(`runtime/pyproject.toml:24`). Rodar: `npm run test:runtime`, ou
+`python -m pytest -q runtime/tests -k <expr>` para um recorte
+(`docs/testes.md:24-28`, `docs/testes.md:136-141`).
+
+## Nome de arquivo de teste
+
+Duas convenções, ambas válidas (`docs/testes.md:53-88`):
+
+- **Por área funcional** — `test_<area>.py`: `test_locks.py`,
+  `test_agent_registry.py`, `test_completion_gate.py`.
+- **Por versão de correção** — `test_04NN_<slug>.py`, onde `04NN` é a release
+  que corrigiu o defeito: `test_0453_premise_mismatch.py`,
+  `test_0485_engine_internal_boundaries.py`,
+  `test_0489_engine_server.py`.
+
+A segunda é deliberada: liga um comportamento estranho à release que o
+introduziu ou consertou. Correção de bug entregue com bump → teste com o número
+da versão.
+
+## Fixtures do `conftest.py`
+
+- Autouse remove `ORCHESTRATOR_CHILD_AGENT` do ambiente
+  (`runtime/tests/conftest.py:16`). Sem isso, a suíte rodando dentro de um
+  dispatch herda a marca e o guard anti-recursão derruba os testes.
+- Fixture `project` monta um `.orchestrator/` completo em `tmp_path`
+  (`runtime/tests/conftest.py:20` em diante), com `config/policies.json`,
+  `config/models.json`, `agents/profiles/`, `runtime/locks/`, `data/` e
+  `memory/`. Use-a em vez de fabricar diretórios à mão.
+
+## Máquina de estados
+
+Dezessete estados em `TaskState`; **quatro** terminais — `COMPLETED`,
+`INCOMPLETE`, `FAILED`, `CANCELLED`. `WAITING_FOR_USER` **não** é terminal:
+`can_resume` devolve `True` (`docs/fluxo-de-execucao.md:9-19`, apontando para
+`tasks/state_machine.py`). Transição para o mesmo estado é no-op explícito, para
+não derrubar retry de MCP ou duplo resume.

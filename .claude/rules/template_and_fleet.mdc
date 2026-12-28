@@ -1,0 +1,81 @@
+---
+description: Template canônico do pacote versus instalação viva no workspace, adaptadores por vendor gerados só para agente detectado, convenção section.md que anexa e sincroniza bloco, e propagação para os projetos consumidores
+globs: []
+alwaysApply: false
+---
+
+# Template e frota
+
+## Edite o template, nunca a instalação
+
+Dois lugares, papéis distintos:
+
+| Caminho | Papel |
+|---|---|
+| `package/template/.orchestrator/` | **Template canônico versionado** — fonte da verdade do pacote |
+| `<projeto>/.orchestrator/` | Instalação viva do workspace, gerada e **ignorada pelo git** |
+
+Fontes: `docs/repo-layout.md:30-38` e `:54-60`;
+`docs/installer-architecture.md:30-33`. O ignore vale só para a raiz:
+`.gitignore:1-3` traz `/.orchestrator/`, `/.claude/` e o comentário
+"Workspace install artifacts at project root only (not package/template)" — o
+template continua rastreado.
+
+Exceção medida: oito arquivos sob `.orchestrator/` foram forçados para o índice
+e seguem rastreados (`git ls-files .orchestrator`: `agents/profiles/*.json`,
+`agents/profiles/.gitkeep`, `skills/call-agent/SKILL.md`). Não é o padrão —
+confira `git ls-files` antes de assumir que um caminho sob `.orchestrator/` é
+descartável.
+
+Mudança de config, skill, rule, hook ou doc do agente vai **sempre** no
+template. Editar `.orchestrator/` da raiz muda só esta máquina e o próximo
+`install`/`upgrade` reaplica o template por cima. Arquivo novo no template
+precisa de entrada correspondente em `package/manifest.json`
+(`docs/installer-architecture.md:250-257`).
+
+## Adaptadores por vendor
+
+Ficam em `package/template/adapters/<vendor>/` — hoje `claude`, `codex`,
+`cursor`, `gemini`, `kimi`, `opencode`.
+
+`Generate-Adapters.ps1` copia o diretório de um vendor **somente** quando o
+agente correspondente está com `status = 'available'` em
+`.orchestrator/agents/detected.json`, resolvendo agente → vendor por
+`Get-AdapterVendorMap` (`scripts/Generate-Adapters.ps1:29-43`). `-AllAdapters`
+copia todos, e é o que os testes usam.
+
+Adaptador **redireciona** a leitura para `.orchestrator/` — não duplica
+configuração (`docs/installer-architecture.md:164-182`). Se você está copiando
+conteúdo do template para dentro de um adaptador, provavelmente é um ponteiro
+que falta.
+
+## Convenção `X.section.md`
+
+Um arquivo `X.section.md` no adaptador não é copiado como arquivo: seu conteúdo
+vira um **bloco** dentro de `X.md` na raiz do projeto
+(`scripts/Generate-Adapters.ps1:58-101`).
+
+- O **marcador é a primeira linha** do `.section.md` — na prática um comentário
+  `<!-- orchestrator:<slug> -->`. Exemplos reais:
+  `package/template/adapters/codex/AGENTS.section.md:1` traz
+  `<!-- orchestrator:call-agent -->` e
+  `package/template/adapters/codex/AGENTS.codex.section.md:1` traz
+  `<!-- orchestrator:vendor:codex -->`.
+- Alvo ausente → grava o arquivo. Alvo existe sem o marcador → anexa o bloco.
+- Alvo existe **com** o marcador → **sincroniza**: substitui o bloco antigo pelo
+  novo, preservando o que vem antes e o próximo bloco `<!-- orchestrator:`. Sem
+  isso, toda atualização de texto ficava presa no template e nunca chegava aos
+  projetos já instalados.
+- Qualificador opcional para várias seções no mesmo alvo:
+  `X.<vendor>.section.md` → `X.md`.
+
+Portanto: alterar o texto de uma seção é seguro; **alterar a primeira linha
+quebra a sincronização** e o bloco antigo fica órfão no destino.
+
+## Propagação para a frota
+
+Este repositório é o único onde se commita. Projeto consumidor recebe a mudança
+pela propagação do `orchestrator update`, não por edição manual nem por commit
+naquele repositório.
+
+<!-- verificar com o dono: essa é uma decisão operacional relatada, não uma regra versionada — não achei evidência em docs/ ou scripts/ que proíba commit nos projetos da frota. Existe `Test-ProjectPropagate.ps1` cobrindo a propagação (docs/testes.md:122), mas não a política de commit. -->
