@@ -65,6 +65,7 @@ claude mcp add orchestrator-ia-rs -- <caminho>/orchestrator-runtime-rs mcp --pro
 | `orchestrator_status`, `orchestrator_events` | Andamento, sinal de vida e pergunta pendente |
 | `orchestrator_result` | Relato, arquivos alterados, testes e veredito |
 | `orchestrator_message` | Responde à pergunta de uma tarefa |
+| `orchestrator_resume` | Continua uma tarefa cujo processo foi encerrado no meio |
 | `orchestrator_cancel` | Cancela |
 | `orchestrator_health` | Confere projeto, endereço, certificado e token |
 
@@ -73,9 +74,14 @@ projeto em que o servidor foi aberto. Faltam `orchestrator_analyze`, `_delegate`
 `_agents`, `_memory_search` e `_handshake`.
 
 A tarefa roda em um processo próprio, fora da árvore de quem a pediu: encerrar o servidor
-MCP, o terminal ou a sessão do Claude não a interrompe. No Windows, se a sessão estiver em
-um job que proíbe a separação, a resposta traz um aviso. A saída fica em
-`.orchestrator/data/logs/<id>.log`.
+MCP ou o terminal não a interrompe. No Windows, uma sessão do app do Claude pode proibir que
+o processo saia do job dela. A resposta então traz um aviso, e a tarefa cai se a sessão for
+encerrada. A saída fica em `.orchestrator/data/logs/<id>.log`.
+
+Uma tarefa que caiu aparece com `interrupted: true` em `task status`. `resume <id>`, ou
+`orchestrator_resume`, continua dela: aproveita o plano, os testes de antes da tarefa, o
+último veredito e os arquivos já alterados, e recomeça só a volta interrompida, com o prazo
+renovado. O que mudar no projeto entre a queda e a retomada conta como alteração da tarefa.
 
 ## O fluxo de `run`
 
@@ -130,6 +136,7 @@ orquestrador do projeto, que as migrações dele o convertem.
 | Skills, regras e agentes do projeto nos prompts, aprendizado na memória, execução paralela | falta |
 | Segundo plano, `task status`, `task result`, `health` | pronto |
 | Servidor MCP | executar e acompanhar: pronto; análise, delegação e busca na memória faltam |
+| Retomada de tarefa interrompida | pronto |
 | Fila, concorrência, `watch` | falta |
 | Troca em `bin/orchestrator.js` e distribuição do binário | falta |
 

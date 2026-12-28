@@ -1,8 +1,12 @@
 //! Suítes do projeto, descobertas pelos arquivos de cada tecnologia
 //! (`testing/discovery.py`). Quem decide se passou é o código de saída, não o modelo.
 
-use crate::{Result, ai_host, process};
-use serde::Serialize;
+use crate::{
+    Result, ai_host,
+    json::{self, Name},
+    process,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -24,7 +28,7 @@ pub struct Suite {
     pub dir: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TestRun {
     pub command: String,
     pub exit_code: Option<i32>,
@@ -32,12 +36,14 @@ pub struct TestRun {
     pub stdout: String,
     pub stderr: String,
     /// `passed`, `failed`, `timeout` ou `skipped`.
-    pub status: &'static str,
+    #[serde(deserialize_with = "json::name")]
+    pub status: Name,
     pub discovery_source: String,
     /// Pasta em que rodou, relativa ao projeto; vazia na raiz.
     pub dir: String,
     /// `introduced` é falha desta tarefa; `preexisting` já falhava antes dela.
-    pub failure_kind: Option<&'static str>,
+    #[serde(deserialize_with = "json::optional_name")]
+    pub failure_kind: Option<Name>,
 }
 
 impl TestRun {

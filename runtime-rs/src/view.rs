@@ -3,6 +3,7 @@
 use crate::{
     Result,
     background::log_path,
+    checkpoint::is_interrupted,
     flow::{Models, RESULT_ARTIFACT},
     repository::{Repository, StoredEvent},
     state::TaskState,
@@ -61,9 +62,14 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
         .filter(|e| e.kind == "agent_started" && !terminal && !waiting);
     let progress: Vec<_> = events.iter().filter(|e| is_progress(e)).collect();
     let progress = &progress[progress.len().saturating_sub(12)..];
+    let interrupted = is_interrupted(project, &task);
     let analysis = task.analysis.unwrap_or_default();
 
     let message = match (terminal, waiting) {
+        _ if interrupted => {
+            "O processo da tarefa foi encerrado. Continue de onde parou com orchestrator_resume."
+                .to_owned()
+        }
         (true, _) => "Terminou. Leia o resultado com orchestrator_result.".to_owned(),
         (_, true) => "Espera uma decisão. Responda com orchestrator_message.".to_owned(),
         _ => match signal_age {
@@ -74,7 +80,8 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
         },
     };
     let mut out = json!({
-        "task_id": task.id, "status": task.status, "terminal": terminal, "message": message,
+        "task_id": task.id, "status": task.status, "terminal": terminal, "interrupted": interrupted,
+        "message": message,
         "iteration": task.iteration,
         "maximum_iterations": task.constraints.maximum_iterations,
         "models": Models::of(&task.constraints),
@@ -85,7 +92,7 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
         "last_score": task.last_score, "error": task.error,
         "started_at": task.created_at, "updated_at": task.updated_at,
         "log": log_path(project, id),
-        "next_poll_after_seconds": if terminal || waiting { 0 } else { POLL_SECONDS },
+        "next_poll_after_seconds": if terminal || waiting || interrupted { 0 } else { POLL_SECONDS },
     });
     if waiting {
         out["question"] = analysis["user_question"].clone();

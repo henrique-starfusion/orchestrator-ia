@@ -1,7 +1,7 @@
 //! JSON gravado no banco com os mesmos separadores do `json.dumps` do Python,
 //! para que as duas versões produzam linhas idênticas.
 
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::ser::Formatter;
 use std::io::{self, Write};
 
@@ -17,6 +17,19 @@ impl Formatter for PythonFormatter {
     fn begin_object_value<W: ?Sized + Write>(&mut self, w: &mut W) -> io::Result<()> {
         w.write_all(b": ")
     }
+}
+
+/// Texto de um conjunto pequeno e fixo, que no código é constante.
+pub type Name = &'static str;
+
+/// Lê um `Name` de volta. A memória fica reservada até o processo acabar; são poucos nomes,
+/// lidos uma vez por tarefa retomada.
+pub fn name<'de, D: Deserializer<'de>>(source: D) -> Result<Name, D::Error> {
+    Ok(String::deserialize(source)?.leak())
+}
+
+pub fn optional_name<'de, D: Deserializer<'de>>(source: D) -> Result<Option<Name>, D::Error> {
+    Ok(Option::<String>::deserialize(source)?.map(|s| &*s.leak()))
 }
 
 pub fn dumps<T: Serialize + ?Sized>(value: &T) -> serde_json::Result<String> {

@@ -6,6 +6,7 @@ use crate::{
     agent::{self, Attempt, Job, Role},
     ai_host::AiHost,
     analysis::{self, Analysis},
+    checkpoint::{Checkpoint, Owner},
     documentation::{self, Review},
     git_workspace::Baseline,
     integrity,
@@ -20,7 +21,7 @@ use crate::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     fs,
     path::Path,
     sync::{
@@ -113,20 +114,10 @@ struct Run {
     task: TaskRecord,
     analysis: Analysis,
     memories: Vec<String>,
-    plan: Option<String>,
     deadline: Instant,
-    /// Estado do git antes da primeira alteração; base do diff do validador.
-    start: Option<Baseline>,
-    changed: BTreeSet<String>,
-    baseline_tests: Vec<TestRun>,
-    tests: Vec<TestRun>,
-    verdict: Option<Verdict>,
-    report: String,
-    warnings: BTreeSet<String>,
-    /// Provedores que de fato escreveram: o ai-host pode trocar de rota.
-    authors: BTreeSet<String>,
-    repeated: HashMap<String, usize>,
-    continuations: usize,
+    done: Checkpoint,
+    /// Continua de um `Checkpoint`: o plano e os testes de antes já existem.
+    resumed: bool,
 }
 
 impl Run {
@@ -146,10 +137,29 @@ impl Flow<'_> {
     /// do ai-host vira o estado da tarefa; `Err` é só para o que impede até de registrá-lo.
     pub fn run(&mut self, mut task: TaskRecord) -> Result<Summary> {
         self.models.check()?;
-        let reason = if task.status == TaskState::WaitingForUser {
-            "resume after user input"
+        let id = task.id.clone();
+        let _owner = Owner::claim(self.project, &id)?;
+        // Outro processo pode tê-la levado adiante enquanto esperávamos a trava.
+        if let Some(current) = self.repo.get(&id)?
+            && current.status != task.status
+        {
+            return Err(Error::Usage(format!(
+                "a tarefa {id} passou a {} enquanto esta execução começava",
+                current.status
+            )));
+        }
+        let interrupted = task.status.is_active() && task.status != TaskState::WaitingForUser;
+        let saved = if interrupted {
+            self.recover(&mut task)?
         } else {
-            "start analysis"
+            None
+        };
+        let resumed = saved.is_some();
+        let done = saved.unwrap_or_default();
+        let reason = match task.status {
+            TaskState::WaitingForUser => "resume after user input",
+            _ if interrupted => "resume after interruption",
+            _ => "start analysis",
         };
         self.repo.admit(&mut task, TransitionNote::new(reason))?;
         let _heartbeat = Heartbeat::start(self.database, &task.id);
@@ -158,29 +168,21 @@ impl Flow<'_> {
             analysis: analysis::analyze(&task.prompt, &root_entries(self.project)),
             task,
             memories: vec![],
-            plan: None,
             deadline: Instant::now() + Duration::from_secs(limit),
-            start: None,
-            changed: BTreeSet::new(),
-            baseline_tests: vec![],
-            tests: vec![],
-            verdict: None,
-            report: String::new(),
-            warnings: BTreeSet::new(),
-            authors: BTreeSet::new(),
-            repeated: HashMap::new(),
-            continuations: 0,
+            done,
+            resumed,
         };
         if let Err(error) = self.stages(&mut run) {
             self.stop(&mut run, error)?;
         }
+        Checkpoint::remove(self.project, &id);
         let summary = Summary {
             task: run.task,
-            changed_files: run.changed,
-            tests: run.tests,
-            validation: run.verdict,
-            report: run.report,
-            warnings: run.warnings,
+            changed_files: run.done.changed,
+            tests: run.done.tests,
+            validation: run.done.verdict,
+            report: run.done.report,
+            warnings: run.done.warnings,
         };
         // Quem pediu pode não ser quem executa: o resultado precisa estar no banco.
         let result = Artifact {
@@ -190,6 +192,46 @@ impl Flow<'_> {
         };
         self.repo.add_artifact(&summary.task.id, &result)?;
         Ok(summary)
+    }
+
+    /// O que a execução interrompida deixou. `None` se ela caiu antes de alterar o projeto.
+    fn recover(&mut self, task: &mut TaskRecord) -> Result<Option<Checkpoint>> {
+        let Some(mut done) = Checkpoint::load(self.project, &task.id)? else {
+            if task.iteration == 0 {
+                return Ok(None);
+            }
+            return Err(Error::Usage(format!(
+                "a tarefa {} caiu sem deixar um ponto de retomada. O que ela alterou está no \
+                 projeto; encerre-a com `cancel {0}` e peça de novo",
+                task.id
+            )));
+        };
+        if let Some(start) = &done.start {
+            let changes = start.changes();
+            let files = changes.files.into_iter();
+            done.changed
+                .extend(files.filter(|f| !agent::is_runtime_state(f)));
+            done.warnings.extend(changes.warnings);
+        }
+        if !done.changed.is_empty() {
+            // O agente que caiu não chegou a dizer quem respondeu.
+            done.authors
+                .insert(provider(&self.models.executor).to_owned());
+        }
+        done.warnings.insert(
+            "A tarefa foi interrompida e retomada: o que mudou no projeto nesse intervalo \
+             conta como alteração dela."
+                .into(),
+        );
+        // A volta interrompida recomeça; em CORRECTING a anterior já tinha terminado.
+        if !matches!(task.status, TaskState::Correcting) && task.status.is_mid_pipeline() {
+            task.iteration = (task.iteration - 1).max(0);
+        }
+        Ok(Some(done))
+    }
+
+    fn checkpoint(&self, run: &Run) -> Result<()> {
+        run.done.save(self.project, &run.task.id)
     }
 
     fn stages(&mut self, run: &mut Run) -> Result<()> {
@@ -259,7 +301,8 @@ impl Flow<'_> {
             .into_iter()
             .flatten()
         {
-            if key.starts_with("user_") || key == "requires_input_count" {
+            let kept = key.starts_with("user_") || key.starts_with("plan_");
+            if kept || key == "requires_input_count" {
                 analysis[key] = value.clone();
             }
         }
@@ -287,6 +330,9 @@ impl Flow<'_> {
 
         self.move_to(run, TaskState::SelectingAgents, "select agents", None)?;
         self.event(run, "routing_decided", None, models)?;
+        if run.resumed {
+            return Ok(());
+        }
         let suites = testing::discover_all(self.project);
         let prompt = prompts::planner(&run.task, &run.analysis, &suites, &run.memories);
         let model = self.models.planner.clone();
@@ -308,18 +354,20 @@ impl Flow<'_> {
             )
         });
         let attempt = attempt?;
-        run.baseline_tests = tests?;
-        for result in &run.baseline_tests {
+        run.done.baseline_tests = tests?;
+        for result in &run.done.baseline_tests {
             self.record_test(&run.task.id, result, "baseline:")?;
         }
         // O plano ajuda, mas não é condição: sem ele o executor ainda tem os critérios.
         let refined = match attempt.result {
             Ok(text) => {
-                run.plan = Some(text.clone());
+                run.done.plan = Some(text.clone());
                 json!({"plan_refined": true, "plan_text": text})
             }
             Err(error) => {
-                run.warnings.insert(format!("Sem plano do modelo: {error}"));
+                run.done
+                    .warnings
+                    .insert(format!("Sem plano do modelo: {error}"));
                 json!({"plan_refined": false, "plan_refine_failure": error.to_string()})
             }
         };
@@ -329,7 +377,7 @@ impl Flow<'_> {
 
     /// Desenvolver ou corrigir, testar e validar, uma vez.
     fn iterate(&mut self, run: &mut Run) -> Result<Step> {
-        let first = run.start.is_none();
+        let first = run.done.start.is_none();
         let role = if run.task.iteration > 1 {
             Role::Corrector
         } else {
@@ -339,31 +387,34 @@ impl Flow<'_> {
         self.move_to(run, TaskState::Executing, &reason, Some(role))?;
         if first {
             // Depois das suítes de antes da tarefa: o que elas geram não é entrega.
-            run.start = Some(Baseline::capture(self.project));
+            run.done.start = Some(Baseline::capture(self.project));
         }
+        self.checkpoint(run)?;
         let (report, failure) = self.develop(run, role)?;
+        self.checkpoint(run)?;
         if let Some(report) = &report {
             match report.status {
-                ReportStatus::PremiseWrong if run.changed.is_empty() => {
+                ReportStatus::PremiseWrong if run.done.changed.is_empty() => {
                     return self.premise_wrong(run, &report.summary);
                 }
-                ReportStatus::NeedsDecision if run.changed.is_empty() => {
+                ReportStatus::NeedsDecision if run.done.changed.is_empty() => {
                     return self.needs_decision(run, report);
                 }
                 _ => {}
             }
         }
-        if let Some(error) = failure.as_ref().filter(|_| run.changed.is_empty()) {
+        if let Some(error) = failure.as_ref().filter(|_| run.done.changed.is_empty()) {
             let issue = Issue::blocking("AGENT-FAILED", format!("{}: {error}", role.name()));
-            run.verdict = Some(Verdict::rejected(issue, "o agente falhou sem alterar nada"));
-            run.tests.clear();
+            run.done.verdict = Some(Verdict::rejected(issue, "o agente falhou sem alterar nada"));
+            run.done.tests.clear();
             return self.decide(run);
         }
 
         self.move_to(run, TaskState::Testing, "deterministic tests", None)?;
         self.event(run, "test_started", None, json!({}))?;
-        run.tests = self.test(run)?;
+        run.done.tests = self.test(run)?;
         let results: Vec<Value> = run
+            .done
             .tests
             .iter()
             .map(|t| json!({"command": t.label(), "status": t.status}))
@@ -395,25 +446,29 @@ impl Flow<'_> {
         let format = prompts::report_format();
         let mut remaining: Option<Vec<String>> = None;
         loop {
-            let suites = testing::discover(self.project, &run.changed);
+            let suites = testing::discover(self.project, &run.done.changed);
             let prompt = prompts::executor(
                 &run.task,
                 &run.analysis,
                 &suites,
                 &run.memories,
                 &Execution {
-                    plan: run.plan.as_deref(),
-                    issues: run.verdict.as_ref().map_or(&[], |v| &v.blocking_issues),
-                    tests: &run.tests,
-                    changed: &run.changed,
+                    plan: run.done.plan.as_deref(),
+                    issues: run
+                        .done
+                        .verdict
+                        .as_ref()
+                        .map_or(&[], |v| &v.blocking_issues),
+                    tests: &run.done.tests,
+                    changed: &run.done.changed,
                     remaining: remaining.as_deref(),
                 },
             );
             let attempt = self.agent(run, role, &model, &prompt, Some(&format))?;
-            run.changed.extend(attempt.changed_files);
-            run.warnings.extend(attempt.warnings);
+            run.done.changed.extend(attempt.changed_files);
+            run.done.warnings.extend(attempt.warnings);
             let models = attempt.models.iter().map(|m| provider(m).to_owned());
-            run.authors.extend(models);
+            run.done.authors.extend(models);
             let text = match attempt.result {
                 Ok(text) => text,
                 Err(error) => return Ok((None, Some(error))),
@@ -421,41 +476,41 @@ impl Flow<'_> {
             let report: Report = match serde_json::from_str(&text) {
                 Ok(report) => report,
                 Err(error) => {
-                    run.report = text;
+                    run.done.report = text;
                     let error = Error::AgentAnswer(error.to_string());
                     return Ok((None, Some(error)));
                 }
             };
-            run.report = report.summary.clone();
+            run.done.report = report.summary.clone();
             let again = report.status == ReportStatus::Incomplete
-                && run.continuations < self.policies.max_plan_continuations
+                && run.done.continuations < self.policies.max_plan_continuations
                 && run.left() >= MIN_AGENT_TIME;
             if !again {
                 let pending = match report.status {
                     ReportStatus::Incomplete => Some(report.remaining.join("; ")),
                     // Com arquivos já alterados não dá para pausar sem perder o rastro deles.
-                    ReportStatus::NeedsDecision if !run.changed.is_empty() => {
+                    ReportStatus::NeedsDecision if !run.done.changed.is_empty() => {
                         Some(format!("espera uma decisão: {}", report.question))
                     }
                     _ => None,
                 };
                 return Ok((Some(report), pending.map(Error::AgentUnfinished)));
             }
-            run.continuations += 1;
+            run.done.continuations += 1;
             (self.report)(&format!(
                 "plano incompleto, continuando ({}/{})",
-                run.continuations, self.policies.max_plan_continuations
+                run.done.continuations, self.policies.max_plan_continuations
             ));
             remaining = Some(report.remaining);
         }
     }
 
     fn test(&mut self, run: &Run) -> Result<Vec<TestRun>> {
-        let suites = testing::discover(self.project, &run.changed);
+        let suites = testing::discover(self.project, &run.done.changed);
         testing::run(
             self.project,
             &suites,
-            &run.baseline_tests,
+            &run.done.baseline_tests,
             run.left(),
             &AtomicBool::new(false),
             &mut |result| self.record_test(&run.task.id, result, ""),
@@ -490,8 +545,8 @@ impl Flow<'_> {
         self.event(run, "validation_started", None, json!({}))?;
         let mut verdict = validation::check(
             &mut run.task.acceptance_criteria,
-            &run.changed,
-            &run.tests,
+            &run.done.changed,
+            &run.done.tests,
             self.project,
         );
         if let Some(error) = failure {
@@ -500,14 +555,15 @@ impl Flow<'_> {
             );
             verdict.block(Issue::blocking("AGENT-UNFINISHED", text), 0.2);
         }
-        let docs = documentation::review(self.project, &run.changed);
+        let docs = documentation::review(self.project, &run.done.changed);
         if docs.validation != "passed" {
             verdict.block(Issue::blocking("DOC-LINKS", docs.reason.as_str()), 0.8);
         }
         let diff = run
+            .done
             .start
             .as_ref()
-            .map_or(String::new(), |b| b.diff(&run.changed));
+            .map_or(String::new(), |b| b.diff(&run.done.changed));
         let findings = integrity::analyze(&diff);
         for (i, finding) in findings.iter().enumerate() {
             let text = format!("{}: {}", finding.path, finding.detail);
@@ -518,10 +574,10 @@ impl Flow<'_> {
         let prompt = prompts::validator(
             &run.task,
             &Evidence {
-                report: &run.report,
-                changed: &run.changed,
+                report: &run.done.report,
+                changed: &run.done.changed,
                 diff: &diff,
-                tests: &run.tests,
+                tests: &run.done.tests,
                 issues: &verdict.blocking_issues,
                 integrity: &findings,
             },
@@ -533,7 +589,7 @@ impl Flow<'_> {
             }
             Err(reason) => {
                 verdict.summary = format!("Sem validação independente: {reason}");
-                run.warnings.insert(verdict.summary.clone());
+                run.done.warnings.insert(verdict.summary.clone());
                 false
             }
         };
@@ -548,7 +604,7 @@ impl Flow<'_> {
             .add_validation(&run.task.id, run.task.iteration, &verdict)?;
         let data = json!({"status": verdict.status(), "score": verdict.score});
         self.event(run, "validation_completed", Some(Role::Validator), data)?;
-        run.verdict = Some(verdict);
+        run.done.verdict = Some(verdict);
         Ok(usable)
     }
 
@@ -563,7 +619,7 @@ impl Flow<'_> {
         let same = attempt
             .models
             .iter()
-            .any(|m| run.authors.contains(provider(m)));
+            .any(|m| run.done.authors.contains(provider(m)));
         if same {
             return Ok(Err(
                 "o ai-host respondeu com o mesmo provedor que escreveu o código".into(),
@@ -579,7 +635,7 @@ impl Flow<'_> {
 
     /// Conclui, manda corrigir ou desiste, conforme o último veredito.
     fn decide(&mut self, run: &mut Run) -> Result<Step> {
-        let Some(verdict) = run.verdict.clone() else {
+        let Some(verdict) = run.done.verdict.clone() else {
             return Ok(Step::Correct);
         };
         let mut seen = BTreeSet::new();
@@ -590,10 +646,11 @@ impl Flow<'_> {
             let key: String = key.chars().take(160).collect();
             // Duas vezes na mesma rodada não é insistência.
             if seen.insert(key.clone()) {
-                *run.repeated.entry(key).or_default() += 1;
+                *run.done.repeated.entry(key).or_default() += 1;
             }
         }
         let repeated = run
+            .done
             .repeated
             .values()
             .any(|n| *n >= self.policies.same_issue_repeat_limit);
@@ -632,6 +689,8 @@ impl Flow<'_> {
                 Ok(Step::Finished)
             }
             "correct" => {
+                // Antes da transição: em CORRECTING vale que o veredito já está salvo.
+                self.checkpoint(run)?;
                 self.event(run, "correction_requested", None, notes)?;
                 self.move_to(run, TaskState::Correcting, reason, Some(Role::Corrector))?;
                 Ok(Step::Correct)
@@ -650,7 +709,7 @@ impl Flow<'_> {
             "documentation gate",
             None,
         )?;
-        let docs: Review = documentation::review(self.project, &run.changed);
+        let docs: Review = documentation::review(self.project, &run.done.changed);
         run.task.documentation_review = Some(serde_json::to_value(&docs)?);
         self.repo.save(&mut run.task)?;
         self.repo.add_documentation(&run.task.id, &docs)?;
@@ -672,7 +731,7 @@ impl Flow<'_> {
             run,
             json!({"premise_mismatch": explanation, "premise_verified": false}),
         )?;
-        run.warnings.insert(
+        run.done.warnings.insert(
             "O executor diz que o pedido parte de algo falso; ninguém validou isso.".into(),
         );
         if self.repo.was_rejected(&run.task.id)? {
@@ -702,7 +761,7 @@ impl Flow<'_> {
         if asked > 0 {
             let text = format!("O executor voltou a perguntar em vez de executar: {question}");
             let issue = Issue::blocking("AGENT-REQUIRES-INPUT", text);
-            run.verdict = Some(Verdict::rejected(issue, "pergunta repetida"));
+            run.done.verdict = Some(Verdict::rejected(issue, "pergunta repetida"));
             return self.decide(run);
         }
         // Perguntar não gasta uma volta do ciclo.

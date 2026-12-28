@@ -24,7 +24,7 @@ pub fn log_path(project: &Path, id: &str) -> PathBuf {
     data.join(format!("{id}.log"))
 }
 
-/// Inicia uma tarefa já gravada e espera ela sair do estado em que está. Devolve também um
+/// Inicia uma tarefa já gravada e espera o primeiro sinal dela. Devolve também um
 /// aviso, se o processo ainda puder cair junto com quem pediu.
 pub fn start(
     repo: &Repository,
@@ -32,6 +32,10 @@ pub fn start(
     task: &TaskRecord,
 ) -> Result<(TaskRecord, Option<&'static str>)> {
     keep_stdio_private();
+    let last_event = |repo: &Repository| -> Result<Option<i64>> {
+        Ok(repo.list_events(&task.id)?.last().map(|e| e.sequence))
+    };
+    let before = last_event(repo)?;
     let mut launch = Command::new(env::current_exe()?);
     launch.args(["launch", &task.id, "--project"]).arg(project);
     let output = process::run(&mut launch, START_LIMIT, None)?;
@@ -40,13 +44,14 @@ pub fn start(
         return Err(Error::Background(reason.trim().to_owned()));
     }
     let warning = (String::from_utf8_lossy(&output.stdout).trim() == TIED).then_some(
-        "O Windows não deixou separar a tarefa desta sessão: ela pode cair se a sessão for encerrada.",
+        "O Windows não deixou separar a tarefa desta sessão: ela pode cair com a \
+         sessão. Se cair, `resume` ou orchestrator_resume continua de onde ela parou.",
     );
     let started = Instant::now();
     loop {
-        let current = repo.require(&task.id)?;
-        if current.status != task.status {
-            return Ok((current, warning));
+        // Pelo evento, e não pelo estado: uma tarefa retomada volta logo ao que estava.
+        if last_event(repo)? != before {
+            return Ok((repo.require(&task.id)?, warning));
         }
         if started.elapsed() > START_LIMIT {
             return Err(Error::Background(format!(

@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use orchestrator_runtime::{
     Error, Result, agent,
     ai_host::AiHost,
-    background,
+    background, checkpoint,
     flow::{Flow, Models, Summary},
     mcp,
     models::TaskRecord,
@@ -44,11 +44,12 @@ enum Command {
         #[arg(long, value_parser = clap::value_parser!(i64).range(60..))]
         timeout: Option<i64>,
     },
-    /// Responde à pergunta de uma tarefa em WAITING_FOR_USER e continua.
+    /// Continua uma tarefa que espera uma resposta ou cujo processo foi encerrado no meio.
     Resume {
         task_id: String,
+        /// A resposta, se a tarefa está em WAITING_FOR_USER.
         #[arg(long)]
-        message: String,
+        message: Option<String>,
         #[command(flatten)]
         options: RunOptions,
     },
@@ -205,7 +206,6 @@ fn exit_code(status: TaskState) -> ExitCode {
 fn run_flow(host: &AiHost, repo: Repository, project: &Path, task: TaskRecord) -> Result<Summary> {
     let database = workspace::database_path(project);
     eprintln!("tarefa {}", task.id);
-    cancel_on_interrupt(&database, &task.id)?;
     Flow {
         repo,
         database: &database,
@@ -247,6 +247,7 @@ fn execute(
             _ => ExitCode::SUCCESS,
         });
     }
+    cancel_on_interrupt(&workspace::database_path(&project), &task.id)?;
     let summary = run_flow(&host, repo, &project, task)?;
     if options.json {
         let mut out = serde_json::to_value(&summary)?;
@@ -264,6 +265,9 @@ fn work(id: &str, project: &str) -> Result<ExitCode> {
     let project = workspace::resolve_project(Some(project))?;
     let repo = Repository::open(&workspace::database_path(&project))?;
     let task = repo.require(id)?;
+    // Aqui ninguém digita Ctrl+C: quem encerra é o sistema ou o fim da sessão, e isso não é
+    // desistir da tarefa. Ela fica interrompida, para `resume`.
+    on_interrupt(process::kill_running)?;
     let done = AiHost::from_env().and_then(|host| run_flow(&host, repo, &project, task));
     match done {
         Ok(summary) => {
@@ -289,7 +293,7 @@ fn work(id: &str, project: &str) -> Result<ExitCode> {
 /// Ctrl+C não pode deixar a tarefa ocupando o projeto nem um comando rodando sozinho.
 fn cancel_on_interrupt(database: &Path, id: &str) -> Result<()> {
     let (database, id) = (database.to_owned(), id.to_owned());
-    ctrlc::set_handler(move || {
+    on_interrupt(move || {
         eprintln!("\ncancelando...");
         process::kill_running();
         if let Err(error) = Repository::open(&database)
@@ -297,6 +301,12 @@ fn cancel_on_interrupt(database: &Path, id: &str) -> Result<()> {
         {
             eprintln!("[ERRO] a tarefa {id} não foi marcada como cancelada: {error}");
         }
+    })
+}
+
+fn on_interrupt(act: impl Fn() + Send + 'static) -> Result<()> {
+    ctrlc::set_handler(move || {
+        act();
         std::process::exit(130);
     })
     .map_err(|e| Error::Usage(format!("não foi possível tratar Ctrl+C: {e}")))
@@ -367,8 +377,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             task_id,
             message,
             options,
-        } => execute(options, |repo, _, options| {
-            let mut task = request::answer(repo, &task_id, &message)?;
+        } => execute(options, |repo, project, options| {
+            let mut task = match message {
+                Some(message) => request::answer(repo, &task_id, &message)?,
+                None => checkpoint::interrupted(repo, project, &task_id)?,
+            };
             // Continua com os modelos da tarefa, salvo troca explícita.
             let limits = &mut task.constraints;
             for (current, new) in [
@@ -410,7 +423,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if !database.is_file() {
                 return Err(Error::TaskNotFound(task_id));
             }
-            let task = Repository::open(&database)?.cancel(&task_id, "cancelada pelo usuário")?;
+            let task = {
+                let mut repo = Repository::open(&database)?;
+                checkpoint::cancel(&mut repo, &project, &task_id, "cancelada pelo usuário")?
+            };
             writeln!(io::stdout(), "{} {}", task.id, task.status)?;
             Ok(ExitCode::SUCCESS)
         }

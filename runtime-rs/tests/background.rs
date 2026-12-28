@@ -159,6 +159,44 @@ impl Client {
     }
 }
 
+fn git(project: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(args)
+        .current_dir(project)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// Derruba quem executa a tarefa, sem aviso, como o Windows faz ao fechar a sessão.
+fn kill_worker(project: &Path, id: &str) {
+    let logs = query(project, "logs", id);
+    let mut signal = logs.as_array().unwrap().iter();
+    let signal = signal
+        .rfind(|e| e["type"] == "loop_progress")
+        .expect("sem sinal");
+    let pid = signal["data"]["pid"].to_string();
+    let mut kill = if cfg!(windows) {
+        let mut kill = Command::new("taskkill");
+        kill.args(["/F", "/PID", &pid]);
+        kill
+    } else {
+        let mut kill = Command::new("kill");
+        kill.args(["-9", &pid]);
+        kill
+    };
+    assert!(kill.output().unwrap().status.success());
+}
+
+fn wait_for(what: &str, ready: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !ready() {
+        assert!(started.elapsed() < Duration::from_secs(30), "{what}");
+        sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn a_task_outlives_the_mcp_server_that_started_it() {
     let dir = project();
@@ -301,4 +339,74 @@ fn speaks_the_protocol() {
     let run = json!({"objective": "x", "workspace": outside.path()});
     let (text, failed) = client.call("orchestrator_run", run);
     assert!(failed && text.contains("fora do projeto"), "{text}");
+}
+
+#[test]
+fn an_interrupted_task_continues_from_where_it_stopped() {
+    let dir = project();
+    fs::write(dir.path().join(".gitignore"), "/.orchestrator/\n").unwrap();
+    git(dir.path(), &["init", "-q"]);
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-qm", "base"]);
+    let part = calls(&[(
+        "write_file",
+        json!({"path": "parte.txt", "content": "feito antes da queda"}),
+    )]);
+    let mut script = vec![text("1. gravar parte.txt 2. gravar valor.txt"), part];
+    // A recusa por lotação segura o executor por 2 s, tempo de derrubá-lo.
+    script.push(replies().remove(0));
+    script.extend(replies().drain(2..));
+    let host = Server::start(script);
+    let mut client = Client::open(command(dir.path(), &host.url));
+    let run = json!({"objective": "Grave os dois arquivos"});
+    let task = client.ok("orchestrator_run", run);
+    let id = task["task_id"].as_str().unwrap();
+    let (text, failed) = client.call("orchestrator_resume", json!({"task_id": id}));
+    assert!(failed && text.contains("não foi interrompida"), "{text}");
+
+    wait_for("parte.txt", || {
+        let logs = query(dir.path(), "logs", id).to_string();
+        logs.contains("agent_progress") && dir.path().join("parte.txt").exists()
+    });
+    kill_worker(dir.path(), id);
+    wait_for("interrompida", || {
+        query(dir.path(), "status", id)["interrupted"] == true
+    });
+
+    client.ok("orchestrator_resume", json!({"task_id": id}));
+    let status = wait_for_the_end(dir.path(), id);
+    let result = query(dir.path(), "result", id);
+    assert_eq!(status["status"], "COMPLETED", "{result}");
+    assert_eq!(status["interrupted"], false);
+    // O que foi feito antes da queda conta, e a volta interrompida não.
+    assert_eq!(result["changed_files"], json!(["parte.txt", "valor.txt"]));
+    assert_eq!(result["iteration"], 1);
+    assert!(result["warnings"].to_string().contains("interrompida"));
+    // Sem planejar de novo: plano, dois pedidos antes da queda e três depois.
+    let bodies = host.finish();
+    assert_eq!(bodies.len(), 6);
+    let again = bodies[3]["input"].to_string();
+    assert!(
+        again.contains("parte.txt") && again.contains("2. gravar valor.txt"),
+        "{again}"
+    );
+    let runs = dir.path().join(".orchestrator/data/runs");
+    assert_eq!(fs::read_dir(runs).unwrap().count(), 0);
+}
+
+#[test]
+fn an_interrupted_task_can_be_cancelled() {
+    let dir = project();
+    let host = Server::start(vec![replies().remove(0)]);
+    let mut client = Client::open(command(dir.path(), &host.url));
+    let task = client.ok("orchestrator_run", json!({"objective": "Grave o valor"}));
+    let id = task["task_id"].as_str().unwrap();
+    kill_worker(dir.path(), id);
+    wait_for("interrompida", || {
+        query(dir.path(), "status", id)["interrupted"] == true
+    });
+    let done = client.ok("orchestrator_cancel", json!({"task_id": id}));
+    assert_eq!(done["status"], "CANCELLED");
+    let runs = dir.path().join(".orchestrator/data/runs");
+    assert_eq!(fs::read_dir(runs).unwrap().count(), 0);
 }

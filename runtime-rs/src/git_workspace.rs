@@ -5,6 +5,7 @@
 //! executor some da lista e a task sai INCOMPLETE (issue #30).
 
 use crate::process;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,6 +17,7 @@ use std::{
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Deserialize, Serialize)]
 struct Snapshot {
     /// Raiz do repositório. Os caminhos do git são relativos a ela, e não ao
     /// projeto, quando o projeto é uma subpasta.
@@ -32,6 +34,7 @@ struct Snapshot {
 
 /// Estado no início da task. Inclui repositórios que são filhos imediatos do
 /// projeto, pois o `git status` da raiz não desce neles (bug-047).
+#[derive(Deserialize, Serialize)]
 pub struct Baseline {
     repos: Vec<(String, Snapshot)>,
 }

@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, path::Path};
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Issue {
     pub id: String,
-    pub severity: &'static str,
+    #[serde(deserialize_with = "crate::json::name")]
+    pub severity: crate::json::Name,
     pub description: String,
 }
 
@@ -33,14 +34,22 @@ impl Issue {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Verdict {
-    #[serde(rename = "status", serialize_with = "status_name")]
+    #[serde(
+        rename = "status",
+        serialize_with = "status_name",
+        deserialize_with = "is_approved"
+    )]
     pub approved: bool,
     pub score: f64,
     pub blocking_issues: Vec<Issue>,
     pub non_blocking_issues: Vec<Issue>,
     pub summary: String,
+}
+
+fn is_approved<'de, D: serde::Deserializer<'de>>(source: D) -> Result<bool, D::Error> {
+    Ok(String::deserialize(source)? == "approved")
 }
 
 fn status_name<S: serde::Serializer>(approved: &bool, s: S) -> Result<S::Ok, S::Error> {

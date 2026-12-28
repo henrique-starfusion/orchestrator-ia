@@ -141,7 +141,7 @@ pub fn attempt(host: &AiHost, job: &Job<'_>, observe: &mut Observer<'_>) -> Resu
 }
 
 /// O próprio orquestrador grava aqui durante a tarefa.
-fn is_runtime_state(path: &str) -> bool {
+pub(crate) fn is_runtime_state(path: &str) -> bool {
     ["data", "runtime", "logs"]
         .iter()
         .any(|dir| path.starts_with(&format!(".orchestrator/{dir}/")))

@@ -7,7 +7,7 @@
 use crate::{
     Error, Result,
     ai_host::AiHost,
-    background,
+    background, checkpoint,
     policies::Policies,
     repository::Repository,
     request::{self, NewTask},
@@ -26,7 +26,7 @@ const INSTRUCTIONS: &str = "Orquestrador de tarefas de código: planeja, desenvo
 valida com um modelo de outro provedor e corrige. Os arquivos são alterados nesta máquina. \
 Chame orchestrator_run, acompanhe com orchestrator_status no intervalo indicado em \
 next_poll_after_seconds e leia orchestrator_result no fim. A tarefa roda em um processo próprio \
-e continua mesmo que esta sessão termine. Só COMPLETED é sucesso.";
+e continua mesmo que esta sessão termine; se ainda assim cair, use orchestrator_resume. Só COMPLETED é sucesso.";
 
 /// Atende até o cliente fechar a entrada. `project` é o padrão e o limite de `workspace`.
 pub fn serve(project: Option<&str>, input: impl BufRead, mut output: impl Write) -> Result<()> {
@@ -201,6 +201,14 @@ fn tools() -> Value {
             json!(["task_id", "message"])
         ),
         tool(
+            "orchestrator_resume",
+            "Continua uma tarefa cujo processo foi encerrado no meio (`interrupted` em \
+             orchestrator_status), aproveitando o plano e o que já foi alterado.",
+            false,
+            task(json!({})),
+            json!(["task_id"])
+        ),
+        tool(
             "orchestrator_cancel",
             "Cancela uma tarefa. O que ela já alterou nos arquivos fica.",
             false,
@@ -240,12 +248,17 @@ fn call(project: Option<&str>, name: &str, arguments: &Value) -> Option<Result<V
             let task = request::answer(repo, &a.task_id, &a.message)?;
             started(repo, project, &task)
         }),
-        "orchestrator_cancel" => on_task(project, arguments, |repo, _, a| {
+        "orchestrator_resume" => on_task(project, arguments, |repo, project, a| {
+            AiHost::from_env()?;
+            let task = checkpoint::interrupted(repo, project, &a.task_id)?;
+            started(repo, project, &task)
+        }),
+        "orchestrator_cancel" => on_task(project, arguments, |repo, project, a| {
             let reason = match a.reason.trim() {
                 "" => "cancelada pelo cliente MCP",
                 reason => reason,
             };
-            let task = repo.cancel(&a.task_id, reason)?;
+            let task = checkpoint::cancel(repo, project, &a.task_id, reason)?;
             Ok(json!({"task_id": task.id, "status": task.status}))
         }),
         _ => return None,
