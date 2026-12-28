@@ -21,7 +21,8 @@ devolve o resultado, até o modelo concluir.
 As ferramentas de arquivo não saem do projeto, nem por link simbólico, e não gravam em
 `.git` nem no banco do orquestrador. **`run_command` não tem essa barreira:** é um shell
 com as permissões do usuário, como já era com as CLIs. O conteúdo lido segue para o
-provedor do modelo, também como antes.
+provedor do modelo, também como antes. A exceção é o token do ai-host, trocado por um
+aviso em todo pedido; um comando que o codifique antes ainda passaria.
 
 ## Uso
 

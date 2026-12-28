@@ -153,10 +153,23 @@ fn read_config(path: &Path) -> Result<HashMap<String, String>> {
     Ok(values)
 }
 
+/// Um comando do modelo pode ler o arquivo de configuração: o token não segue para o provedor.
+/// Pega o token literal, não um que o comando tenha codificado. Token curto fica de fora, porque
+/// poderia coincidir com um campo do pedido.
+fn without_token(body: String, token: &str) -> String {
+    let quoted = serde_json::Value::from(token).to_string();
+    let escaped = &quoted[1..quoted.len() - 1];
+    if token.len() < 16 || !body.contains(escaped) {
+        return body;
+    }
+    body.replace(escaped, "[token do ai-host]")
+}
+
 pub struct AiHost {
     agent: Agent,
     base: String,
     authorization: String,
+    token: String,
     timeout: Duration,
 }
 
@@ -255,6 +268,7 @@ impl AiHost {
             agent,
             base,
             authorization: format!("Bearer {token}"),
+            token: token.to_owned(),
             timeout,
         })
     }
@@ -266,14 +280,15 @@ impl AiHost {
         deadline: Instant,
     ) -> std::result::Result<Answer, CallError> {
         // Direto das referências: copiar a conversa a cada turno pesaria nas longas.
-        let body = serde_json::to_vec(turn).map_err(|e| CallError::Contract(e.to_string()))?;
+        let body = serde_json::to_string(turn).map_err(|e| CallError::Contract(e.to_string()))?;
+        let body = without_token(body, &self.token);
         let mut attempt = 1;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(CallError::Transport("prazo do agente esgotado".into()));
             }
-            let error = match self.post(&body, self.timeout.min(left)) {
+            let error = match self.post(body.as_bytes(), self.timeout.min(left)) {
                 Ok(value) => {
                     let model = value["model"].as_str().unwrap_or(turn.model).to_owned();
                     return Ok(Answer {
@@ -420,6 +435,16 @@ mod tests {
         assert_eq!(
             Path::new(&read_config(&path).unwrap()[CA_FILE_VAR]),
             expected
+        );
+    }
+
+    #[test]
+    fn the_token_never_reaches_the_provider() {
+        let token = r#"abc"def\ghi-0123456789"#;
+        let body = serde_json::json!({"output": format!("TOKEN={token}\n")}).to_string();
+        assert_eq!(
+            without_token(body, token),
+            r#"{"output":"TOKEN=[token do ai-host]\n"}"#
         );
     }
 
