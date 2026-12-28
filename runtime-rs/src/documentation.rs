@@ -9,7 +9,7 @@ use regex::Regex;
 use serde::Serialize;
 use std::{collections::BTreeSet, fs, path::Path, sync::LazyLock};
 
-static LINK: LazyLock<Regex> = LazyLock::new(|| regex(r"\[[^\]]+\]\(([^)]+)\)"));
+static LINK: LazyLock<Regex> = LazyLock::new(|| regex(r"\[[^\]]+\]\(((?:[^()]|\([^()]*\))+)\)"));
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Review {
@@ -66,10 +66,33 @@ fn broken_links(project: &Path, file: &str) -> Vec<String> {
         return vec![];
     };
     let folder = path.parent().unwrap_or(project);
-    LINK.captures_iter(&String::from_utf8_lossy(&bytes))
+    LINK.captures_iter(&without_code(&String::from_utf8_lossy(&bytes)))
         .map(|c| c[1].to_owned())
         .filter(|raw| local_target(raw).is_some_and(|target| !folder.join(target).exists()))
         .collect()
+}
+
+/// Em código, `lista[i](x)` não é link.
+fn without_code(text: &str) -> String {
+    static INLINE: LazyLock<Regex> = LazyLock::new(|| regex(r"``[^\n]+?``|`[^`\n]+`"));
+    let mut out = String::with_capacity(text.len());
+    let mut fence: Option<&str> = None;
+    for line in text.lines() {
+        let start = line.trim_start();
+        match fence {
+            Some(mark) if start.starts_with(mark) => fence = None,
+            Some(_) => {}
+            None => match ["```", "~~~"].into_iter().find(|m| start.starts_with(m)) {
+                Some(mark) => fence = Some(mark),
+                None => {
+                    // Sobra algo no lugar: em [`nome`](alvo) o código é o texto do link.
+                    out.push_str(&INLINE.replace_all(line, "x"));
+                    out.push('\n');
+                }
+            },
+        }
+    }
+    out
 }
 
 /// `None` quando o alvo não é um arquivo que dê para conferir (bug-066).

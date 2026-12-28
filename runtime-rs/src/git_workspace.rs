@@ -44,16 +44,13 @@ pub struct Changes {
 
 impl Baseline {
     pub fn capture(project: &Path) -> Self {
-        let mut repos = vec![];
-        if let Some(snapshot) = Snapshot::take(project) {
-            repos.push((String::new(), snapshot));
+        let mut prefixes = vec![String::new()];
+        prefixes.extend(nested_repos(project).iter().map(|name| format!("{name}/")));
+        let snapshots = parallel(&prefixes, |prefix| Snapshot::take(&project.join(prefix)));
+        let repos = prefixes.into_iter().zip(snapshots);
+        Self {
+            repos: repos.filter_map(|(p, s)| Some((p, s?))).collect(),
         }
-        for name in nested_repos(project) {
-            if let Some(snapshot) = Snapshot::take(&project.join(&name)) {
-                repos.push((format!("{name}/"), snapshot));
-            }
-        }
-        Self { repos }
     }
 
     pub fn is_available(&self) -> bool {
@@ -85,6 +82,9 @@ impl Baseline {
                     "--relative",
                     "--no-color",
                     "--no-ext-diff",
+                    // A configuração do usuário pode trocar ou tirar os prefixos.
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
                 ];
                 args.push(snapshot.head.as_deref().unwrap_or("--cached"));
                 args.push("--");
@@ -97,8 +97,8 @@ impl Baseline {
 
     pub fn changes(&self) -> Changes {
         let mut all = Changes::default();
-        for (prefix, snapshot) in &self.repos {
-            let (files, warning) = snapshot.changes();
+        let found = parallel(&self.repos, |(_, snapshot)| snapshot.changes());
+        for ((prefix, snapshot), (files, warning)) in self.repos.iter().zip(found) {
             let files = files.iter().map(|f| snapshot.project_relative(f));
             all.files.extend(files.map(|f| format!("{prefix}{f}")));
             all.warnings.extend(warning.map(|w| {
@@ -110,11 +110,32 @@ impl Baseline {
     }
 }
 
+/// Aplica `work` a cada item, na ordem. O tempo aqui é quase todo de espera pelo git.
+fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    const THREADS: usize = 8;
+    let work = &work;
+    let mut results = Vec::with_capacity(items.len());
+    for batch in items.chunks(THREADS) {
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = batch.iter().map(|i| scope.spawn(move || work(i))).collect();
+            for thread in threads {
+                results.push(
+                    thread
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                );
+            }
+        });
+    }
+    results
+}
+
 impl Snapshot {
     fn take(dir: &Path) -> Option<Self> {
-        let root = git(dir, &["rev-parse", "--show-toplevel"])?;
-        let root = PathBuf::from(root.trim_end_matches(['\r', '\n']));
-        let inside = git(dir, &["rev-parse", "--show-prefix"])?;
+        let place = git(dir, &["rev-parse", "--show-toplevel", "--show-prefix"])?;
+        let mut lines = place.lines();
+        let root = PathBuf::from(lines.next()?);
+        let inside = lines.next().unwrap_or_default().to_owned();
         let status = status(&root)?;
         let hashes = status
             .keys()
@@ -123,7 +144,7 @@ impl Snapshot {
         Some(Self {
             head: head(&root),
             root,
-            inside: inside.trim_end_matches(['\r', '\n']).to_owned(),
+            inside,
             status,
             hashes,
         })
@@ -207,6 +228,8 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let mut command = Command::new("git");
     command
         .args(["-c", "core.fsmonitor=false"])
+        // Nomes com acento saem legíveis no diff.
+        .args(["-c", "core.quotepath=false"])
         .args(args)
         .current_dir(dir)
         .env("GIT_OPTIONAL_LOCKS", "0")

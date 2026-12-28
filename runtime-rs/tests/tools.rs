@@ -1,0 +1,100 @@
+//! Leitura e edição sem estragar o que já estava no arquivo.
+
+use orchestrator_runtime::{
+    documentation, integrity,
+    tools::{Access, Toolbox},
+};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, fs, time::Duration};
+use tempfile::TempDir;
+
+struct Project {
+    dir: TempDir,
+    tools: Toolbox,
+}
+
+impl Project {
+    fn new(file: &str, content: &[u8]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(file), content).unwrap();
+        let tools = Toolbox::new(dir.path(), Access::Write).unwrap();
+        Self { dir, tools }
+    }
+    fn call(&mut self, name: &str, args: Value) -> Result<String, String> {
+        let limit = Duration::from_secs(10);
+        self.tools.call(name, &args.to_string(), limit)
+    }
+    fn bytes(&self, file: &str) -> Vec<u8> {
+        fs::read(self.dir.path().join(file)).unwrap()
+    }
+}
+
+#[test]
+fn rewriting_keeps_line_endings_and_bom() {
+    let mut p = Project::new("a.cs", b"\xef\xbb\xbfum\r\ndois\r\n");
+    p.call(
+        "write_file",
+        json!({"path": "a.cs", "content": "um\ntres\n"}),
+    )
+    .unwrap();
+    assert_eq!(p.bytes("a.cs"), b"\xef\xbb\xbfum\r\ntres\r\n");
+    p.call("write_file", json!({"path": "novo.cs", "content": "um\n"}))
+        .unwrap();
+    assert_eq!(p.bytes("novo.cs"), b"um\n");
+}
+
+#[test]
+fn replaces_in_files_with_crlf_and_mixed_endings() {
+    let replace = |old: &str, new: &str| json!({"path": "a", "old_text": old, "new_text": new});
+    let mut p = Project::new("a", b"um\r\ndois\r\n");
+    p.call("replace_in_file", replace("um", "um\nmeio"))
+        .unwrap();
+    p.call("replace_in_file", replace("meio\ndois", "2\n3"))
+        .unwrap();
+    assert_eq!(p.bytes("a"), b"um\r\n2\r\n3\r\n");
+
+    let mut p = Project::new("a", b"um\r\ndois\ntres\n");
+    p.call("replace_in_file", replace("dois\ntres", "2\n3"))
+        .unwrap();
+    assert_eq!(p.bytes("a"), b"um\r\n2\n3\n");
+}
+
+/// Fonte antigo em Windows-1252.
+#[test]
+fn legacy_encoding_is_found_but_never_damaged() {
+    let original = b"// fun\xe7\xe3o Calcular\r\n";
+    let mut p = Project::new("a.cs", original);
+    let found = p.call("search", json!({"pattern": "Calcular"})).unwrap();
+    assert!(found.starts_with("a.cs:1:"), "{found}");
+    let read = p.call("read_file", json!({"path": "a.cs"})).unwrap();
+    assert!(read.starts_with("[não é UTF-8"), "{read}");
+    let edit = json!({"path": "a.cs", "old_text": "Calcular", "new_text": "Somar"});
+    p.call("replace_in_file", edit).unwrap_err();
+    p.call("write_file", json!({"path": "a.cs", "content": "x"}))
+        .unwrap_err();
+    assert_eq!(p.bytes("a.cs"), original);
+}
+
+#[test]
+fn only_real_links_can_fail_the_documentation_review() {
+    let review = |text: &str| {
+        let p = Project::new("a.md", text.as_bytes());
+        fs::write(p.dir.path().join("b (1).md"), "").unwrap();
+        let files = BTreeSet::from(["a.md".to_owned()]);
+        documentation::review(p.dir.path(), &files).validation
+    };
+    assert_eq!(review("```js\nlista[i](evento)\n```\n"), "passed");
+    assert_eq!(review("use `lista[i](evento)` assim"), "passed");
+    assert_eq!(review("[ok](b%20(1).md)"), "passed");
+    assert_eq!(review("```\ncódigo\n```\n[ruim](sumiu.md)"), "failed");
+    assert_eq!(review("[`nome`](sumiu.md)"), "failed");
+}
+
+#[test]
+fn diff_content_is_not_mistaken_for_a_header() {
+    let diff = "diff --git a/tests/a.sql b/tests/a.sql\n--- a/tests/a.sql\n+++ b/tests/a.sql\n\
+                @@ -1,2 +1 @@\n--- comentário\n+++ i;\n-assert x\n";
+    let found = integrity::analyze(diff);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, "tests/a.sql");
+}

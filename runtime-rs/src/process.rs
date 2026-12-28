@@ -8,7 +8,10 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     process::{Child, Command, Stdio},
-    sync::{Mutex, PoisonError},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -29,6 +32,16 @@ impl Output {
 
 /// `keep_last` limita quantos bytes finais de cada saída voltam para a memória.
 pub fn run(command: &mut Command, limit: Duration, keep_last: Option<u64>) -> io::Result<Output> {
+    run_until(command, limit, keep_last, &AtomicBool::new(false))
+}
+
+/// Como `run`, e também encerra a árvore quando `stop` fica verdadeiro.
+pub fn run_until(
+    command: &mut Command,
+    limit: Duration,
+    keep_last: Option<u64>,
+    stop: &AtomicBool,
+) -> io::Result<Output> {
     let mut out = tempfile::tempfile()?;
     let mut err = tempfile::tempfile()?;
     command
@@ -37,20 +50,20 @@ pub fn run(command: &mut Command, limit: Duration, keep_last: Option<u64>) -> io
         .stderr(err.try_clone()?);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(command, 0);
-    let mut child = command.spawn()?;
-    let _running = Running::register(child.id());
-    let deadline = Instant::now() + limit;
-    let mut pause = Duration::from_millis(2);
+    let (mut child, _running) = Running::spawn(command)?;
+    let started = Instant::now();
     let (code, timed_out) = loop {
         if let Some(status) = child.try_wait()? {
             break (status.code(), false);
         }
-        if Instant::now() >= deadline {
+        let elapsed = started.elapsed();
+        if elapsed >= limit || stop.load(Ordering::Relaxed) {
             kill_tree(&mut child);
-            break (None, true);
+            break (None, elapsed >= limit);
         }
-        sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
-        pause = (pause * 2).min(Duration::from_millis(100));
+        // Proporcional ao que já passou: a espera nunca custa mais que 5% do comando.
+        let pause = (elapsed / 20).clamp(Duration::from_millis(1), Duration::from_millis(100));
+        sleep(pause.min(limit - elapsed));
     };
     Ok(Output {
         code,
@@ -76,12 +89,13 @@ static RUNNING: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 struct Running(u32);
 
 impl Running {
-    fn register(pid: u32) -> Self {
-        RUNNING
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(pid);
-        Self(pid)
+    /// Cria e registra sob a mesma trava: `kill_running` vê o filho ou o impede de nascer.
+    fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
+        let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        let child = command.spawn()?;
+        running.insert(child.id());
+        let guard = Self(child.id());
+        Ok((child, guard))
     }
 }
 
@@ -94,12 +108,14 @@ impl Drop for Running {
     }
 }
 
-/// Encerra todos os filhos deste processo. Só para quando ele vai sair.
+/// Encerra todos os filhos deste processo e impede novos. Só para quando ele vai sair.
 pub fn kill_running() {
     let running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
     for pid in running.iter() {
         kill_group(*pid);
     }
+    // A trava não é devolvida: outra thread ainda poderia abrir o próximo comando.
+    std::mem::forget(running);
 }
 
 fn kill_tree(child: &mut Child) {

@@ -23,7 +23,10 @@ use std::{
     collections::{BTreeSet, HashMap},
     fs,
     path::Path,
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -253,10 +256,31 @@ impl Flow<'_> {
 
         self.move_to(run, TaskState::SelectingAgents, "select agents", None)?;
         self.event(run, "routing_decided", None, models)?;
-        let suites = testing::discover(self.project, []);
+        let suites = testing::discover_all(self.project);
         let prompt = prompts::planner(&run.task, &run.analysis, &suites, &run.memories);
         let model = self.models.planner.clone();
-        let attempt = self.agent(run, Role::Planner, &model, &prompt, None)?;
+        // O que já falha antes da tarefa não é culpa dela (bug-065). As suítes rodam enquanto
+        // o planejador, que só lê, trabalha: as duas esperas viram uma.
+        let (project, left) = (self.project, run.left());
+        let stop = AtomicBool::new(false);
+        let (attempt, tests) = std::thread::scope(|scope| {
+            let tests =
+                scope.spawn(|| testing::run(project, &suites, &[], left, &stop, &mut |_| Ok(())));
+            let attempt = self.agent(run, Role::Planner, &model, &prompt, None);
+            if attempt.is_err() {
+                stop.store(true, Ordering::Relaxed); // a tarefa acabou aqui
+            }
+            let tests = tests.join();
+            (
+                attempt,
+                tests.unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            )
+        });
+        let attempt = attempt?;
+        run.baseline_tests = tests?;
+        for result in &run.baseline_tests {
+            self.record_test(&run.task.id, result, "baseline:")?;
+        }
         // O plano ajuda, mas não é condição: sem ele o executor ainda tem os critérios.
         let refined = match attempt.result {
             Ok(text) => {
@@ -283,9 +307,7 @@ impl Flow<'_> {
         let reason = format!("{} iter={}", role.name(), run.task.iteration);
         self.move_to(run, TaskState::Executing, &reason, Some(role))?;
         if first {
-            // Antes de o executor tocar o projeto: o que já falha não é culpa dele (bug-065).
-            // O git vem depois, para os arquivos que a suíte gera não parecerem entrega.
-            run.baseline_tests = self.test(run, "baseline:", &[])?;
+            // Depois das suítes de antes da tarefa: o que elas geram não é entrega.
             run.start = Some(Baseline::capture(self.project));
         }
         let (report, failure) = self.develop(run, role)?;
@@ -309,14 +331,11 @@ impl Flow<'_> {
 
         self.move_to(run, TaskState::Testing, "deterministic tests", None)?;
         self.event(run, "test_started", None, json!({}))?;
-        let baseline = std::mem::take(&mut run.baseline_tests);
-        let tests = self.test(run, "", &baseline);
-        run.baseline_tests = baseline;
-        run.tests = tests?;
+        run.tests = self.test(run)?;
         let results: Vec<Value> = run
             .tests
             .iter()
-            .map(|t| json!({"command": t.command, "status": t.status}))
+            .map(|t| json!({"command": t.label(), "status": t.status}))
             .collect();
         self.event(run, "test_completed", None, json!({"results": results}))?;
 
@@ -400,36 +419,38 @@ impl Flow<'_> {
         }
     }
 
-    fn test(&mut self, run: &Run, phase: &str, baseline: &[TestRun]) -> Result<Vec<TestRun>> {
+    fn test(&mut self, run: &Run) -> Result<Vec<TestRun>> {
         let suites = testing::discover(self.project, &run.changed);
-        let Self { repo, report, .. } = self;
-        let id = &run.task.id;
         testing::run(
             self.project,
             &suites,
-            baseline,
+            &run.baseline_tests,
             run.left(),
-            &mut |result: &TestRun| {
-                repo.add_test_run(id, result, phase)?;
-                let label = if phase.is_empty() {
-                    "teste"
-                } else {
-                    "teste antes da tarefa"
-                };
-                let kind = result
-                    .failure_kind
-                    .map(|k| format!(" ({k})"))
-                    .unwrap_or_default();
-                report(&format!(
-                    "{label}: {} -> {}{kind}",
-                    result.command, result.status
-                ));
-                let data =
-                    json!({"command": result.command, "status": result.status, "phase": phase});
-                repo.add_event(id, &Event::new("test_completed", data))?;
-                check_cancelled(repo, id)
-            },
+            &AtomicBool::new(false),
+            &mut |result| self.record_test(&run.task.id, result, ""),
         )
+    }
+
+    /// `phase` distingue as suítes que rodaram antes da tarefa.
+    fn record_test(&mut self, id: &str, result: &TestRun, phase: &str) -> Result<()> {
+        self.repo.add_test_run(id, result, phase)?;
+        let moment = if phase.is_empty() {
+            "teste"
+        } else {
+            "teste antes da tarefa"
+        };
+        // Antes da tarefa nada foi "introduzido" por ela.
+        let kind = result
+            .failure_kind
+            .filter(|_| phase.is_empty())
+            .map(|k| format!(" ({k})"))
+            .unwrap_or_default();
+        let label = result.label();
+        (self.report)(&format!("{moment}: {label} -> {}{kind}", result.status));
+        let data = json!({"command": label, "status": result.status, "phase": phase});
+        self.repo
+            .add_event(id, &Event::new("test_completed", data))?;
+        check_cancelled(&self.repo, id)
     }
 
     /// Regras e depois o modelo. `false` quando tudo dependia do modelo e ele não respondeu:
@@ -530,12 +551,16 @@ impl Flow<'_> {
         let Some(verdict) = run.verdict.clone() else {
             return Ok(Step::Correct);
         };
+        let mut seen = BTreeSet::new();
         for issue in &verdict.blocking_issues {
             // O número da issue é só a posição dela na rodada; o texto é que identifica (bug-052).
             let text = issue.description.to_lowercase();
             let key: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let key = key.chars().take(160).collect();
-            *run.repeated.entry(key).or_default() += 1;
+            let key: String = key.chars().take(160).collect();
+            // Duas vezes na mesma rodada não é insistência.
+            if seen.insert(key.clone()) {
+                *run.repeated.entry(key).or_default() += 1;
+            }
         }
         let repeated = run
             .repeated

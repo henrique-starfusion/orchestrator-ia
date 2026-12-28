@@ -206,17 +206,17 @@ pub fn executor(
     for run in e.tests.iter().filter(|t| t.is_blocking()) {
         text.push_str(&format!(
             "Saída de `{}` ({}):\n{}\n{}\n\n",
-            run.command,
+            run.label(),
             run.status,
             tail(&run.stdout, MAX_TEST_OUTPUT),
             tail(&run.stderr, MAX_TEST_OUTPUT),
         ));
     }
-    let known: Vec<&str> = e
+    let known: Vec<String> = e
         .tests
         .iter()
         .filter(|t| t.failure_kind == Some("preexisting"))
-        .map(|t| t.command.as_str())
+        .map(TestRun::label)
         .collect();
     if !known.is_empty() {
         text.push_str(&format!(
@@ -245,7 +245,7 @@ pub fn validator(task: &TaskRecord, e: &Evidence<'_>) -> String {
         let code = t
             .exit_code
             .map_or("sem código".into(), |c| format!("código {c}"));
-        format!("`{}`: {} ({code}{kind})", t.command, t.status)
+        format!("`{}`: {} ({code}{kind})", t.label(), t.status)
     });
     let mut text = format!(
         "Pedido:\n{}\n\nCritérios de aceite:\n{}\nTestes, rodados pelo orquestrador:\n{}\n",

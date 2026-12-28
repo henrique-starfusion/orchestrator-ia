@@ -9,7 +9,7 @@ use orchestrator_runtime::{
     flow::{Flow, Models, Summary},
     models::TaskRecord,
     policies::Policies,
-    repository::Repository,
+    repository::{Repository, TransitionNote},
     state::TaskState,
     workspace::database_path,
 };
@@ -427,4 +427,115 @@ fn nobody_validates_their_own_work() {
     assert!(matches!(result, Err(Error::Usage(_))));
     assert!(bodies.is_empty());
     assert_eq!(count(dir.path(), "tasks"), 0);
+}
+
+/// Duas pastas com o mesmo defeito numa rodada só não são insistência no erro.
+#[cfg(unix)]
+#[test]
+fn equal_failures_in_two_folders_still_get_a_correction() {
+    let dir = project();
+    for name in ["a", "b"] {
+        fs::create_dir(dir.path().join(name)).unwrap();
+        let rule = "test:\n\t@test ! -f ../quebrado\n";
+        fs::write(dir.path().join(name).join("Makefile"), rule).unwrap();
+    }
+    let twice = &["igual", "igual"];
+    let fix = json!({"command": "rm quebrado"});
+    let (summary, bodies) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            write("quebrado", ""),
+            done(),
+            verdict(false, twice),
+            calls(&[("run_command", fix)]),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    let correction = prompt(&bodies[4]);
+    assert!(correction.contains("make test em a"), "{correction}");
+    assert!(correction.contains("make test em b"), "{correction}");
+}
+
+/// O caso deste repositório: a raiz tem uma suíte e as subpastas têm outras.
+#[cfg(unix)]
+#[test]
+fn a_touched_subfolder_is_tested_even_when_the_root_has_a_suite() {
+    let dir = project();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"scripts": {"test": "true"}}"#,
+    )
+    .unwrap();
+    for name in ["motor", "outra"] {
+        fs::create_dir(dir.path().join(name)).unwrap();
+        fs::write(dir.path().join(name).join("Makefile"), "test:\n\t@true\n").unwrap();
+    }
+    let (summary, _) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            write("motor/x.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    let ran: Vec<_> = summary
+        .tests
+        .iter()
+        .map(|t| (t.label(), t.status))
+        .collect();
+    // Sem dependências declaradas, a falta de node_modules não impede o `npm test`.
+    assert_eq!(
+        ran,
+        [
+            ("npm test".into(), "passed"),
+            ("make test em motor".into(), "passed")
+        ]
+    );
+    assert_eq!(count(dir.path(), "test_runs"), 3 + 2);
+}
+
+/// O planejador e as suítes de antes da tarefa andam juntos; um erro fatal para os dois.
+#[cfg(unix)]
+#[test]
+fn a_fatal_error_stops_the_running_suites() {
+    let dir = project();
+    fs::write(dir.path().join("Makefile"), "test:\n\t@sleep 30\n").unwrap();
+    let started = std::time::Instant::now();
+    let (summary, _) = run(dir.path(), vec![error(401)]);
+    assert_eq!(summary.task.status, TaskState::Failed);
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn a_dead_owner_does_not_hold_the_project_forever() {
+    let dir = project();
+    let database = database_path(dir.path());
+    let mut lost = task(dir.path(), "Tarefa cujo processo morreu");
+    let mut repo = Repository::open(&database).unwrap();
+    repo.admit(&mut lost, TransitionNote::new("início"))
+        .unwrap();
+
+    let other = task(dir.path(), "Implemente o valor em valor.txt");
+    let (busy, _) = start(dir.path(), other, models(), vec![], &mut |_| {});
+    assert!(matches!(busy, Err(Error::WorkspaceBusy { .. })));
+
+    let old = "UPDATE task_events SET timestamp = '2020-01-01T00:00:00+00:00'";
+    Connection::open(&database)
+        .unwrap()
+        .execute(old, [])
+        .unwrap();
+    let replies = vec![
+        text("plano"),
+        write("valor.txt", "1"),
+        done(),
+        verdict(true, &[]),
+    ];
+    let (summary, _) = run(dir.path(), replies);
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(repo.require(&lost.id).unwrap().status, TaskState::Cancelled);
 }

@@ -186,3 +186,25 @@ fn outside_git() {
     let dir = tempfile::tempdir().unwrap();
     assert!(!Baseline::capture(dir.path()).is_available());
 }
+
+/// O diff não pode depender da configuração do git de quem roda.
+#[test]
+fn the_diff_ignores_user_prefixes_and_keeps_accents() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        let status = command.args(args).current_dir(dir.path()).status();
+        assert!(status.unwrap().success());
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Teste"]);
+    git(&["config", "user.email", "teste@example.com"]);
+    git(&["config", "diff.noprefix", "true"]);
+    std::fs::write(dir.path().join("ação.txt"), "antes\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "inicial"]);
+    let baseline = Baseline::capture(dir.path());
+    std::fs::write(dir.path().join("ação.txt"), "depois\n").unwrap();
+    let diff = baseline.diff(&baseline.changes().files);
+    assert!(diff.contains("+++ b/ação.txt"), "{diff}");
+}

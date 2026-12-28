@@ -221,17 +221,17 @@ impl Toolbox {
     }
 
     fn read(&self, a: ReadArgs) -> ToolResult {
-        let text = read_text(&self.locate(&a.path)?)?;
+        let (text, note) = read_any(&self.locate(&a.path)?)?;
         let start = a.start_line.unwrap_or(1).max(1);
         let limit = a.max_lines.unwrap_or(usize::MAX);
         let total = text.lines().count();
-        let mut out = String::new();
+        let mut out = note.to_owned();
         let mut next = start;
         for (i, line) in text.lines().enumerate().skip(start - 1).take(limit) {
             let line = format!("{}\t{line}\n", i + 1);
             if out.len() + line.len() > MAX_RESULT {
-                if out.is_empty() {
-                    out = clip(&line, MAX_RESULT).to_owned();
+                if next == start {
+                    out.push_str(clip(&line, MAX_RESULT));
                     out.push_str("\n[linha cortada]\n");
                     next = i + 2;
                 }
@@ -279,7 +279,7 @@ impl Toolbox {
             .map_err(|e| format!("expressão inválida: {e}"))?;
         let hits = self.walk(a.path.as_deref())?.flat_map(|path| {
             let name = self.relative(&path);
-            let text = read_text(&path).unwrap_or_default(); // binário ou grande demais
+            let (text, _) = read_any(&path).unwrap_or_default(); // binário ou grande demais
             text.lines()
                 .enumerate()
                 .filter(|(_, line)| regex.is_match(line))
@@ -296,10 +296,13 @@ impl Toolbox {
         if old.is_empty() {
             return Err("old_text vazio".into());
         }
-        // O modelo não vê o `\r`: adapta o trecho ao fim de linha do arquivo.
-        if text.contains("\r\n") && !old.contains('\r') {
+        // O modelo não vê o `\r`: adapta o trecho ao fim de linha do arquivo. Em arquivo
+        // misto o trecho pode estar na parte que já usa `\n`.
+        if text.contains("\r\n") && !old.contains('\r') && !text.contains(&old) {
             old = old.replace('\n', "\r\n");
-            new = new.replace("\r\n", "\n").replace('\n', "\r\n");
+            new = to_crlf(&new);
+        } else if text.contains("\r\n") && !old.contains('\n') && !has_bare_lf(&text) {
+            new = to_crlf(&new);
         }
         match text.matches(&old).count() {
             0 => return Err("old_text não encontrado; leia o arquivo de novo".into()),
@@ -318,7 +321,19 @@ impl Toolbox {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        self.store(&path, &a.content)
+        // Reescrever um arquivo não pode trocar o fim de linha nem perder o BOM dele: o
+        // modelo não viu nenhum dos dois, e o diff viraria o arquivo inteiro.
+        let mut content = a.content;
+        if path.is_file() {
+            let old = read_text(&path)?;
+            if old.contains("\r\n") && !has_bare_lf(&old) {
+                content = to_crlf(&content);
+            }
+            if old.starts_with(BOM) && !content.starts_with(BOM) {
+                content.insert(0, BOM);
+            }
+        }
+        self.store(&path, &content)
     }
 
     fn store(&mut self, path: &Path, content: &str) -> ToolResult {
@@ -378,7 +393,38 @@ impl Toolbox {
     }
 }
 
+const BOM: char = '\u{feff}';
+
+fn to_crlf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+/// Alguma linha termina só com `\n`.
+fn has_bare_lf(text: &str) -> bool {
+    text.split_inclusive('\n')
+        .any(|line| line.ends_with('\n') && !line.ends_with("\r\n"))
+}
+
+/// Texto para ler ou procurar. Fonte antigo em Windows-1252 é comum: aparece com um aviso,
+/// em vez de sumir da busca. Editá-lo aqui estragaria os acentos, então `read_text` o recusa.
+fn read_any(path: &Path) -> Result<(String, &'static str), String> {
+    let bytes = read_bytes(path)?;
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok((text, "")),
+        Err(error) if error.as_bytes().contains(&0) => Err("arquivo binário".into()),
+        Err(error) => Ok((
+            String::from_utf8_lossy(error.as_bytes()).into_owned(),
+            "[não é UTF-8: \u{fffd} marca o que não deu para ler; replace_in_file e write_file \
+             recusam este arquivo]\n",
+        )),
+    }
+}
+
 fn read_text(path: &Path) -> ToolResult {
+    String::from_utf8(read_bytes(path)?).map_err(|_| "o arquivo não é texto UTF-8".into())
+}
+
+fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let meta = fs::metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("não é um arquivo".into());
@@ -386,8 +432,7 @@ fn read_text(path: &Path) -> ToolResult {
     if meta.len() > MAX_FILE {
         return Err(format!("arquivo de {} bytes, grande demais", meta.len()));
     }
-    String::from_utf8(fs::read(path).map_err(|e| e.to_string())?)
-        .map_err(|_| "o arquivo não é texto UTF-8".into())
+    fs::read(path).map_err(|e| e.to_string())
 }
 
 fn clip(text: &str, max: usize) -> &str {

@@ -3,7 +3,7 @@
 
 use crate::{
     Error, Result,
-    ai_host::{AiHost, Answer, FunctionCall, Reply, Turn},
+    ai_host::{AiHost, Answer, Format, FunctionCall, Reply, Turn},
     git_workspace::Baseline,
     tools::{Access, Toolbox},
 };
@@ -119,7 +119,8 @@ pub fn run(host: &AiHost, job: &Job<'_>, observe: &mut Observer<'_>) -> Result<O
 /// junto do que ele já tinha alterado.
 pub fn attempt(host: &AiHost, job: &Job<'_>, observe: &mut Observer<'_>) -> Result<Attempt> {
     let mut toolbox = Toolbox::new(job.project, job.role.access())?;
-    let baseline = Baseline::capture(job.project);
+    // Quem só lê não tem o que comparar: o que mudasse no intervalo seria de outra pessoa.
+    let baseline = (job.role.access() == Access::Write).then(|| Baseline::capture(job.project));
     let mut attempt = Attempt {
         result: Ok(String::new()),
         rounds: 0,
@@ -129,7 +130,7 @@ pub fn attempt(host: &AiHost, job: &Job<'_>, observe: &mut Observer<'_>) -> Resu
         models: BTreeSet::new(),
     };
     attempt.result = converse(host, job, &mut toolbox, &mut attempt, observe);
-    let changes = baseline.changes();
+    let changes = baseline.map(|b| b.changes()).unwrap_or_default();
     attempt.changed_files = changes.files;
     attempt
         .changed_files
@@ -187,7 +188,7 @@ fn converse(
             instructions: &instructions,
             input: &input,
             tools: &tools,
-            format: job.format,
+            format: job.format.map(|format| Format { format }),
         };
         let Answer { reply, model } = host.respond(&turn, deadline).map_err(|e| {
             if Instant::now() >= deadline {

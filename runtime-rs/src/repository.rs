@@ -19,6 +19,10 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
+/// O dono de uma tarefa grava um sinal a cada 30 s. Quinze minutos sem nada, o mesmo prazo
+/// do Python (`stale_execution_grace_s`), é processo morto.
+const STALE_AFTER: chrono::TimeDelta = chrono::TimeDelta::seconds(900);
+
 /// Uma escrita é de uma linha só: esperar a vez é sempre melhor que falhar (0.4.74).
 const BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -194,13 +198,22 @@ impl Repository {
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
             .filter_map(|(id, status)| Some((id, status.parse::<TaskState>().ok()?)))
-            .find(|(_, status)| status.is_active());
-        if let Some((id, status)) = active {
+            .filter(|(_, status)| status.is_active());
+        for (id, status) in active {
+            // Sem isto, uma queda de energia deixaria o projeto ocupado para sempre.
+            if status != TaskState::WaitingForUser && is_stale(&tx, &id)? {
+                cancel_task(
+                    &tx,
+                    &id,
+                    "processo dono morreu; sem sinal de vida há 15 min",
+                )?;
+                continue;
+            }
             return Err(Error::WorkspaceBusy {
                 id,
                 status,
                 hint: if status == TaskState::WaitingForUser {
-                    " ou responda a ela com `resume`"
+                    ", responda a ela com `resume`"
                 } else {
                     ""
                 },
@@ -223,19 +236,17 @@ impl Repository {
 
     /// Cancela se a task ainda não terminou.
     pub fn cancel(&mut self, id: &str, reason: &str) -> Result<TaskRecord> {
-        let mut task = self.require(id)?;
-        task.cancel_requested = true;
-        let note = TransitionNote {
-            agent: Some("runtime"),
-            error: Some(reason),
-            ..TransitionNote::new(reason)
-        };
-        match self.transition(&mut task, TaskState::Cancelled, note) {
-            Ok(()) => {
-                self.add_event(id, &Event::new("task_cancelled", json!({"reason": reason})))?;
+        let tx = self.write()?;
+        let done = cancel_task(&tx, id, reason);
+        match done {
+            Ok(task) => {
+                tx.commit()?;
                 Ok(task)
             }
-            Err(Error::AlreadyTerminal { .. }) => self.require(id),
+            Err(Error::AlreadyTerminal { .. }) => {
+                drop(tx);
+                self.require(id)
+            }
             Err(error) => Err(error),
         }
     }
@@ -649,6 +660,34 @@ fn transition(
     event.agent = note.agent.map(str::to_owned);
     insert_event(conn, &task.id, &event)?;
     Ok(next)
+}
+
+fn cancel_task(conn: &Connection, id: &str, reason: &str) -> Result<TaskRecord> {
+    let mut task = get_task(conn, id)?.ok_or_else(|| Error::TaskNotFound(id.to_owned()))?;
+    task.cancel_requested = true;
+    let note = TransitionNote {
+        agent: Some("runtime"),
+        error: Some(reason),
+        ..TransitionNote::new(reason)
+    };
+    let task = transition(conn, &mut task, TaskState::Cancelled, note)?;
+    let event = Event::new("task_cancelled", json!({"reason": reason}));
+    insert_event(conn, id, &event)?;
+    Ok(task)
+}
+
+/// Nenhum evento recente, nem o sinal periódico do dono.
+fn is_stale(conn: &Connection, id: &str) -> Result<bool> {
+    let last: Option<String> = conn
+        .query_row(
+            "SELECT timestamp FROM task_events WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    // Sem evento ou com data ilegível não dá para afirmar que morreu.
+    let last = last.and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok());
+    Ok(last.is_some_and(|t| Utc::now().signed_duration_since(t) > STALE_AFTER))
 }
 
 fn insert_event(conn: &Connection, task_id: &str, event: &Event) -> Result<()> {

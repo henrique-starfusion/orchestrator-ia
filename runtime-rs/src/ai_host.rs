@@ -4,8 +4,8 @@
 //! executa cada função é `tools.rs`, nesta máquina.
 
 use crate::{Error, Result};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     env, fs,
     path::Path,
@@ -93,13 +93,20 @@ pub enum Reply {
     },
 }
 
+#[derive(Serialize)]
 pub struct Turn<'a> {
     pub model: &'a str,
     pub instructions: &'a str,
     pub input: &'a [Value],
     pub tools: &'a [Value],
     /// `text.format`: o ai-host valida a resposta final contra o esquema.
-    pub format: Option<&'a Value>,
+    #[serde(rename = "text", skip_serializing_if = "Option::is_none")]
+    pub format: Option<Format<'a>>,
+}
+
+#[derive(Serialize)]
+pub struct Format<'a> {
+    pub format: &'a Value,
 }
 
 /// Tira a credencial do ai-host de um processo cujo código veio do modelo.
@@ -156,7 +163,9 @@ impl AiHost {
             .strip_prefix("http://")
             .map(|rest| rest.split('/').next().unwrap_or_default());
         let host = authority.map(|a| a.rsplit_once(':').map_or(a, |(host, _)| host));
-        let loopback = matches!(host, Some("localhost" | "127.0.0.1" | "[::1]"));
+        // `localhost:80@outro` tem cara de local e não é.
+        let loopback = matches!(host, Some("localhost" | "127.0.0.1" | "[::1]"))
+            && authority.is_some_and(|a| !a.contains('@'));
         if !base.starts_with("https://") && !loopback {
             return Err(Error::AiHostConfig(format!(
                 "{URL_VAR} precisa ser https:// (http:// só em localhost)"
@@ -193,15 +202,8 @@ impl AiHost {
         turn: &Turn<'_>,
         deadline: Instant,
     ) -> std::result::Result<Answer, CallError> {
-        let mut body = json!({
-            "model": turn.model,
-            "instructions": turn.instructions,
-            "input": turn.input,
-            "tools": turn.tools,
-        });
-        if let Some(format) = turn.format {
-            body["text"] = json!({"format": format});
-        }
+        // Direto das referências: copiar a conversa a cada turno pesaria nas longas.
+        let body = serde_json::to_vec(turn).map_err(|e| CallError::Contract(e.to_string()))?;
         let mut attempt = 1;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -227,7 +229,7 @@ impl AiHost {
         }
     }
 
-    fn post(&self, body: &Value, timeout: Duration) -> std::result::Result<Value, CallError> {
+    fn post(&self, body: &[u8], timeout: Duration) -> std::result::Result<Value, CallError> {
         let transport = |e: ureq::Error| CallError::Transport(e.to_string());
         let mut response = self
             .agent
@@ -236,7 +238,8 @@ impl AiHost {
             .timeout_global(Some(timeout))
             .build()
             .header("Authorization", &self.authorization)
-            .send_json(body)
+            .header("Content-Type", "application/json")
+            .send(body)
             .map_err(transport)?;
         let status = response.status().as_u16();
         let text = response

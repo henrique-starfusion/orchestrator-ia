@@ -31,7 +31,7 @@ pub enum Error {
     AiHost(#[from] crate::ai_host::CallError),
     #[error(
         "A tarefa {id} está em {status} neste projeto. A fila ainda não existe nesta versão; \
-         espere ela terminar{hint}."
+         espere ela terminar{hint}, ou encerre-a com `cancel {id}`."
     )]
     WorkspaceBusy {
         id: String,

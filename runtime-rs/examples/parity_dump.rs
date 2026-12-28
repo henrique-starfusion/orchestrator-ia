@@ -48,7 +48,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string(&rows)?);
         }
         "suites" => {
-            let suites = testing::discover(Path::new(&args[2]), &args[3..]);
+            let suites =
+                testing::discover(Path::new(&args[2]), &args[3..].iter().cloned().collect());
             println!("{}", serde_json::to_string(&suites)?);
         }
         "write" => {

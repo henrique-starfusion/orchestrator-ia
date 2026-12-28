@@ -49,6 +49,12 @@ enum Command {
         #[command(flatten)]
         options: RunOptions,
     },
+    /// Cancela uma tarefa. Se outro processo a executa, ele para no passo seguinte.
+    Cancel {
+        task_id: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Consulta tarefas, sem alterar nada.
     #[command(subcommand)]
     Task(TaskCommand),
@@ -286,6 +292,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
             analysis["user_message"] = text::repair_mojibake(&message).into();
             Ok(task)
         }),
+        Command::Cancel { task_id, project } => {
+            let project = workspace::resolve_project(project.as_deref())?;
+            let database = workspace::database_path(&project);
+            if !database.is_file() {
+                return Err(Error::TaskNotFound(task_id));
+            }
+            let task = Repository::open(&database)?.cancel(&task_id, "cancelada pelo usuário")?;
+            writeln!(io::stdout(), "{} {}", task.id, task.status)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Task(command) => query(command).map(|()| ExitCode::SUCCESS),
         Command::Agent(command) => run_agent(command).map(|()| ExitCode::SUCCESS),
     }

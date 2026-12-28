@@ -5,9 +5,11 @@ use crate::{Result, ai_host, process};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -32,6 +34,8 @@ pub struct TestRun {
     /// `passed`, `failed`, `timeout` ou `skipped`.
     pub status: &'static str,
     pub discovery_source: String,
+    /// Pasta em que rodou, relativa ao projeto; vazia na raiz.
+    pub dir: String,
     /// `introduced` é falha desta tarefa; `preexisting` já falhava antes dela.
     pub failure_kind: Option<&'static str>,
 }
@@ -51,7 +55,17 @@ impl TestRun {
             stderr: reason,
             status: "skipped",
             discovery_source: suite.source.clone(),
+            dir: suite.dir.clone(),
             failure_kind: Some(kind),
+        }
+    }
+
+    /// `cargo test em runtime`: o comando sozinho se repete num projeto com várias pastas.
+    pub fn label(&self) -> String {
+        if self.dir.is_empty() {
+            self.command.clone()
+        } else {
+            format!("{} em {}", self.command, self.dir)
         }
     }
 }
@@ -203,22 +217,46 @@ fn stack_dirs(project: &Path) -> Vec<String> {
     found
 }
 
-/// Suítes da raiz e dos repositórios filhos que a tarefa tocou. Sem nenhuma,
-/// procura nas subpastas.
-pub fn discover<'a>(project: &Path, changed: impl IntoIterator<Item = &'a String>) -> Vec<Suite> {
+/// Suítes das subpastas. Fica de fora a tecnologia que a raiz já testa: um
+/// `dotnet test App.sln` ou um workspace costuma cobrir os próprios projetos.
+fn subfolder_suites(project: &Path, root: &[Suite]) -> Vec<Suite> {
+    let covered = |s: &Suite| root.iter().any(|r| r.command[0] == s.command[0]);
+    stack_dirs(project)
+        .iter()
+        .flat_map(|dir| discover_in(project, dir))
+        .filter(|s| !covered(s))
+        .collect()
+}
+
+/// Tudo o que a tarefa pode vir a rodar, para saber o que já falhava antes dela.
+/// Repositórios filhos ficam de fora: podem ser muitos, e a tarefa toca poucos.
+pub fn discover_all(project: &Path) -> Vec<Suite> {
+    let mut suites = discover_in(project, "");
+    suites.extend(subfolder_suites(project, &suites));
+    suites
+}
+
+/// Suítes da raiz, e as dos repositórios filhos e das subpastas que a tarefa tocou.
+/// Sem suíte na raiz nem nos filhos, as de todas as subpastas.
+pub fn discover(project: &Path, changed: &BTreeSet<String>) -> Vec<Suite> {
     let mut nested: Vec<&str> = changed
-        .into_iter()
+        .iter()
         .filter_map(|f| f.split_once('/').map(|(first, _)| first))
         .filter(|first| *first != ".." && project.join(first).join(".git").exists())
         .collect();
     nested.sort_unstable();
     nested.dedup();
     let mut suites = discover_in(project, "");
+    let mut below = subfolder_suites(project, &suites);
     suites.extend(nested.iter().flat_map(|dir| discover_in(project, dir)));
-    if suites.is_empty() {
-        let dirs = stack_dirs(project);
-        suites.extend(dirs.iter().flat_map(|dir| discover_in(project, dir)));
+    if !suites.is_empty() {
+        below.retain(|s| {
+            changed
+                .iter()
+                .any(|f| f.strip_prefix(&s.dir).is_some_and(|f| f.starts_with('/')))
+        });
     }
+    suites.extend(below);
     suites
 }
 
@@ -261,13 +299,17 @@ pub fn run(
     suites: &[Suite],
     baseline: &[TestRun],
     left: Duration,
+    stop: &AtomicBool,
     finished: &mut dyn FnMut(&TestRun) -> Result<()>,
 ) -> Result<Vec<TestRun>> {
     let deadline = Instant::now() + left;
     let mut runs = vec![];
     for suite in suites {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         let limit = SUITE_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-        let mut run = run_suite(project, suite, limit);
+        let mut run = run_suite(project, suite, limit, stop);
         let known = |old: &TestRun| {
             old.command == run.command
                 && old.discovery_source == run.discovery_source
@@ -283,7 +325,7 @@ pub fn run(
     Ok(runs)
 }
 
-fn run_suite(project: &Path, suite: &Suite, limit: Duration) -> TestRun {
+fn run_suite(project: &Path, suite: &Suite, limit: Duration, stop: &AtomicBool) -> TestRun {
     let dir = project.join(&suite.dir);
     let tool = &suite.command[0];
     // Falta de ferramenta ou de dependência é ambiente, não mérito (bug-050, bug-063).
@@ -291,12 +333,19 @@ fn run_suite(project: &Path, suite: &Suite, limit: Duration) -> TestRun {
         let reason = format!("{tool} não está no PATH; teste não executado");
         return TestRun::skipped(suite, "tool_missing", reason);
     };
-    if tool == "npm" && !dir.join("node_modules").is_dir() {
+    let package = (tool == "npm").then(|| package_json(&dir));
+    // Um package.json sem dependências nunca terá node_modules, e roda assim mesmo.
+    let needs_install = |p: &Value| {
+        ["dependencies", "devDependencies"]
+            .iter()
+            .any(|key| p[*key].as_object().is_some_and(|d| !d.is_empty()))
+    };
+    if package.as_ref().is_some_and(needs_install) && !dir.join("node_modules").is_dir() {
         let reason = "node_modules ausente; rode `npm install`. Teste não executado".into();
         return TestRun::skipped(suite, "deps_missing", reason);
     }
     let mut args = suite.command.clone();
-    if tool == "npm" && watches(&dir) {
+    if package.as_ref().is_some_and(watches) {
         args.extend(["--".into(), "--watch=false".into()]);
     }
     let mut command = Command::new(program);
@@ -306,7 +355,7 @@ fn run_suite(project: &Path, suite: &Suite, limit: Duration) -> TestRun {
         .env("PYTHONPATH", &dir);
     ai_host::hide_credentials(&mut command);
     let started = Instant::now();
-    let result = process::run(&mut command, limit, Some(KEEP_OUTPUT));
+    let result = process::run_until(&mut command, limit, Some(KEEP_OUTPUT), stop);
     let mut run = TestRun {
         command: args.join(" "),
         exit_code: None,
@@ -315,6 +364,7 @@ fn run_suite(project: &Path, suite: &Suite, limit: Duration) -> TestRun {
         stderr: String::new(),
         status: "failed",
         discovery_source: suite.source.clone(),
+        dir: suite.dir.clone(),
         failure_kind: Some("introduced"),
     };
     match result {
@@ -342,10 +392,18 @@ fn run_suite(project: &Path, suite: &Suite, limit: Duration) -> TestRun {
 }
 
 /// `ng test` sem `--watch=false` nunca termina.
-fn watches(dir: &Path) -> bool {
+fn watches(package: &Value) -> bool {
+    package["scripts"]["test"]
+        .as_str()
+        .is_some_and(|script| script.contains("ng test") && !script.contains("--watch"))
+}
+
+fn package_json(dir: &Path) -> Value {
     fs::read(dir.join("package.json"))
         .ok()
-        .and_then(|text| serde_json::from_slice::<Value>(&text).ok())
-        .and_then(|package| package["scripts"]["test"].as_str().map(str::to_owned))
-        .is_some_and(|script| script.contains("ng test") && !script.contains("--watch"))
+        .and_then(|text| {
+            let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text);
+            serde_json::from_slice(text).ok()
+        })
+        .unwrap_or_default()
 }

@@ -100,7 +100,7 @@ pub fn check(
     }
     for run in tests.iter().filter(|t| t.is_blocking()) {
         problems.push((
-            format!("Teste falhou: {} ({})", run.command, run.status),
+            format!("Teste falhou: {} ({})", run.label(), run.status),
             0.6,
         ));
     }

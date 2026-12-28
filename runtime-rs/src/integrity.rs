@@ -41,6 +41,8 @@ pub struct Finding {
 struct Delta {
     old_path: String,
     path: String,
+    /// Já passou do cabeçalho: daqui em diante `---` e `+++` são conteúdo.
+    body: bool,
     asserts: (usize, usize),
     declarations: (usize, usize),
     skips: Vec<String>,
@@ -57,14 +59,15 @@ pub fn analyze(diff: &str) -> Vec<Finding> {
         let Some(file) = files.last_mut() else {
             continue;
         };
-        if let Some(path) = line.strip_prefix("+++ ") {
+        if let Some(path) = line.strip_prefix("+++ ").filter(|_| !file.body) {
+            file.body = true;
             let path = path.trim();
             file.path = if path == "/dev/null" {
                 file.old_path.clone() // teste apagado por inteiro
             } else {
                 path.strip_prefix("b/").unwrap_or(path).to_owned()
             };
-        } else if let Some(path) = line.strip_prefix("---") {
+        } else if let Some(path) = line.strip_prefix("---").filter(|_| !file.body) {
             let path = path.trim();
             file.old_path = path.strip_prefix("a/").unwrap_or(path).to_owned();
         } else if let Some(added) = line.strip_prefix('+') {
