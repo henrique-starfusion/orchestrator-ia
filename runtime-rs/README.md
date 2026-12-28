@@ -78,7 +78,8 @@ tarefa sem sinal de vida há 15 minutos é encerrada pela próxima.
 
 ## Situação
 
-Base de comparação: runtime Python 0.4.85. Um banco de versão mais nova é recusado.
+Base de comparação: runtime Python 0.4.89. Banco anterior à 0.4.88 é recusado: atualize o
+orquestrador do projeto, que as migrações dele o convertem.
 
 | Parte | Situação |
 |---|---|
@@ -87,7 +88,9 @@ Base de comparação: runtime Python 0.4.85. Um banco de versão mais nova é re
 | Cliente do ai-host, ferramentas e laço de um agente | pronto, testado contra servidor simulado |
 | `task list`, `logs`, `artifacts` | pronto |
 | Planejar, desenvolver, testar, validar e corrigir: `run` e `resume` | pronto, testado contra servidor simulado |
-| Esquema de eventos e subtarefas posterior à 0.4.85 | falta |
+| Eventos com sequência e Runs (0.4.87) | pronto |
+| Cadeia de estágios em `subtasks` (0.4.88) | encerra a do Python; ainda não cria a própria |
+| Engine Server (0.4.89) | falta |
 | Teste com o ai-host real e no Windows | falta |
 | Skills, regras e agentes do projeto nos prompts, aprendizado na memória, execução paralela | falta |
 | Fila, concorrência, `status`, `watch` | falta |

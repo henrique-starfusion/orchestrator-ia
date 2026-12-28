@@ -24,14 +24,27 @@ CREATE TABLE IF NOT EXISTS tasks (
 
 CREATE TABLE IF NOT EXISTS task_events (
     id INTEGER NOT NULL,
-    task_id VARCHAR(32) NOT NULL,
+    event_id VARCHAR(64) NOT NULL,
+    sequence INTEGER NOT NULL,
+    workspace_id TEXT NOT NULL,
+    session_id VARCHAR(32),
+    run_id VARCHAR(32),
+    task_id VARCHAR(32),
+    agent_run_id VARCHAR(64),
     timestamp VARCHAR(64) NOT NULL,
     type VARCHAR(64) NOT NULL,
     role VARCHAR(64),
     agent VARCHAR(64),
     data_json TEXT,
-    PRIMARY KEY (id)
+    PRIMARY KEY (id),
+    CONSTRAINT uq_task_events_event_id UNIQUE (event_id),
+    CONSTRAINT uq_task_events_workspace_sequence UNIQUE (workspace_id, sequence)
 );
+CREATE INDEX IF NOT EXISTS ix_task_events_session_id ON task_events (session_id);
+CREATE INDEX IF NOT EXISTS ix_task_events_agent_run_id ON task_events (agent_run_id);
+CREATE INDEX IF NOT EXISTS ix_task_events_task_id ON task_events (task_id);
+CREATE INDEX IF NOT EXISTS ix_task_events_run_id ON task_events (run_id);
+CREATE INDEX IF NOT EXISTS ix_task_events_workspace_id ON task_events (workspace_id);
 
 CREATE TABLE IF NOT EXISTS task_iterations (
     id INTEGER NOT NULL,
@@ -42,6 +55,7 @@ CREATE TABLE IF NOT EXISTS task_iterations (
     notes_json TEXT,
     PRIMARY KEY (id)
 );
+CREATE INDEX IF NOT EXISTS ix_task_iterations_task_id ON task_iterations (task_id);
 
 CREATE TABLE IF NOT EXISTS subtasks (
     id INTEGER NOT NULL,
@@ -50,8 +64,18 @@ CREATE TABLE IF NOT EXISTS subtasks (
     description TEXT NOT NULL,
     status VARCHAR(64),
     payload_json TEXT,
+    stage VARCHAR(64),
+    position INTEGER,
+    depends_on INTEGER,
+    attempt INTEGER,
+    replaces_id INTEGER,
+    started_at VARCHAR(64),
+    finished_at VARCHAR(64),
+    agent_run_id INTEGER,
     PRIMARY KEY (id)
 );
+CREATE INDEX IF NOT EXISTS ix_subtasks_task_id ON subtasks (task_id);
+CREATE INDEX IF NOT EXISTS ix_subtasks_stage ON subtasks (stage);
 
 CREATE TABLE IF NOT EXISTS agent_runs (
     id INTEGER NOT NULL,
@@ -71,6 +95,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     changed_files_json TEXT,
     PRIMARY KEY (id)
 );
+CREATE INDEX IF NOT EXISTS ix_agent_runs_task_id ON agent_runs (task_id);
 
 CREATE TABLE IF NOT EXISTS agent_processes (
     id INTEGER NOT NULL,
@@ -87,6 +112,7 @@ CREATE TABLE IF NOT EXISTS agent_processes (
     reaped_at VARCHAR(64),
     PRIMARY KEY (id)
 );
+CREATE INDEX IF NOT EXISTS ix_agent_processes_task_id ON agent_processes (task_id);
 
 CREATE TABLE IF NOT EXISTS routing_decisions (
     id INTEGER NOT NULL,
@@ -95,6 +121,7 @@ CREATE TABLE IF NOT EXISTS routing_decisions (
     decision_json TEXT,
     PRIMARY KEY (id)
 );
+CREATE INDEX IF NOT EXISTS ix_routing_decisions_task_id ON routing_decisions (task_id);
 
 CREATE TABLE IF NOT EXISTS test_runs (
     id INTEGER NOT NULL,
@@ -110,6 +137,7 @@ CREATE TABLE IF NOT EXISTS test_runs (
     failure_kind VARCHAR(64),
     PRIMARY KEY (id)
 );
+CREATE INDEX IF NOT EXISTS ix_test_runs_task_id ON test_runs (task_id);
 
 CREATE TABLE IF NOT EXISTS validation_rounds (
     id INTEGER NOT NULL,
@@ -120,6 +148,7 @@ CREATE TABLE IF NOT EXISTS validation_rounds (
     payload_json TEXT,
     PRIMARY KEY (id)
 );
+CREATE INDEX IF NOT EXISTS ix_validation_rounds_task_id ON validation_rounds (task_id);
 
 CREATE TABLE IF NOT EXISTS validation_issues (
     id INTEGER NOT NULL,
@@ -130,6 +159,7 @@ CREATE TABLE IF NOT EXISTS validation_issues (
     resolved INTEGER,
     PRIMARY KEY (id)
 );
+CREATE INDEX IF NOT EXISTS ix_validation_issues_task_id ON validation_issues (task_id);
 
 CREATE TABLE IF NOT EXISTS artifacts (
     id INTEGER NOT NULL,
@@ -139,6 +169,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
     meta_json TEXT,
     PRIMARY KEY (id)
 );
+CREATE INDEX IF NOT EXISTS ix_artifacts_task_id ON artifacts (task_id);
 
 CREATE TABLE IF NOT EXISTS memories (
     id INTEGER NOT NULL,
@@ -149,6 +180,44 @@ CREATE TABLE IF NOT EXISTS memories (
     created_at DATETIME,
     PRIMARY KEY (id)
 );
+CREATE INDEX IF NOT EXISTS ix_memories_task_id ON memories (task_id);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id VARCHAR(32) NOT NULL,
+    workspace_id VARCHAR(64) NOT NULL,
+    title TEXT,
+    created_at VARCHAR(64) NOT NULL,
+    updated_at VARCHAR(64) NOT NULL,
+    meta_json TEXT,
+    PRIMARY KEY (id)
+);
+CREATE INDEX IF NOT EXISTS ix_sessions_workspace_id ON sessions (workspace_id);
+
+CREATE TABLE IF NOT EXISTS runs (
+    id VARCHAR(32) NOT NULL,
+    workspace_id TEXT NOT NULL,
+    session_id VARCHAR(32),
+    task_ids_json TEXT,
+    status VARCHAR(64) NOT NULL,
+    created_at VARCHAR(64) NOT NULL,
+    started_at VARCHAR(64),
+    finished_at VARCHAR(64),
+    meta_json TEXT,
+    PRIMARY KEY (id)
+);
+CREATE INDEX IF NOT EXISTS ix_runs_session_id ON runs (session_id);
+CREATE INDEX IF NOT EXISTS ix_runs_workspace_id ON runs (workspace_id);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id VARCHAR(32) NOT NULL,
+    session_id VARCHAR(32) NOT NULL,
+    role VARCHAR(64) NOT NULL,
+    content TEXT NOT NULL,
+    created_at VARCHAR(64) NOT NULL,
+    meta_json TEXT,
+    PRIMARY KEY (id)
+);
+CREATE INDEX IF NOT EXISTS ix_messages_session_id ON messages (session_id);
 
 CREATE TABLE IF NOT EXISTS agent_performance (
     id INTEGER NOT NULL,
@@ -184,28 +253,4 @@ CREATE TABLE IF NOT EXISTS documentation_updates (
     payload_json TEXT,
     PRIMARY KEY (id)
 );
-
-CREATE INDEX IF NOT EXISTS ix_task_events_task_id ON task_events (task_id);
-
-CREATE INDEX IF NOT EXISTS ix_task_iterations_task_id ON task_iterations (task_id);
-
-CREATE INDEX IF NOT EXISTS ix_subtasks_task_id ON subtasks (task_id);
-
-CREATE INDEX IF NOT EXISTS ix_agent_runs_task_id ON agent_runs (task_id);
-
-CREATE INDEX IF NOT EXISTS ix_agent_processes_task_id ON agent_processes (task_id);
-
-CREATE INDEX IF NOT EXISTS ix_routing_decisions_task_id ON routing_decisions (task_id);
-
-CREATE INDEX IF NOT EXISTS ix_test_runs_task_id ON test_runs (task_id);
-
-CREATE INDEX IF NOT EXISTS ix_validation_rounds_task_id ON validation_rounds (task_id);
-
-CREATE INDEX IF NOT EXISTS ix_validation_issues_task_id ON validation_issues (task_id);
-
-CREATE INDEX IF NOT EXISTS ix_artifacts_task_id ON artifacts (task_id);
-
-CREATE INDEX IF NOT EXISTS ix_memories_task_id ON memories (task_id);
-
 CREATE INDEX IF NOT EXISTS ix_documentation_updates_task_id ON documentation_updates (task_id);
-

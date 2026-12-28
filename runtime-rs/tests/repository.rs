@@ -77,20 +77,20 @@ fn active_and_queued_are_per_project() {
 }
 
 #[test]
-fn refuses_a_newer_schema() {
+fn refuses_an_older_schema() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("o.db");
     Connection::open(&path)
         .unwrap()
-        .execute_batch("CREATE TABLE task_events (id INTEGER, event_id TEXT)")
+        .execute_batch("CREATE TABLE task_events (id INTEGER, task_id TEXT)")
         .unwrap();
     assert!(matches!(
         Repository::open(&path),
-        Err(Error::NewerSchema(_))
+        Err(Error::OlderSchema(_))
     ));
     assert!(matches!(
         Repository::open_read_only(&path),
-        Err(Error::NewerSchema(_))
+        Err(Error::OlderSchema(_))
     ));
 }
 

@@ -31,8 +31,27 @@ const TASK_COLUMNS: &str = "id, prompt, project_path, task_type, languages_json,
      plan_json, analysis_json, documentation_review_json, iteration, last_score, \
      cancel_requested, created_at, updated_at, error";
 
-#[derive(Clone, Debug, Serialize)]
+/// Um acontecimento a gravar.
+#[derive(Clone, Debug)]
 pub struct Event {
+    pub timestamp: String,
+    pub kind: String,
+    pub role: Option<String>,
+    pub agent: Option<String>,
+    pub agent_run_id: Option<String>,
+    pub data: Value,
+}
+
+/// Um evento gravado, com a posição dele no fluxo do workspace.
+#[derive(Clone, Debug, Serialize)]
+pub struct StoredEvent {
+    pub id: String,
+    pub sequence: i64,
+    pub workspace_id: String,
+    pub session_id: Option<String>,
+    pub run_id: Option<String>,
+    pub task_id: Option<String>,
+    pub agent_run_id: Option<String>,
     pub timestamp: String,
     #[serde(rename = "type")]
     pub kind: String,
@@ -48,6 +67,7 @@ impl Event {
             kind: kind.to_owned(),
             role: None,
             agent: None,
+            agent_run_id: None,
             data,
         }
     }
@@ -433,18 +453,26 @@ impl Repository {
         Ok(tx.commit()?)
     }
 
-    pub fn list_events(&self, task_id: &str) -> Result<Vec<Event>> {
+    pub fn list_events(&self, task_id: &str) -> Result<Vec<StoredEvent>> {
         let mut stmt = self.conn.prepare(
-            "SELECT timestamp, type, role, agent, data_json FROM task_events \
-             WHERE task_id = ?1 ORDER BY id",
+            "SELECT event_id, sequence, workspace_id, session_id, run_id, task_id, agent_run_id, \
+             timestamp, type, role, agent, data_json FROM task_events \
+             WHERE task_id = ?1 ORDER BY sequence",
         )?;
         let rows = stmt.query_map([task_id], |r| {
-            Ok(Event {
-                timestamp: r.get(0)?,
-                kind: r.get(1)?,
-                role: r.get(2)?,
-                agent: r.get(3)?,
-                data: from_json(r, 4)?.unwrap_or_else(|| json!({})),
+            Ok(StoredEvent {
+                id: r.get(0)?,
+                sequence: r.get(1)?,
+                workspace_id: r.get(2)?,
+                session_id: r.get(3)?,
+                run_id: r.get(4)?,
+                task_id: r.get(5)?,
+                agent_run_id: r.get(6)?,
+                timestamp: r.get(7)?,
+                kind: r.get(8)?,
+                role: r.get(9)?,
+                agent: r.get(10)?,
+                data: from_json(r, 11)?.unwrap_or_else(|| json!({})),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -472,16 +500,18 @@ impl Repository {
     }
 }
 
-/// As versões seguintes à 0.4.85 mudam a identidade dos eventos. Ler como se
-/// fosse o esquema antigo daria resposta errada sem aviso, então recusa.
+/// A 0.4.87 mudou a identidade dos eventos e a 0.4.88, as subtarefas. Quem converte um banco
+/// antigo são as migrações do instalador; aqui ele é recusado antes de qualquer escrita.
 fn check_schema(conn: &Connection, path: &Path) -> Result<()> {
-    let newer: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_events') WHERE name = 'event_id')",
-        [],
-        |r| r.get(0),
-    )?;
-    if newer {
-        return Err(Error::NewerSchema(path.display().to_string()));
+    for (table, column) in [("task_events", "event_id"), ("subtasks", "stage")] {
+        let (exists, current): (bool, bool) = conn.query_row(
+            "SELECT count(*) > 0, coalesce(sum(name = ?2), 0) > 0 FROM pragma_table_info(?1)",
+            [table, column],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if exists && !current {
+            return Err(Error::OlderSchema(path.display().to_string()));
+        }
     }
     Ok(())
 }
@@ -566,7 +596,8 @@ fn insert_task(conn: &Connection, task: &TaskRecord) -> Result<()> {
             now
         ],
     )?;
-    update_task(conn, task, &now)
+    update_task(conn, task, &now)?;
+    sync_run(conn, task)
 }
 
 fn update_task(conn: &Connection, task: &TaskRecord, updated_at: &str) -> Result<()> {
@@ -615,7 +646,114 @@ fn save_task(conn: &Connection, task: &mut TaskRecord) -> Result<()> {
         }
     }
     task.cancel_requested |= stored.cancel_requested;
-    update_task(conn, task, &db_now())
+    update_task(conn, task, &db_now())?;
+    sync_run(conn, task)
+}
+
+/// Identidade do workspace, igual à de `workspace_id_from_path` do Python.
+fn workspace_id(project_path: &str) -> String {
+    dunce::canonicalize(project_path)
+        .map_or_else(
+            |_| project_path.to_owned(),
+            |p| p.to_string_lossy().into_owned(),
+        )
+        .replace('\\', "/")
+        .to_lowercase()
+}
+
+/// Cada tarefa tem um Run com o mesmo id, que o painel usa para agrupar a execução.
+fn sync_run(conn: &Connection, task: &TaskRecord) -> Result<()> {
+    let started = !matches!(task.status, TaskState::Received | TaskState::Queued);
+    conn.execute(
+        "INSERT INTO runs (id, workspace_id, task_ids_json, status, created_at, started_at, \
+         finished_at, meta_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '{}') \
+         ON CONFLICT (id) DO UPDATE SET status = excluded.status, \
+         started_at = coalesce(started_at, excluded.started_at), \
+         finished_at = coalesce(excluded.finished_at, finished_at)",
+        params![
+            task.id,
+            workspace_id(&task.project_path),
+            dumps(&[&task.id])?,
+            task.status.as_str(),
+            task.created_at,
+            started.then_some(&task.updated_at),
+            task.status.is_terminal().then_some(&task.updated_at),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Tarefa terminada não deixa estágio em execução. Esta versão não cria a cadeia de
+/// subtarefas, mas pode encerrar uma tarefa do Python que tem a sua.
+fn close_chain(conn: &Connection, task_id: &str, end: TaskState) -> Result<()> {
+    struct Stage {
+        id: i64,
+        role: String,
+        stage: String,
+        position: Option<i64>,
+        depends_on: Option<i64>,
+        attempt: i64,
+        run: Option<i64>,
+        running: bool,
+    }
+    let open = conn
+        .prepare(
+            "SELECT id, role, stage, position, depends_on, coalesce(attempt, 1), agent_run_id, \
+             status = 'RUNNING' FROM subtasks WHERE task_id = ?1 AND stage IS NOT NULL \
+             AND status IN ('PENDING', 'READY', 'RUNNING') ORDER BY position, id",
+        )?
+        .query_map([task_id], |r| {
+            Ok(Stage {
+                id: r.get(0)?,
+                role: r.get(1)?,
+                stage: r.get(2)?,
+                position: r.get(3)?,
+                depends_on: r.get(4)?,
+                attempt: r.get(5)?,
+                run: r.get(6)?,
+                running: r.get(7)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let now = now_iso();
+    for s in open {
+        // Estado da subtarefa, evento e estado da execução do agente ligada a ela.
+        let (status, kind, run_status) = match (s.running, end) {
+            (true, TaskState::Completed) => ("DONE", "subtask_completed", "completed"),
+            (true, TaskState::Cancelled) => ("CANCELLED", "subtask_cancelled", "cancelled"),
+            (true, _) => ("FAILED", "subtask_failed", "failed"),
+            (false, TaskState::Completed) => ("SKIPPED", "subtask_skipped", ""),
+            (false, _) => ("CANCELLED", "subtask_cancelled", ""),
+        };
+        let error = (status != "DONE").then(|| format!("task {end}"));
+        if s.running {
+            conn.execute(
+                "UPDATE agent_runs SET status = ?2, finished_at = ?3, \
+                 stderr = coalesce(nullif(stderr, ''), ?4, stderr) \
+                 WHERE id = ?1 AND finished_at IS NULL",
+                params![s.run, run_status, now, error],
+            )?;
+        }
+        conn.execute(
+            "UPDATE subtasks SET status = ?2, finished_at = coalesce(finished_at, ?3), \
+             payload_json = CASE WHEN ?4 IS NULL THEN payload_json \
+             ELSE json_set(coalesce(nullif(payload_json, ''), '{}'), '$.error', ?4) END \
+             WHERE id = ?1",
+            params![s.id, status, now, error],
+        )?;
+        let data = json!({
+            "subtask_id": s.id, "stage": s.stage, "position": s.position,
+            "depends_on": s.depends_on, "attempt": s.attempt, "status": status,
+            "summary": format!("subtarefa {}: {status}", s.stage),
+        });
+        let event = Event {
+            role: Some(s.role),
+            agent_run_id: s.run.map(|id| id.to_string()),
+            ..Event::new(kind, data)
+        };
+        insert_event(conn, task_id, &event)?;
+    }
+    Ok(())
 }
 
 fn transition(
@@ -649,6 +787,9 @@ fn transition(
     if let Some(error) = note.error {
         next.error = Some(error.to_owned());
     }
+    if to.is_terminal() {
+        close_chain(conn, &task.id, to)?;
+    }
     save_task(conn, &mut next)?;
     let mut event = Event::new(
         "state_changed",
@@ -680,7 +821,7 @@ fn cancel_task(conn: &Connection, id: &str, reason: &str) -> Result<TaskRecord> 
 fn is_stale(conn: &Connection, id: &str) -> Result<bool> {
     let last: Option<String> = conn
         .query_row(
-            "SELECT timestamp FROM task_events WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
+            "SELECT timestamp FROM task_events WHERE task_id = ?1 ORDER BY sequence DESC LIMIT 1",
             [id],
             |r| r.get(0),
         )
@@ -691,11 +832,26 @@ fn is_stale(conn: &Connection, id: &str) -> Result<bool> {
 }
 
 fn insert_event(conn: &Connection, task_id: &str, event: &Event) -> Result<()> {
+    let project: String = conn
+        .query_row(
+            "SELECT project_path FROM tasks WHERE id = ?1",
+            [task_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| Error::TaskNotFound(task_id.to_owned()))?;
+    // A sequência não tem buracos nem repetição: quem chama já é o único escritor
+    // (`Repository::write`), então ninguém pega o mesmo número.
     conn.execute(
-        "INSERT INTO task_events (task_id, timestamp, type, role, agent, data_json) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO task_events (event_id, sequence, workspace_id, run_id, task_id, \
+         agent_run_id, timestamp, type, role, agent, data_json) \
+         VALUES (?1, (SELECT coalesce(max(sequence), 0) + 1 FROM task_events \
+         WHERE workspace_id = ?2), ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
+            uuid::Uuid::new_v4().simple().to_string(),
+            workspace_id(&project),
             task_id,
+            event.agent_run_id,
             event.timestamp,
             event.kind,
             event.role,

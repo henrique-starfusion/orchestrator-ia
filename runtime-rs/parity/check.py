@@ -23,6 +23,7 @@ from orchestrator_runtime.errors import InvalidTransitionError
 from orchestrator_runtime.events import EventType
 from orchestrator_runtime.memory.database import create_session_factory
 from orchestrator_runtime.planning.analyzer import CriteriaBuilder, TaskAnalyzer
+from orchestrator_runtime.planning.chain import chain_stages
 from orchestrator_runtime.planning.loops import LOOPS
 from orchestrator_runtime.tasks.models import AcceptanceCriterion, TaskRecord
 from orchestrator_runtime.tasks.repository import TaskRepository
@@ -327,6 +328,56 @@ def check_cli(tmp: Path) -> None:
     print(f"ok  task logs e artifacts em {len(tasks)} tasks")
 
 
+def check_chain(tmp: Path) -> None:
+    """Tarefa do Python, com a cadeia de estágios aberta, encerrada pelos dois."""
+    data = tmp / "cadeia" / ".orchestrator" / "data"
+    data.mkdir(parents=True)
+    repo = TaskRepository(str(data / "orchestrator.db"))
+
+    def ended(cancel) -> tuple[list, list, list, dict]:
+        task = TaskRecord(prompt="Corrigir o erro", project_path=str(tmp / "Cadeia"))
+        repo.create(task)
+        repo.transition(task, TaskState.ANALYZING, reason="x")
+        repo.create_chain(task.id, [s.as_row() for s in chain_stages(LOOPS["bug"])], loop="bug")
+        for state in ("ANALYZING", "RETRIEVING_MEMORY", "PLANNING"):
+            if state != "ANALYZING":
+                repo.transition(task, TaskState(state), reason="x")
+            repo.advance_chain(task.id, TaskState(state))
+        seen = len(repo.list_events(task.id))
+        cancel(task)
+        events = repo.list_events(task.id)[seen:]
+        assert [e["sequence"] for e in events] == sorted(e["sequence"] for e in events)
+        first = repo.list_chain(task.id)[0]["id"]
+        chain = [
+            (s["stage"], s["status"], s["payload"].get("error"), bool(s["finished_at"]))
+            for s in repo.list_chain(task.id)
+        ]
+        with sqlite3.connect(data / "orchestrator.db") as db:
+            runs = db.execute(
+                "SELECT role, status, stderr, finished_at IS NULL FROM agent_runs "
+                "WHERE task_id = ? ORDER BY id", (task.id,)
+            ).fetchall()
+        assert len(runs) == 2
+        told = [
+            (e["type"], e["role"], e["workspace_id"], e["run_id"] == task.id,
+             e["data"].get("stage"), e["data"].get("status"), e["data"].get("summary"),
+             e["data"].get("subtask_id", first) - first, bool(e["agent_run_id"]))
+            for e in events if e["type"].startswith("subtask_")
+        ]
+        run = repo.get_run(task.id).model_dump()
+        return chain, runs, told, {k: run[k] for k in ("workspace_id", "status")} | {
+            "fim": bool(run["finished_at"]), "inicio": bool(run["started_at"])
+        }
+
+    def by_python(task: TaskRecord) -> None:
+        repo.transition(task, TaskState.CANCELLED, reason="x")
+
+    def by_rust(task: TaskRecord) -> None:
+        run("orchestrator-runtime-rs", "cancel", task.id, "--project", str(tmp / "cadeia"))
+
+    same("cancelar uma tarefa com estágios abertos", ended(by_rust), ended(by_python))
+
+
 def main() -> None:
     subprocess.run(["cargo", "build", "-q", "--bins", "--examples"], cwd=CRATE, check=True)
     with tempfile.TemporaryDirectory() as raw:
@@ -338,6 +389,7 @@ def main() -> None:
         check_database(Path(raw))
         check_cli(Path(raw))
         check_run(Path(raw))
+        check_chain(Path(raw))
 
 
 if __name__ == "__main__":

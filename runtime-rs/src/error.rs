@@ -21,10 +21,10 @@ pub enum Error {
     #[error("{0}")]
     Workspace(String),
     #[error(
-        "O banco {0} foi criado por uma versão do runtime mais nova que a 0.4.85, \
-         ainda sem suporte aqui. Use o runtime Python."
+        "O banco {0} é de uma versão anterior à 0.4.88. Atualize o orquestrador deste \
+         projeto: as migrações dele convertem o banco."
     )]
-    NewerSchema(String),
+    OlderSchema(String),
     #[error("Configuração do ai-host: {0}")]
     AiHostConfig(String),
     #[error(transparent)]
