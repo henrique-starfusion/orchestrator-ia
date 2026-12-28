@@ -34,7 +34,11 @@ orchestrator-runtime-rs agent run --role executor --model claude/default --promp
 orchestrator-runtime-rs task list|logs|artifacts     # somente leitura
 ```
 
-| Variável | Uso |
+O acesso ao ai-host vem de `~/.ai-host/ai-host.env`, com uma linha `NOME=valor` para cada
+item abaixo, ou de variáveis de ambiente, que valem mais que o arquivo.
+`ORCHESTRATOR_AI_HOST_CONFIG` aponta para outro arquivo.
+
+| Nome | Uso |
 |---|---|
 | `ORCHESTRATOR_AI_HOST_URL` | Base com `/v1`. Exige `https://`, exceto em localhost |
 | `ORCHESTRATOR_AI_HOST_TOKEN_FILE` ou `ORCHESTRATOR_AI_HOST_TOKEN` | Token de serviço |

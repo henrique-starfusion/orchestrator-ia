@@ -7,8 +7,9 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     env, fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     thread::sleep,
     time::{Duration, Instant},
@@ -22,12 +23,15 @@ use ureq::{
 const DEFAULT_TIMEOUT_SECS: u64 = 240;
 const MAX_BODY: u64 = 256 * 1024 * 1024;
 
-/// Variáveis de ambiente, para que endereço e token nunca entrem no repositório.
+/// Variáveis de ambiente ou `~/.ai-host/ai-host.env`, com os mesmos nomes, para que
+/// endereço e token nunca entrem no repositório.
 pub const URL_VAR: &str = "ORCHESTRATOR_AI_HOST_URL";
 pub const TOKEN_VAR: &str = "ORCHESTRATOR_AI_HOST_TOKEN";
 pub const TOKEN_FILE_VAR: &str = "ORCHESTRATOR_AI_HOST_TOKEN_FILE";
 pub const CA_FILE_VAR: &str = "ORCHESTRATOR_AI_HOST_CA_FILE";
 pub const TIMEOUT_VAR: &str = "ORCHESTRATOR_AI_HOST_TIMEOUT_SECS";
+/// Outro lugar para o arquivo.
+pub const CONFIG_VAR: &str = "ORCHESTRATOR_AI_HOST_CONFIG";
 
 #[derive(Debug, thiserror::Error)]
 pub enum CallError {
@@ -111,7 +115,37 @@ pub struct Format<'a> {
 
 /// Tira a credencial do ai-host de um processo cujo código veio do modelo.
 pub fn hide_credentials(command: &mut Command) {
-    command.env_remove(TOKEN_VAR).env_remove(TOKEN_FILE_VAR);
+    command
+        .env_remove(TOKEN_VAR)
+        .env_remove(TOKEN_FILE_VAR)
+        .env_remove(CONFIG_VAR);
+}
+
+/// Linhas `NOME=valor`. Comentários começam com `#`; aspas em volta do valor são opcionais.
+/// Os erros citam a linha, nunca o conteúdo: ele pode ser o token.
+fn read_config(path: &Path) -> Result<HashMap<String, String>> {
+    let invalid = |e: String| Error::AiHostConfig(format!("{}: {e}", path.display()));
+    let text = fs::read_to_string(path).map_err(|e| invalid(e.to_string()))?;
+    let mut values = HashMap::new();
+    for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, value) = line
+            .split_once('=')
+            .ok_or_else(|| invalid(format!("linha {} não é NOME=valor", i + 1)))?;
+        let name = name.trim();
+        if ![URL_VAR, TOKEN_VAR, TOKEN_FILE_VAR, CA_FILE_VAR, TIMEOUT_VAR].contains(&name) {
+            return Err(invalid(format!("linha {}: nome desconhecido", i + 1)));
+        }
+        let value = value.trim();
+        let quoted = ['"', '\'']
+            .iter()
+            .find_map(|q| value.strip_prefix(*q)?.strip_suffix(*q));
+        values.insert(name.to_owned(), quoted.unwrap_or(value).to_owned());
+    }
+    Ok(values)
 }
 
 pub struct AiHost {
@@ -122,14 +156,32 @@ pub struct AiHost {
 }
 
 impl AiHost {
+    /// Uma variável de ambiente vale mais que a mesma linha do arquivo.
     pub fn from_env() -> Result<Self> {
-        let var = |name| {
+        let chosen = env::var_os(CONFIG_VAR).filter(|v| !v.is_empty());
+        let file = match &chosen {
+            Some(path) => Some(PathBuf::from(path)),
+            None => env::home_dir()
+                .map(|home| home.join(".ai-host").join("ai-host.env"))
+                .filter(|path| path.is_file()),
+        };
+        let saved = file.as_deref().map(read_config).transpose()?;
+        let saved = saved.unwrap_or_default();
+        Self::from_values(|name| {
             env::var(name)
                 .ok()
-                .filter(|v: &String| !v.trim().is_empty())
-        };
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| saved.get(name).filter(|v| !v.is_empty()).cloned())
+        })
+    }
+
+    fn from_values(var: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let config = |message: String| Error::AiHostConfig(message);
-        let url = var(URL_VAR).ok_or_else(|| config(format!("defina {URL_VAR}")))?;
+        let url = var(URL_VAR).ok_or_else(|| {
+            config(format!(
+                "defina {URL_VAR}, no ambiente ou em ~/.ai-host/ai-host.env"
+            ))
+        })?;
         let token = match (var(TOKEN_FILE_VAR), var(TOKEN_VAR)) {
             (Some(path), _) => {
                 fs::read_to_string(&path).map_err(|e| config(format!("{TOKEN_FILE_VAR}: {e}")))?
@@ -139,6 +191,11 @@ impl AiHost {
                 return Err(config(format!("defina {TOKEN_VAR} ou {TOKEN_FILE_VAR}")));
             }
         };
+        if token.contains("DE-EXEMPLO") || url.contains("de-exemplo") {
+            return Err(config(
+                "o arquivo ainda tem o endereço ou o token de exemplo; edite-o".into(),
+            ));
+        }
         let timeout = match var(TIMEOUT_VAR) {
             Some(v) => v
                 .trim()
@@ -318,5 +375,42 @@ fn parse(mut response: Value) -> std::result::Result<Reply, CallError> {
         Ok(Reply::Text(text))
     } else {
         Err(contract("sem texto nem chamadas"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(content: &str) -> Result<AiHost> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ai-host.env");
+        fs::write(&path, content).unwrap();
+        let values = read_config(&path)?;
+        AiHost::from_values(|name| values.get(name).cloned())
+    }
+
+    fn error(content: &str) -> String {
+        load(content).err().unwrap().to_string()
+    }
+
+    #[test]
+    fn reads_the_file_as_notepad_saves_it() {
+        let host = load(
+            "\u{feff}# comentário\r\n\r\nORCHESTRATOR_AI_HOST_URL = https://x:1/v1/\r\n\
+             ORCHESTRATOR_AI_HOST_TOKEN=\"a=b\"\r\n",
+        )
+        .unwrap();
+        assert_eq!(host.base, "https://x:1/v1");
+        assert_eq!(host.authorization, "Bearer a=b");
+    }
+
+    #[test]
+    fn errors_never_show_the_token() {
+        assert!(!error("segredo-solto").contains("segredo"));
+        assert!(!error("TOKEN segredo=1").contains("segredo"));
+        let example = "ORCHESTRATOR_AI_HOST_URL=https://x/v1\n\
+                       ORCHESTRATOR_AI_HOST_TOKEN=TOKEN-DE-EXEMPLO-TROQUE-AQUI";
+        assert!(error(example).contains("de exemplo"));
     }
 }
