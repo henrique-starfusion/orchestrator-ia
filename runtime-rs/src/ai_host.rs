@@ -23,7 +23,7 @@ use ureq::{
 const DEFAULT_TIMEOUT_SECS: u64 = 240;
 const MAX_BODY: u64 = 256 * 1024 * 1024;
 
-/// Variáveis de ambiente ou `~/.ai-host/ai-host.env`, com os mesmos nomes, para que
+/// Variáveis de ambiente ou `~/.orchestrator-ia/ai-host.env`, com os mesmos nomes, para que
 /// endereço e token nunca entrem no repositório.
 pub const URL_VAR: &str = "ORCHESTRATOR_AI_HOST_URL";
 pub const TOKEN_VAR: &str = "ORCHESTRATOR_AI_HOST_TOKEN";
@@ -122,7 +122,7 @@ pub fn hide_credentials(command: &mut Command) {
 }
 
 /// Linhas `NOME=valor`. Comentários começam com `#`; aspas em volta do valor são opcionais.
-/// Os erros citam a linha, nunca o conteúdo: ele pode ser o token.
+/// Caminho relativo parte da pasta do arquivo. Os erros citam a linha, nunca o conteúdo: ele pode ser o token.
 fn read_config(path: &Path) -> Result<HashMap<String, String>> {
     let invalid = |e: String| Error::AiHostConfig(format!("{}: {e}", path.display()));
     let text = fs::read_to_string(path).map_err(|e| invalid(e.to_string()))?;
@@ -143,7 +143,12 @@ fn read_config(path: &Path) -> Result<HashMap<String, String>> {
         let quoted = ['"', '\'']
             .iter()
             .find_map(|q| value.strip_prefix(*q)?.strip_suffix(*q));
-        values.insert(name.to_owned(), quoted.unwrap_or(value).to_owned());
+        let mut value = quoted.unwrap_or(value).to_owned();
+        if [TOKEN_FILE_VAR, CA_FILE_VAR].contains(&name) && !value.is_empty() {
+            let folder = path.parent().unwrap_or(Path::new(""));
+            value = folder.join(&value).to_string_lossy().into_owned();
+        }
+        values.insert(name.to_owned(), value);
     }
     Ok(values)
 }
@@ -162,7 +167,8 @@ impl AiHost {
         let file = match &chosen {
             Some(path) => Some(PathBuf::from(path)),
             None => env::home_dir()
-                .map(|home| home.join(".ai-host").join("ai-host.env"))
+                // Não `.orchestrator`: a pasta do usuário passaria por um projeto instalado.
+                .map(|home| home.join(".orchestrator-ia").join("ai-host.env"))
                 .filter(|path| path.is_file()),
         };
         let saved = file.as_deref().map(read_config).transpose()?;
@@ -179,7 +185,7 @@ impl AiHost {
         let config = |message: String| Error::AiHostConfig(message);
         let url = var(URL_VAR).ok_or_else(|| {
             config(format!(
-                "defina {URL_VAR}, no ambiente ou em ~/.ai-host/ai-host.env"
+                "defina {URL_VAR}, no ambiente ou em ~/.orchestrator-ia/ai-host.env"
             ))
         })?;
         let token = match (var(TOKEN_FILE_VAR), var(TOKEN_VAR)) {
@@ -403,6 +409,18 @@ mod tests {
         .unwrap();
         assert_eq!(host.base, "https://x:1/v1");
         assert_eq!(host.authorization, "Bearer a=b");
+    }
+
+    #[test]
+    fn relative_paths_start_at_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ai-host.env");
+        fs::write(&path, format!("{CA_FILE_VAR}=a.crt")).unwrap();
+        let expected = dir.path().join("a.crt");
+        assert_eq!(
+            Path::new(&read_config(&path).unwrap()[CA_FILE_VAR]),
+            expected
+        );
     }
 
     #[test]
