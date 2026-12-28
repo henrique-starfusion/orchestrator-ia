@@ -1,0 +1,68 @@
+---
+description: Padrão de documentação — pasta docs é fonte da verdade e a Wiki é publicação derivada, avaliação de impacto documental antes de concluir qualquer tarefa, publicador manual e registro do estado UPDATING_DOCUMENTATION
+globs: ["**/*.md"]
+alwaysApply: false
+---
+
+# Padrão de documentação
+
+## Hard rule
+
+**Toda tarefa avalia impacto documental antes da conclusão**
+(`docs/documentation-policy.md:3`). Não é etapa opcional de fim de sprint: é
+condição de conclusão.
+
+## Fonte da verdade
+
+`docs/` neste repositório é a fonte da verdade. A Wiki do GitHub é publicação
+**derivada**: cada `.md` de `docs/` gera uma página e `docs/README.md` também
+alimenta a página `Home` e seu índice (`docs/documentation-policy.md:5-14`).
+
+Edição feita direto na Wiki **não é autoritativa e será sobrescrita** pela
+próxima sincronização. A mudança durável se faz em `docs/` e é revisada no
+repositório de código.
+
+## Sincronização
+
+Manual, na raiz do repositório (`docs/documentation-policy.md:16-26`):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Publish-Wiki.ps1
+```
+
+O publicador clona a Wiki em diretório temporário, converte links, gera as
+páginas e só faz commit/push quando existe mudança real.
+
+A política registra que o workflow de Actions está preservado e desabilitado em
+`.github/wiki-sync.yml.disabled`, a ser reativado conforme `.github/ACTIONS.md`
+(`docs/documentation-policy.md:28-35`).
+
+<!-- verificar com o dono: os dois arquivos citados acima (.github/wiki-sync.yml.disabled e .github/ACTIONS.md) NÃO existem na árvore de trabalho atual — aparecem como deletados em `git status`. Ou a política precisa ser atualizada, ou a deleção foi acidental. -->
+
+## Registro documental da tarefa
+
+Estado `UPDATING_DOCUMENTATION`. Registro mínimo, sem o qual a tarefa não pode
+ir a `COMPLETED` (`docs/documentation-policy.md:37-51`):
+
+```json
+{
+  "required": true,
+  "reason": "",
+  "files_updated": [],
+  "files_reviewed": [],
+  "validation": "passed"
+}
+```
+
+## Escrita
+
+- Português claro, fonte da verdade explícita, links **relativos e válidos** —
+  link apontando para arquivo inexistente reprova a revisão.
+- Nenhum segredo, token, credencial ou dado pessoal em doc, exemplo ou saída
+  colada.
+- Não duplique documento longo dentro de agente, rule ou skill: referencie o
+  arquivo em `docs/`. A rule é injetada como caminho + descrição, e o agente lê
+  o corpo quando for mexer na área.
+- Material em `docs/legacy/` é deprecado e não deve guiar o fluxo atual
+  (`docs/repo-layout.md:50`); `docs/archive/` não é executável
+  (`docs/repo-layout.md:62-65`).

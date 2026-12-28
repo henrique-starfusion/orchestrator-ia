@@ -2,6 +2,190 @@
 
 ## Unreleased
 
+## 0.4.89 - 2026-08-12
+
+### Added
+
+- **Issue #22 / F4 do épico #13 — Engine Server multi-workspace.** Novo comando
+  `orchestrator server [--workspace <path>] [--port <n>|--pipe <name>]`, sem
+  substituir nem alterar `orchestrator run`
+- Host HTTP para requests/queries e WebSocket para eventos, ligado somente a
+  `127.0.0.1`; `--port 0` escolhe porta efêmera. Named pipe fica como adapter
+  reservado e falha de forma explícita até sua implementação futura
+- Registro em memória com um `TaskService` e um `TaskRepository`/SQLite por
+  workspace. Não existe banco global
+- Token efêmero diferente por workspace em
+  `.orchestrator/runtime/engine-server.json`, protegido com modo `0600` em POSIX
+  e ACL sem herança no Windows. Token de workspace A não autoriza B; shutdown
+  global usa credencial de controle separada
+- Scheduler round-robin com `max_parallel_tasks` por projeto e
+  `engine_server_global_max_parallel_tasks` para o processo inteiro. Exceção de
+  um workspace fica registrada nele e não encerra o dispatcher nem os demais
+- Streaming chama `TaskService.subscribe(workspace_id, since_sequence)` para
+  reproduzir o sufixo durável e depois entregar eventos novos na mesma conexão
+
+### Changed
+
+- `TaskService` aceita callback opcional para hospedar os jobs internos no
+  scheduler global. O default permanece `None`, mantendo as threads e o
+  comportamento existentes de CLI e MCP
+- Ciclo de vida do daemon é independente de janelas: desconectar cliente não o
+  encerra; auto-shutdown só ocorre após
+  `engine_server_idle_timeout_seconds` sem trabalho pendente/em execução, e o
+  comando explícito de shutdown recusa enquanto houver trabalho ativo
+- Fingerprint do runtime passa a cobrir `server/host.py`, `server/app.py` e
+  `server/runner.py`
+
+### Migration
+
+- `0.4.88-to-0.4.89.ps1` é declarativa: não abre nem migra banco. Os dois
+  limites novos têm defaults compatíveis quando ausentes
+
+### Tests
+
+- 15 regressões cobrem comando real (sem usar `--help`), preservação de
+  `orchestrator run` e `mcp serve`, token cruzado, ACL, banco por workspace,
+  teto global e cota local, crash isolado, replay+stream WebSocket, ociosidade e
+  subprocesso HTTP real em loopback com shutdown explícito
+
+## 0.4.88 - 2026-08-12
+
+### Added
+
+- **Issue #18 / F3b do épico #13 — o estágio do laço virou subtarefa
+  encadeada.** O roteiro escolhido por `detect_loop` cria uma cadeia em
+  `subtasks`: uma linha por estágio (`analyze`, `plan`, `execute`, `test`,
+  `validate`, `document`), com ordem, dependência, tentativa, relógio próprio e
+  referência ao `AgentRun` que a executou
+- Máquina de estados PRÓPRIA da subtarefa, deliberadamente pequena e sem herdar
+  os 17 estados da task: `PENDING → READY → RUNNING → DONE | FAILED |
+  CANCELLED`, mais `PENDING → SKIPPED` para estágio não aplicável
+- **As ETAPAS DECLARADAS pelo laço (`LoopSpec.stages`) viram subtarefas de
+  verdade** — uma linha por etapa do roteiro, dentro do estágio `execute` que as
+  cumpre, com o texto da etapa na `description` e em `payload.loop_step_text`.
+  Antes o roteiro ficava só num campo do payload e a cadeia mostrava um
+  "Executar a implementação" genérico, escondendo o que o laço prometeu
+- `orchestrator task status <id>` mostra a cadeia (`--text` lista o estágio em
+  execução com `→` e o texto da etapa do laço; o JSON traz `chain` e
+  `current_stage`)
+- `TaskRepository.finish_agent_run` fecha cada linha de `agent_runs` aberta
+  atomicamente antes de a subtarefa entrar em `RUNNING`
+- Eventos `subtask_created`, `subtask_ready`, `subtask_started`,
+  `subtask_completed`, `subtask_failed`, `subtask_skipped` e
+  `subtask_cancelled`, todos com os campos da F3 (sequence, workspace_id,
+  run_id, agent_run_id)
+
+### Changed
+
+- `READY` só acontece com a subtarefa anterior em `DONE`; dependência em
+  qualquer outro estado levanta `SubtaskChainError` em vez de abrir o estágio
+- Retentativa NÃO reabre a subtarefa que falhou: nasce uma linha nova com
+  `attempt + 1` e `replaces_id`, preservando o histórico e o erro da anterior.
+  Vale para a correção de iteração, para o fallback de modelo e para o validator
+  alternativo — cada tentativa referencia UM `AgentRun`
+- Invariante garantida no próprio funil de `transition`, e ANTES da gravação do
+  estado terminal: `close_chain` é a CONDIÇÃO da transição, não um efeito
+  colateral depois dela — se o fechamento falha, a task não vira terminal.
+  Task não chega a estado terminal com nenhuma subtarefa em `RUNNING`. Fechamento por `COMPLETED` marca
+  o que não foi alcançado como `SKIPPED`; os demais desfechos, como `CANCELLED`
+- `_open_group` abre um `AgentRun` exclusivo por subtarefa **antes** de `RUNNING`;
+  `begin_agent_runs` troca a identidade lógica pela do CLI real e finaliza cada
+  run separadamente. Enquanto o agente executava, o estágio aparecia sem
+  `agent_run_id`; nas irmãs paralelas, um único ID era compartilhado
+- `list_recent_agent_runs` (circuit breaker do bug-070) só considera runs
+  FECHADOS: linha ainda aberta, ou órfã de um runtime morto, não é veredito
+  sobre a saúde do agente
+- Estágios internos (`analyze`, `test`, `document`) também registram `AgentRun`,
+  com `agent=runtime` e o módulo responsável em `command_json`; não existe
+  exceção à invariante de `RUNNING`
+- Estágio com várias etapas do laço abre e fecha INTEIRO, mantendo paralelismo
+  por escopo, mas cada irmã referencia `AgentRun` próprio. A dependência é de
+  estágio, nunca de irmã para irmã
+- Modelo de protocolo `Subtask` ganha `stage`, `position`, `depends_on`,
+  `attempt`, `replaces_id`, `started_at`, `finished_at` e `agent_run_id`; JSON
+  Schema e TypeScript regenerados sem mudar a versão de protocolo 1.0.0
+- Decomposição HORIZONTAL (fan-out por arquivo, 0.4.61) continua na mesma tabela
+  e fora da cadeia: linha sem `stage` não é estágio de laço
+
+### Migration
+
+- `0.4.87-to-0.4.88.ps1` (helper `subtask_chain_0488.py`) adiciona as colunas de
+  cadeia como NULLABLE, para que um runtime antigo ainda no ar siga inserindo em
+  `subtasks` sem `IntegrityError`; o downgrade reconstrói a forma legada e
+  recusa a volta quando já existe cadeia gravada
+
+### Tests
+
+- 35 regressões cobrem cadeia a partir do laço, etapas do laço como subtarefas
+  (em todos os laços instalados), guarda de `READY`, um `AgentRun` por subtarefa
+  desde o lançamento do agente, retentativa com histórico preservado, invariante
+  do terminal (inclusive com o fechamento falhando), `SKIPPED` por estágio não
+  alcançado, eventos `subtask_*` com os campos da F3, saída de `task status`
+  (JSON e texto) e round-trip da migration
+
+## 0.4.87 - 2026-08-12
+
+### Added
+
+- **Issue #17 / F3 do épico #13 — stream de eventos recuperável.**
+  `RuntimeEvent` ganha identidade idempotente, sequence por workspace e vínculos
+  opcionais para workspace, sessão, Run, task e agent run
+- `TaskRepository.subscribe(workspace_id, since_sequence)` e o cursor do watch/MCP
+  devolvem apenas o sufixo perdido; intercalação entre workspaces mantém
+  sequências independentes e sem buraco
+- `Run` passa de modelo de protocolo para entidade persistida e sincronizada com
+  o ciclo de vida da task
+
+### Changed
+
+- Todo `EventBus.emit` do serviço passa pelo repositório; chamadas explícitas
+  antigas permanecem seguras porque reemitir o mesmo `id` não duplica nem
+  consome sequence
+- Na transição terminal, `agent_progress` e `loop_progress` são compactados por
+  tipo, preservando contagem e maior intervalo; eventos de Timeline nunca são
+  podados
+- JSON Schema de Event e TypeScript foram regenerados sem alterar os 23 tipos de
+  evento existentes nem a versão de protocolo 1.0.0
+
+### Migration
+
+- `0.4.86-to-0.4.87.ps1` aplica a reconstrução reversível de `task_events`;
+  linhas legadas recebem sequence por ordem de inserção em cada workspace
+
+### Tests
+
+- Regressões cobrem sequence intercalada, replay exato, idempotência, Run,
+  persistência do barramento, poda auditável, round-trip da migration e contrato
+  Pydantic/JSON Schema/TypeScript
+
+## 0.4.86 - 2026-08-12
+
+### Added
+
+- **Issue #16 / F2 do épico #13 — contrato canônico de protocolo.** 21
+  entidades públicas partem de modelos Pydantic; 22 JSON Schemas versionados
+  (incluindo handshake) geram todos os tipos em `packages/protocol/src/*.ts`
+- `Session` e `Message` entram como entidades persistidas no Engine, com tabelas
+  aditivas e acesso exclusivo por `TaskRepository`
+- Handshake semântico 1.0.0 disponível em `orchestrator_handshake` e em
+  `orchestrator_health.handshake`, com versão do runtime, fingerprint e
+  capacidades
+
+### Fixed
+
+- `init`, `install` e `verify` aceitam `--non-interactive` de forma idempotente;
+  o wrapper não repassa um segundo `-NonInteractive` ao script PowerShell
+
+### Tests
+
+- Pytest compara byte a byte schemas com `model_json_schema()`; prova negativa
+  temporária em `RuntimeEvent` falhou exatamente em `event.json` e voltou a
+  passar após remoção do campo
+- Fixtures compartilhadas de Task/Event são validadas por Pydantic e por
+  Ajv/TypeScript; duas gerações consecutivas preservam os mesmos 45 hashes
+- `tests/Test-Protocol.ps1` integra drift, compilação e contract tests à suíte
+  `npm test`, sem criar workflow em GitHub Actions
+
 ## 0.4.85 - 2026-08-12
 
 ### Added

@@ -1,0 +1,55 @@
+"""Public Engine/Client protocol contract."""
+
+from orchestrator_runtime.protocol.models import (
+    AgentRun,
+    Approval,
+    Artifact,
+    Diagnostic,
+    Diff,
+    FileChange,
+    Handshake,
+    Iteration,
+    Memory,
+    Message,
+    RoutingDecision,
+    Run,
+    Session,
+    Subtask,
+    TestRun,
+    ValidationIssue,
+    ValidationRound,
+    Workspace,
+    Worktree,
+)
+from orchestrator_runtime.protocol.registry import (
+    SCHEMA_MODELS,
+    render_schema_files,
+    write_schema_files,
+)
+from orchestrator_runtime.protocol.version import PROTOCOL_VERSION
+
+__all__ = [
+    "PROTOCOL_VERSION",
+    "SCHEMA_MODELS",
+    "AgentRun",
+    "Approval",
+    "Artifact",
+    "Diagnostic",
+    "Diff",
+    "FileChange",
+    "Handshake",
+    "Iteration",
+    "Memory",
+    "Message",
+    "RoutingDecision",
+    "Run",
+    "Session",
+    "Subtask",
+    "TestRun",
+    "ValidationIssue",
+    "ValidationRound",
+    "Workspace",
+    "Worktree",
+    "render_schema_files",
+    "write_schema_files",
+]

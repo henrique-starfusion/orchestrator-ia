@@ -31,6 +31,7 @@ Installer:
 Runtime (persistente):
   orchestrator run --prompt "..."
   orchestrator task create|run|status|list|cancel|resume|logs|artifacts
+  orchestrator server [--workspace <path>] [--port <n>|--pipe <name>]
 
 MCP / Cursor (front controller):
   orchestrator mcp serve [--transport stdio|http]
@@ -100,6 +101,7 @@ function mapCommand(raw) {
 function isRuntimeCommand(command, argv) {
   if (command === 'run') return true;
   if (command === 'task') return true;
+  if (command === 'server') return true;
   // `orchestrator task ...` when parse puts task as command
   return false;
 }
@@ -137,7 +139,7 @@ function parseArgs(argv) {
   const known = new Set([
     'init', 'i', 'install', 'verify', 'update', 'upgrade', 'repair', 'uninstall',
     'status', 'analyze', 'skills', 'global-tools', 'route', 'dispatch', 'legacy',
-    'run', 'task', 'tools', 'mcp', 'cursor', 'agents', 'version',
+    'run', 'task', 'server', 'tools', 'mcp', 'cursor', 'agents', 'version',
   ]);
 
   if (known.has(first) || !first.startsWith('-')) {
@@ -160,7 +162,7 @@ function parseArgs(argv) {
   }
 
   // Runtime: preserve remaining args almost as-is
-  if (out.command === 'run' || out.command === 'task' || out.command === 'tools'
+  if (out.command === 'run' || out.command === 'task' || out.command === 'server' || out.command === 'tools'
       || out.command === 'mcp' || out.command === 'cursor' || out.command === 'agents') {
     out.runtimeArgs = args;
     // still extract --project for logging
@@ -179,6 +181,12 @@ function parseArgs(argv) {
 
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i];
+    // The wrapper always supplies PowerShell host and installer
+    // non-interactive switches. Treat the public flag as idempotent instead of
+    // binding Install-Orchestrator.ps1's switch twice.
+    if (a === '--non-interactive' || a === '-NonInteractive') {
+      continue;
+    }
     if (a === '-h' || a === '--help') {
       out.help = true;
       continue;
@@ -233,7 +241,6 @@ function parseArgs(argv) {
     const flagMap = {
       '--dry-run': '-DryRun',
       '--force': '-Force',
-      '--non-interactive': '-NonInteractive',
       '--update-agents': '-UpdateAgents',
       '--skip-agent-updates': '-SkipAgentUpdates',
       '--no-propagate': '-NoPropagate',
@@ -347,6 +354,8 @@ function runRuntime(parsed) {
     args.push('run', ...parsed.runtimeArgs);
   } else if (parsed.command === 'task') {
     args.push('task', ...parsed.runtimeArgs);
+  } else if (parsed.command === 'server') {
+    args.push('server', ...parsed.runtimeArgs);
   } else if (parsed.command === 'mcp') {
     args.push('mcp', ...parsed.runtimeArgs);
   } else if (parsed.command === 'cursor') {
@@ -440,6 +449,7 @@ function main() {
     isRuntimeCommand(parsed.command)
     || parsed.command === 'run'
     || parsed.command === 'task'
+    || parsed.command === 'server'
     || parsed.command === 'mcp'
     || parsed.command === 'cursor'
     || parsed.command === 'agents'

@@ -12,6 +12,7 @@ A partir de **0.2.0**, a CLI tem duas camadas:
 |---|---|---|
 | Installer | `install`, `update`, `verify`, `repair`, `uninstall`, `status`, `route`, `dispatch`, `global-tools` | PowerShell |
 | Runtime | `run`, `task *` | Python (`orchestrator_runtime`) |
+| Engine Server | `server` | Python HTTP/WebSocket em loopback |
 | MCP / Cursor | `mcp serve\|status\|doctor`, `cursor configure\|verify\|print-config` | Python |
 
 ---
@@ -39,6 +40,25 @@ orchestrator update --no-propagate             # (pacote) nao atualizar registra
 
 ---
 
+## Engine Server
+
+```bash
+orchestrator server --workspace D:\projetos\app --port 8766
+orchestrator server --workspace D:\projetos\a --workspace D:\projetos\b --port 8766
+```
+
+Um processo atende vários workspaces. Requests/queries usam HTTP e o stream
+durável usa WebSocket, sempre em `127.0.0.1`. Cada workspace recebe token
+efêmero próprio em `.orchestrator/runtime/engine-server.json`; o token é enviado
+como `Authorization: Bearer ...` junto de `X-Orchestrator-Workspace`.
+
+`--port 0` solicita porta efêmera. `--pipe` está reservado para o adapter futuro
+e não ativa named pipe nesta versão. O daemon fecha após o timeout ocioso
+configurado ou por shutdown explícito; nenhum disconnect de janela o encerra, e
+shutdown é recusado enquanto houver trabalho ativo.
+
+---
+
 ## Runtime
 
 ```bash
@@ -54,6 +74,21 @@ orchestrator task artifacts <id>
 ```
 
 Opções comuns: `--project`, `--profile`, `--max-iterations`, `--timeout`, `--planner`, `--executor`, `--validator`, `--manager-provider`, `--fake-agents` (CI), `--json`, `--dry-run`.
+
+Desde 0.4.88, `task status` mostra a cadeia de estágios do laço: em texto, uma
+linha por estágio (`posição. estágio: ESTADO`), com `→` no que está executando e
+`(tentativa N)` quando houve retentativa. Quando o pedido casa com um laço, cada
+ETAPA declarada por ele vira uma linha do estágio `execute` e a saída em texto
+mostra o texto da etapa depois do estado. Em JSON, os campos `chain` (lista
+completa, com dependência, relógio, `agent_run_id` e o `payload` de cada etapa) e
+`current_stage`.
+
+Exemplo executável em PowerShell, usando a task mais recente:
+
+```powershell
+$taskId = (orchestrator task list --json | ConvertFrom-Json)[0].id
+orchestrator task status $taskId
+```
 
 No `task list` em texto, o prompt vira preview de uma linha, limitado a 72 caracteres, cortado entre palavras e marcado com `…`. Use `task list --json` para obter o prompt integral. Desde 0.4.7, stdout/stdin/stderr do runtime usam UTF-8 explícito, inclusive em pipes Windows iniciados sob CP1252.
 

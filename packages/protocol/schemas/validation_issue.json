@@ -1,0 +1,48 @@
+{
+  "$id": "https://starfusion.com.br/orchestrator/protocol/1.0.0/validation_issue.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "description": {
+      "title": "Description",
+      "type": "string"
+    },
+    "id": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Id"
+    },
+    "issue_id": {
+      "title": "Issue Id",
+      "type": "string"
+    },
+    "resolved": {
+      "default": false,
+      "title": "Resolved",
+      "type": "boolean"
+    },
+    "severity": {
+      "title": "Severity",
+      "type": "string"
+    },
+    "task_id": {
+      "title": "Task Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "task_id",
+    "issue_id",
+    "severity",
+    "description"
+  ],
+  "title": "ValidationIssue",
+  "type": "object",
+  "x-protocol-version": "1.0.0"
+}

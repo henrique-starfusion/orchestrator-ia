@@ -27,6 +27,8 @@ def test_mcp_health(tools):
     assert h["runtime"]["code_fingerprint"]
     assert "runtime_code_fingerprint" in h["runtime"]["features"]
     assert "fingerprint=" in (h.get("message") or "")
+    assert h["handshake"] == tools.handshake()
+    assert h["handshake"]["protocol_version"] == "1.0.0"
 
 
 def test_mcp_analyze(tools):

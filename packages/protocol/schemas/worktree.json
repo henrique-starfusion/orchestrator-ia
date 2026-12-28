@@ -1,0 +1,50 @@
+{
+  "$id": "https://starfusion.com.br/orchestrator/protocol/1.0.0/worktree.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "base_commit": {
+      "title": "Base Commit",
+      "type": "string"
+    },
+    "path": {
+      "title": "Path",
+      "type": "string"
+    },
+    "status": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Status"
+    },
+    "subtask_id": {
+      "title": "Subtask Id",
+      "type": "string"
+    },
+    "task_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Task Id"
+    }
+  },
+  "required": [
+    "subtask_id",
+    "path",
+    "base_commit"
+  ],
+  "title": "Worktree",
+  "type": "object",
+  "x-protocol-version": "1.0.0"
+}

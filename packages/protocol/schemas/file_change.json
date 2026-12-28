@@ -1,0 +1,33 @@
+{
+  "$id": "https://starfusion.com.br/orchestrator/protocol/1.0.0/file_change.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "path": {
+      "title": "Path",
+      "type": "string"
+    },
+    "previous_path": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Previous Path"
+    },
+    "status": {
+      "default": "modified",
+      "title": "Status",
+      "type": "string"
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "title": "FileChange",
+  "type": "object",
+  "x-protocol-version": "1.0.0"
+}

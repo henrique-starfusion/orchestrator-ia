@@ -1,0 +1,72 @@
+---
+description: Qualidade e segurança do orquestrador — validação proporcional ao risco, suíte PowerShell e suíte pytest, token efêmero por workspace do engine server, doutrina nunca supor com evidência arquivo linha, guard de comandos git destrutivos
+globs: []
+alwaysApply: true
+---
+
+# Qualidade e segurança
+
+## Validação proporcional ao risco
+
+O repositório tem **duas suítes independentes**, declaradas em `package.json`
+(`docs/testes.md:6-10`):
+
+| Script | Cobre |
+|---|---|
+| `npm test` | Instalador PowerShell, adaptadores, protocolo gerado, detecção de agentes, hooks, legacy |
+| `npm run test:runtime` | Runtime Python (`python -m pytest -q runtime/tests`) |
+| `npm run test:all` | As duas em sequência |
+
+Escolha pelo que a mudança toca: `.ps1`/template/manifest → `npm test`;
+`runtime/**` → `npm run test:runtime`; mudança transversal ou release →
+`npm run test:all`. Documento ou comentário → revisão textual basta, mas
+declare que nada foi executado.
+
+### Armadilha da auto-descoberta
+
+A descoberta de testes do próprio runtime, aplicada a este repositório, acha
+`package.json` e propõe **apenas** `npm test`
+(`runtime/src/orchestrator_runtime/testing/discovery.py:63-66`) — ou seja, a
+suíte PowerShell. A suíte Python **precisa ser chamada explicitamente**
+(`docs/testes.md:12-15`). Confiar na descoberta automática deixa todo o runtime
+sem cobertura na validação.
+
+## Segredos
+
+- O engine server grava um **token efêmero diferente por workspace** em
+  `.orchestrator/runtime/engine-server.json`, com modo `0600` em POSIX e ACL sem
+  herança no Windows. **Token de workspace A não autoriza B**; o shutdown global
+  usa credencial de controle separada (`CHANGELOG.md:17-21`, bloco `## 0.4.89`).
+- Esse arquivo é artefato de runtime: nunca commite, nunca cole o valor em
+  issue, log, doc ou exemplo.
+- Nenhum token, credencial ou dado pessoal entra em código, template, docs,
+  config ou saída de teste. Ao reproduzir saída real, substitua o segredo por
+  placeholder.
+
+## Nunca supor: verificar, medir ou consultar
+
+Doutrina canônica em `package/template/.orchestrator/rules/nunca-supor.md:6-28`.
+Afirmação técnica exige evidência verificável:
+
+- abra o arquivo e leia o trecho relevante;
+- rode o comando e examine a saída;
+- leia o `--help` da ferramenta antes de declarar capacidade ou limitação;
+- informação fora da máquina (licença, API externa, versão de ferramenta) é
+  consultada na fonte oficial, não respondida de memória.
+
+Prefira número a adjetivo e **cite a evidência junto da afirmação** —
+`arquivo:linha` para conteúdo versionado, ou a saída do comando executado. Se
+não sabe e não pode verificar, diga que não sabe.
+
+## Git destrutivo ou global
+
+O guard `PreToolUse` da tool Bash bloqueia, com exit 2, os padrões que já
+causaram perda de trabalho em worktree compartilhada
+(`.claude/hooks/bash-guard.mjs:31-58`): `git stash`, `git reset --hard`,
+`git checkout -- .`, `git clean -f`, `git add -A`/`git add .`,
+`git commit -a`/`--all` e `git rebase`. Nada disso roda sem confirmação
+explícita do dono.
+
+Corolário prático: faça stage **só dos caminhos da sua tarefa**
+(`.claude/hooks/bash-guard.mjs:47-50`). O guard também recusa CLI aninhado
+interativo e bypass de sandbox/permissão (linhas 59-82).

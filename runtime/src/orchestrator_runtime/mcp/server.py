@@ -53,6 +53,11 @@ def create_fastmcp_server(
     resources = OrchestratorMcpResources(tools)
     mcp = FastMCP(SERVER_NAME)
 
+    @mcp.tool(name="orchestrator_handshake")
+    def orchestrator_handshake() -> dict[str, Any]:
+        """Negotiate the semantic Engine/Client application protocol version."""
+        return tools.handshake()
+
     @mcp.tool(name="orchestrator_health")
     def orchestrator_health(workspace: str | None = None) -> dict[str, Any]:
         if workspace:
@@ -158,11 +163,15 @@ def create_fastmcp_server(
 
     @mcp.tool(name="orchestrator_events")
     def orchestrator_events(
-        task_id: str, after_event_id: int | None = None, limit: int = 100
+        task_id: str,
+        since_sequence: int | None = None,
+        after_event_id: int | None = None,
+        limit: int = 100,
     ) -> dict[str, Any]:
         return tools.events(
             {
                 "task_id": task_id,
+                "since_sequence": since_sequence,
                 "after_event_id": after_event_id,
                 "limit": limit,
             }

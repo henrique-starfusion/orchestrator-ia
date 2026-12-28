@@ -207,6 +207,39 @@ def run_cmd(
     raise typer.Exit(0 if task.status.value == "COMPLETED" else 1)
 
 
+@app.command("server")
+def server_cmd(
+    workspace: Optional[list[Path]] = typer.Option(
+        None,
+        "--workspace",
+        help="Workspace inicial (repetivel); default: diretorio atual",
+    ),
+    port: Optional[int] = typer.Option(None, "--port", min=0, max=65535),
+    pipe: Optional[str] = typer.Option(
+        None,
+        "--pipe",
+        help="Reservado para adapter de named pipe futuro",
+    ),
+) -> None:
+    """Inicia o Engine Server HTTP/WebSocket multi-workspace."""
+    if pipe and port is not None:
+        raise typer.BadParameter("use --port ou --pipe, nunca ambos")
+    # Import dinamico mantem engine.cli fora da boundary engine.server; o
+    # subpacote server continua podendo importar engine.core, nunca o inverso.
+    from importlib import import_module
+
+    engine_server = import_module("orchestrator_runtime.server")
+    try:
+        engine_server.serve(
+            workspaces=list(workspace or [Path.cwd()]),
+            port=port,
+            pipe=pipe,
+        )
+    except ValueError as exc:
+        typer.echo(f"[ERRO] {exc}", err=True)
+        raise typer.Exit(2) from None
+
+
 @task_app.command("create")
 def task_create(
     prompt: str = typer.Option(..., "--prompt"),
@@ -291,6 +324,19 @@ def task_status(
                 f"[VIVO] {live.get('summary')} "
                 f"| sinal há {live.get('signal_age_s')}s "
                 f"| pid={live.get('pid')} {vivo}"
+            )
+        # 0.4.88 — a cadeia de estágios (Issue #18): o que fechou, o que roda
+        # agora e o que falta. O `--json` já traz a lista completa em `chain`.
+        for etapa in data.get("chain") or []:
+            marca = "→" if etapa["status"] == "RUNNING" else " "
+            tentativa = f" (tentativa {etapa['attempt']})" if etapa["attempt"] > 1 else ""
+            payload = etapa.get("payload") or {}
+            # Etapa declarada pelo laço: o roteiro é o que dá sentido à linha.
+            passo = payload.get("loop_step_text")
+            rotulo = f" — {str(passo).splitlines()[0][:70]}" if passo else ""
+            typer.echo(
+                f"{marca} {etapa['position']}. {etapa['stage']}: "
+                f"{etapa['status']}{tentativa}{rotulo}"
             )
         if data.get("action_required"):
             typer.echo(f"[ACAO] {data['action_required']}")

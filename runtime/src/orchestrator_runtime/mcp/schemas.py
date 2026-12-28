@@ -52,6 +52,9 @@ class TaskIdInput(BaseModel):
 
 class EventsInput(BaseModel):
     task_id: str
+    since_sequence: int | None = None
+    # Compatibility alias for clients before 0.4.87. Values returned by this
+    # runtime are workspace sequences, not list offsets.
     after_event_id: int | None = None
     limit: int = 100
 

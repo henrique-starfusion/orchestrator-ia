@@ -5,7 +5,9 @@ from __future__ import annotations
 import sys
 from datetime import datetime, timezone
 from enum import Enum
+from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
@@ -36,6 +38,15 @@ class EventType(str, Enum):
     DOCUMENTATION_STARTED = "documentation_started"
     DOCUMENTATION_COMPLETED = "documentation_completed"
     MEMORY_UPDATED = "memory_updated"
+    # 0.4.88 — namespace subtask_*: cada estágio do laço é uma subtarefa
+    # encadeada, e o painel precisa VER qual está executando (Issue #18)
+    SUBTASK_CREATED = "subtask_created"
+    SUBTASK_READY = "subtask_ready"
+    SUBTASK_STARTED = "subtask_started"
+    SUBTASK_COMPLETED = "subtask_completed"
+    SUBTASK_FAILED = "subtask_failed"
+    SUBTASK_SKIPPED = "subtask_skipped"
+    SUBTASK_CANCELLED = "subtask_cancelled"
     TASK_COMPLETED = "task_completed"
     TASK_FAILED = "task_failed"
     TASK_INCOMPLETE = "task_incomplete"
@@ -44,7 +55,13 @@ class EventType(str, Enum):
 
 
 class RuntimeEvent(BaseModel):
-    task_id: str
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    sequence: int | None = None
+    workspace_id: str | None = None
+    session_id: str | None = None
+    run_id: str | None = None
+    task_id: str | None = None
+    agent_run_id: str | None = None
     timestamp: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -52,6 +69,11 @@ class RuntimeEvent(BaseModel):
     role: str | None = None
     agent: str | None = None
     data: dict[str, Any] = Field(default_factory=dict)
+
+
+def workspace_id_from_path(path: str | Path) -> str:
+    """Stable workspace identity shared by tasks, runs, and events."""
+    return str(Path(path).resolve()).replace("\\", "/").casefold()
 
 
 class EventBus:

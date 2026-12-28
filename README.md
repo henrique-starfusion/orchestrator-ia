@@ -9,7 +9,7 @@ Projeto desenvolvido e mantido pela **[StarFusion](https://www.starfusion.com.br
 
 Pacote portátil para instalar, validar e manter um **ambiente multiagente genérico** e um **runtime persistente** em qualquer repositório. O orquestrador não pertence a uma aplicação específica: projetos-alvo são workspaces de execução.
 
-**Versão atual:** 0.4.85 — fonte canônica: [`VERSION`](VERSION); histórico em
+**Versão atual:** 0.4.88 — fonte canônica: [`VERSION`](VERSION); histórico em
 [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
@@ -39,7 +39,7 @@ receber → analisar → memória → planejar → selecionar → executar
 
 Cursor é **cliente IDE** (front controller via MCP; não worker). MVP: Claude planeja/valida, Codex executa, runtime testa.
 
-Documentação: [`docs/mcp-integration.md`](docs/mcp-integration.md) · [`docs/orquestrador.md`](docs/orquestrador.md) · [`docs/security.md`](docs/security.md) · [Security policy](.github/SECURITY.md)
+Documentação: [`docs/protocol.md`](docs/protocol.md) · [`docs/mcp-integration.md`](docs/mcp-integration.md) · [`docs/orquestrador.md`](docs/orquestrador.md) · [`docs/security.md`](docs/security.md) · [Security policy](.github/SECURITY.md)
 
 ---
 

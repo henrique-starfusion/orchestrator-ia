@@ -29,7 +29,12 @@ from orchestrator_runtime.callers import caller_profile, detect_caller
 from orchestrator_runtime.config import RuntimeConfig, load_config
 from orchestrator_runtime.documentation import DocumentationUpdater
 from orchestrator_runtime.errors import CancelledError, TaskNotFoundError
-from orchestrator_runtime.events import EventBus, EventType, RuntimeEvent
+from orchestrator_runtime.events import (
+    EventBus,
+    EventType,
+    RuntimeEvent,
+    workspace_id_from_path,
+)
 from orchestrator_runtime.execution.git_workspace import (
     GitBaseline,
     capture_baseline,
@@ -191,6 +196,7 @@ class TaskService:
         config: RuntimeConfig,
         *,
         verbose: bool = True,
+        background_submit: Callable[[str, str], None] | None = None,
     ) -> None:
         self.config = config
         # 0.4.29 — quem chamou define o tratamento: superficie sem console (MCP,
@@ -201,6 +207,14 @@ class TaskService:
         echo = verbose and self.caller_profile.echo
         self.bus = EventBus(verbose=echo)
         self.repo = TaskRepository(str(config.db_path))
+        # Persistencia e o choke point do stream. Chamadas explicitas legadas a
+        # add_event seguem seguras porque event.id torna a gravacao idempotente.
+        def _persist_emitted_event(event: RuntimeEvent) -> RuntimeEvent:
+            if event.workspace_id is None:
+                event.workspace_id = workspace_id_from_path(config.project_path)
+            return self.repo.add_event(event)
+
+        self.bus.on(_persist_emitted_event)
         self.executor = CliExecutor(
             config.project_path,
             echo=echo,
@@ -267,6 +281,9 @@ class TaskService:
         self._repaired_agents: set[str] = set()
         # bug-098 — threads de dequeue/adoção iniciadas por ESTE processo.
         self._background_threads: list[threading.Thread] = []
+        # Engine Server injeta seu scheduler global. CLI/MCP mantem o caminho
+        # historico (thread local) porque o default continua None.
+        self._background_submit = background_submit
 
     def _ctx(self, task: "TaskRecord | str") -> TaskRunContext:
         """Contexto do run desta task, criado sob demanda (0.4.74).
@@ -1005,6 +1022,13 @@ class TaskService:
         degradacoes = self.degradations(task.id)
         if degradacoes:
             out["degradations"] = degradacoes
+        # 0.4.88 — a cadeia de estágios: qual já fechou, qual está executando e
+        # o que falta. Sem isto o painel mostra uma linha trocando de rótulo.
+        chain = self.repo.list_chain(task.id)
+        if chain:
+            out["chain"] = chain
+            em_execucao = [s for s in chain if s["status"] == "RUNNING"]
+            out["current_stage"] = em_execucao[0]["stage"] if em_execucao else None
         return out
 
     def follow_events(
@@ -1029,12 +1053,23 @@ class TaskService:
             "status": task.status.value,
             "iteration": task.iteration,
             "events": eventos,
-            "cursor": eventos[-1]["id"] if eventos else int(after_id),
+            "cursor": eventos[-1]["sequence"] if eventos else int(after_id),
             "terminal": task.status in TERMINAL_STATES,
         }
         if not saida["terminal"]:
             saida.update(self._live_note(task_id))
         return saida
+
+    def subscribe(
+        self,
+        since_sequence: int = 0,
+        *,
+        workspace_id: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Replay events for this service workspace after a durable cursor."""
+        target = workspace_id or workspace_id_from_path(self.config.project_path)
+        return self.repo.subscribe(target, since_sequence, limit=limit)
 
     def _mark_plan_not_refined(self, task: TaskRecord, *, agent: str, detail: str) -> None:
         """Grava que o plano ficou só com o determinístico (bug-102).
@@ -1561,6 +1596,10 @@ class TaskService:
             self._start_background(atual.id, name="dequeue")
 
     def _start_background(self, task_id: str, *, name: str) -> None:
+        if self._background_submit is not None:
+            self._background_submit(task_id, name)
+            return
+
         def _bg() -> None:
             try:
                 asyncio.run(self.run_task(task_id))
@@ -1574,6 +1613,13 @@ class TaskService:
         # mas o CLI PRECISA esperá-la: quem sai do processo mata a thread junto.
         self._background_threads.append(thread)
         thread.start()
+
+    def set_background_submit(
+        self,
+        callback: Callable[[str, str], None] | None,
+    ) -> None:
+        """Troca apenas o hospedeiro de jobs internos; workflow nao muda."""
+        self._background_submit = callback
 
     def join_background(self, timeout_s: float | None = None) -> int:
         """Espera as tasks que ESTE processo tirou da fila. Devolve quantas.
@@ -2109,6 +2155,12 @@ class TaskService:
         merged_analysis["caller"] = self.caller
         task.analysis = merged_analysis
         self.repo.save(task)
+
+        # 0.4.88 (Issue #18) — a cadeia nasce do laço escolhido por
+        # `detect_loop`, que só é conhecido depois da análise. A partir daqui
+        # cada estágio é uma subtarefa própria e o avanço acontece sozinho no
+        # funil de `repo.transition`.
+        self._create_chain(task, merged_analysis.get("loop"))
 
         task = self._ensure_runnable(task)
         self.repo.transition(task, TaskState.RETRIEVING_MEMORY, reason="memory lookup")
@@ -3296,6 +3348,22 @@ class TaskService:
             "só com o seu trecho e o trabalho alheio fica intacto na árvore."
         )
 
+    def _create_chain(self, task: TaskRecord, loop_id: str | None) -> None:
+        """Cadeia de subtarefas do laço; o estágio corrente já abre RUNNING.
+
+        Escrituração nunca derruba execução: a cadeia é o que o painel MOSTRA,
+        não o que a task ENTREGA.
+        """
+        from orchestrator_runtime.planning.chain import chain_stages
+        from orchestrator_runtime.planning.loops import get_loop
+
+        try:
+            stages = [spec.as_row() for spec in chain_stages(get_loop(loop_id))]
+            self.repo.create_chain(task.id, stages, loop=loop_id)
+            self.repo.advance_chain(task.id, task.status)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("cadeia de subtarefas não criada em %s: %s", task.id, exc)
+
     def _loop_block(self, task: TaskRecord) -> str:
         """Roteiro do loop escolhido — o que faz o agente seguir etapas."""
         from orchestrator_runtime.planning.loops import get_loop
@@ -3867,6 +3935,13 @@ class TaskService:
             "summary": summary,
         }
         self._ctx(task).run_ctx["last_validation"] = last_validation
+        # 0.4.88 — o estágio em execução falhou de verdade: fecha FAILED e a
+        # próxima tentativa nasce como subtarefa NOVA, com o histórico desta
+        # preservado (Issue #18).
+        try:
+            self.repo.fail_running_subtask(task.id, error=f"{issue_id}: {description}")
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("cadeia não registrou falha de estágio em %s: %s", task.id, exc)
         decision = await self.manager.evaluate_iteration(
             task, last_validation, task.iteration
         )
@@ -4704,28 +4779,52 @@ class TaskService:
                 cwd=str(self.config.project_path),
                 timeout_s=timeout_s,
             )
+            # A cadeia já abriu UM AgentRun lógico por subtarefa, atomicamente
+            # antes de RUNNING. O CLI assume cada linha sem colapsar irmãs
+            # paralelas no mesmo id. Task legada sem cadeia conserva run avulso.
+            started_at = datetime.now(timezone.utc).isoformat()
+            agent_run_ids = self.repo.begin_agent_runs(
+                task.id,
+                role=role,
+                agent=agent_id,
+                model=model,
+                command_json=dumps([]),
+                cwd=str(self.config.project_path),
+                started_at=started_at,
+            )
+            if not agent_run_ids:
+                agent_run_ids = [
+                    self.repo.add_agent_run(
+                        task_id=task.id,
+                        role=role,
+                        agent=agent_id,
+                        model=model,
+                        command_json=dumps([]),
+                        cwd=str(self.config.project_path),
+                        started_at=started_at,
+                        status="running",
+                    )
+                ]
             result = await adapter.run(request)
             result = await self._maybe_repair_and_retry(
                 adapter, request, result, task=task, role=role, agent_id=agent_id
             )
             result = self._enrich_changed_files(result, task)
             last_result = result
-            self.repo.add_agent_run(
-                task_id=task.id,
-                role=role,
-                agent=agent_id,
-                model=model,
-                command_json=dumps(result.command),
-                cwd=result.cwd,
-                started_at=result.started_at,
-                finished_at=result.finished_at,
-                exit_code=result.exit_code,
-                timed_out=1 if result.timed_out else 0,
-                stdout=result.stdout[-20000:],
-                stderr=result.stderr[-20000:],
-                status=result.status,
-                changed_files_json=dumps(result.changed_files),
-            )
+            for agent_run_id in agent_run_ids:
+                self.repo.finish_agent_run(
+                    agent_run_id,
+                    command_json=dumps(result.command),
+                    cwd=result.cwd,
+                    started_at=result.started_at,
+                    finished_at=result.finished_at,
+                    exit_code=result.exit_code,
+                    timed_out=1 if result.timed_out else 0,
+                    stdout=result.stdout[-20000:],
+                    stderr=result.stderr[-20000:],
+                    status=result.status,
+                    changed_files_json=dumps(result.changed_files),
+                )
             out_path = art_dir / f"{role}-{agent_id}.txt"
             out_path.write_text(
                 result.stdout + "\n" + result.stderr, encoding="utf-8"
@@ -4935,8 +5034,13 @@ def build_service(
     fake_agents: bool = False,
     manager_provider: str | None = None,
     verbose: bool = True,
+    background_submit: Callable[[str, str], None] | None = None,
 ) -> TaskService:
     config = load_config(
         project_path, fake_agents=fake_agents, manager_provider=manager_provider
     )
-    return TaskService(config, verbose=verbose)
+    return TaskService(
+        config,
+        verbose=verbose,
+        background_submit=background_submit,
+    )

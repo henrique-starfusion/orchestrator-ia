@@ -1,0 +1,17 @@
+{
+  "name": "@starfusion/orchestrator-protocol",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "generate": "node scripts/generate.mjs",
+    "check:generated": "node scripts/generate.mjs --check",
+    "test": "npm run check:generated && tsc --noEmit && tsc --outDir node_modules/.cache/protocol-tests --noEmit false --rootDir . && node scripts/run-tests.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "26.2.0",
+    "ajv": "8.20.0",
+    "json-schema-to-typescript": "15.0.4",
+    "typescript": "7.0.2"
+  }
+}

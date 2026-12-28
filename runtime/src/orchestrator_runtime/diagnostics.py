@@ -22,6 +22,20 @@ _FINGERPRINT_FILES = (
     "memory/learnings.py",
     # 0.4.79 — política de execução em dois eixos (teto duro + ocioso)
     "execution/timeouts.py",
+    # 0.4.86 — contrato público e handshake versionado
+    "protocol/version.py",
+    "protocol/models.py",
+    "protocol/registry.py",
+    # 0.4.87 - event stream identity, sequence, and persistence
+    "events.py",
+    "memory/database.py",
+    "tasks/repository.py",
+    # 0.4.88 - cadeia de subtarefas por estágio do laço
+    "planning/chain.py",
+    # 0.4.89 - daemon HTTP/WebSocket multi-workspace
+    "server/host.py",
+    "server/app.py",
+    "server/runner.py",
 )
 
 # Capabilities estáveis para o cliente IDE checar sem depender só de VERSION.
@@ -143,6 +157,25 @@ FEATURES: tuple[str, ...] = (
     "agent_timeout_two_axis",
     # 0.4.79 — jitter no backoff do retry de lançamento (quebra a sincronia)
     "launch_retry_jitter",
+    # 0.4.86 — Pydantic -> JSON Schema -> TypeScript
+    "canonical_generated_protocol",
+    "protocol_handshake_version",
+    "engine_session_message_persistence",
+    # 0.4.87 - recoverable event stream and durable Run
+    "workspace_event_sequence",
+    "idempotent_event_ids",
+    "durable_run_entity",
+    "terminal_heartbeat_pruning",
+    # 0.4.88 - estágio do laço como subtarefa encadeada (Issue #18)
+    "loop_stage_subtask_chain",
+    "subtask_retry_creates_new_row",
+    "subtask_single_agent_run",
+    "no_running_subtask_at_terminal",
+    # 0.4.89 - Engine Server multi-workspace (Issue #22)
+    "engine_server_http_websocket",
+    "engine_server_multi_workspace",
+    "engine_server_workspace_tokens",
+    "engine_server_global_task_ceiling",
 )
 
 

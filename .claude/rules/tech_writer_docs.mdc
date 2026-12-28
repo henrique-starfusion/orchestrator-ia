@@ -1,0 +1,29 @@
+---
+description: Onde cada documento vive neste repositório e o que checar antes de concluir — pasta docs do produto, legacy e archive deprecados, links relativos válidos, ausência de segredo e não duplicar documento longo dentro de agente ou rule
+globs: []
+alwaysApply: false
+---
+
+# Onde escrever, e o que checar
+
+- **Documentação do produto vai em `docs/`** — é a fonte da verdade, e a Wiki é
+  derivada dela (`docs/documentation-policy.md:5-14`). Regras de escrita e o
+  registro documental obrigatório da tarefa: `documentation_standards.mdc`.
+- **`docs/legacy/` é material deprecado**, não usar no fluxo atual
+  (`docs/repo-layout.md:50`); `docs/archive/prompts/` e
+  `docs/archive/superpowers/` não são executáveis (`docs/repo-layout.md:62-65`).
+  Nunca cite os três como referência corrente.
+- **Documento voltado ao agente instalado vai no template**, não em `docs/`:
+  `package/template/.orchestrator/` é o canônico versionado e
+  `<projeto>/.orchestrator/` é instalação gerada, ignorada pelo git
+  (`docs/repo-layout.md:30-38` e `:54-60`). Detalhes em `template_and_fleet.mdc`.
+- **Cheque todo link relativo** abrindo o alvo. Link para arquivo inexistente
+  reprova a revisão — e a documentação já cita arquivos que sumiram da árvore de
+  trabalho (ver o aviso em `documentation_standards.mdc`).
+- **Nenhum segredo** em doc ou exemplo: o token do engine server em
+  `.orchestrator/runtime/engine-server.json` é efêmero e por workspace
+  (`CHANGELOG.md:17-21`), nunca vai para texto versionado.
+- **Não duplique documento longo** dentro de agente, rule ou skill. As rules são
+  injetadas como caminho + descrição — o corpo é lido sob demanda
+  (`runtime/src/orchestrator_runtime/rules/discovery.py:9-10`), então duplicar
+  cria duas verdades e nenhuma economia.

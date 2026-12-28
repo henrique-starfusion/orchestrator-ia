@@ -54,6 +54,7 @@ Exposição usada nas tabelas:
 | Timeout em dois eixos | Separa teto duro (`run_timeout`) de silêncio sem progresso (`idle_timeout`) e reserva orçamento do veredito | `agent_timeout_by_role`, `agent_no_output_timeout_s` | Configuração | `AgentTimeoutPolicy`, `minimum_task_budget_s`, `resolve_agent_timeout_policy` em `runtime/src/orchestrator_runtime/execution/timeouts.py` |
 | Retry de lançamento com jitter | Reexecuta processo que não nasceu sem sincronizar todos os agentes na mesma espera e sem ultrapassar o orçamento | automático após falha `launch` | Interna | `TaskService._launch_backoff_s` e `_retry_launch_failure` em `runtime/src/orchestrator_runtime/tasks/service.py:3751-3875` |
 | Fan-out em worktrees e merge por patch | Decompõe uma entrega em subtarefas isoladas, coleta patches e os aplica de forma controlada | `allow_parallel_workspace_writes` + `max_parallel_subtasks >= 2` | Configuração | `TaskService._fanout_enabled`, `_decompose` e fluxo de fan-out; `runtime/src/orchestrator_runtime/execution/worktrees.py` |
+| Cadeia de subtarefas por estágio do laço | Decomposição vertical: cada estágio do roteiro vira subtarefa própria — e cada ETAPA declarada pelo laço vira uma linha dentro do estágio que a cumpre —, com ordem, dependência, tentativa, relógio e `AgentRun` exclusivo ligado antes de `RUNNING`, inclusive nos estágios internos; retentativa cria linha nova e a task não fecha com estágio em `RUNNING` | automática por task; `orchestrator task status <id>` mostra a cadeia | Pública | `chain_stages` em `runtime/src/orchestrator_runtime/planning/chain.py`; `SubtaskState` e `STAGE_BY_TASK_STATE` em `tasks/state_machine.py`; `create_chain`/`advance_chain`/`begin_agent_runs`/`close_chain` em `tasks/repository.py` |
 | Redação de valores de segredo | Evita persistir valores de atribuições reconhecidas sem apagar a linha inteira que o runtime ainda precisa interpretar | automática na saída de agente | Interna | `redact` em `runtime/src/orchestrator_runtime/agents/process.py:89-134` |
 
 ## Integração com agentes
@@ -82,6 +83,16 @@ Exposição usada nas tabelas:
 | Configuração do Cursor | Mescla o servidor MCP em `.cursor/mcp.json` e instala/verifica a regra do front controller | `orchestrator cursor configure\|verify\|print-config` | Pública | comandos em `runtime/src/orchestrator_runtime/cli.py:493-593`; `mcp/cursor_config.py` |
 | Proteção contra processo MCP stale | Compara fingerprint carregado com o disco e recusa/avisa quando o processo longo não executa o código atual | `orchestrator_health`; `orchestrator version --json`; `mcp doctor` | Pública | `code_fingerprint` em `runtime/src/orchestrator_runtime/diagnostics.py:149-190`; `orchestrator_health` em `mcp/server.py:56-67` |
 
+## Engine Server
+
+| Funcionalidade | O que resolve | Comando ou ponto de entrada | Exposição | Evidência no código |
+|---|---|---|---|---|
+| Daemon multi-workspace | Um único processo hospeda um `TaskService` e um SQLite independente por workspace | `orchestrator server --workspace <path> --port <n>` | Pública | `EngineHost.register_workspace` em `runtime/src/orchestrator_runtime/server/host.py` |
+| HTTP + WebSocket em loopback | Requests/queries e stream recuperável sem acoplar o Client ao transporte local futuro | `/v1/*` em `127.0.0.1`; WebSocket `/v1/events` | Pública autenticada | `create_app` em `server/app.py`; `serve` em `server/runner.py` |
+| Token com escopo por workspace | Impede token de um projeto de listar/comandar tasks de outro | `Authorization` + `X-Orchestrator-Workspace` | Interna ao Client | `EngineHost.authenticate`; arquivos `engine-server.json` com ACL restrita |
+| Cota local + teto global | Impede vizinho barulhento e limita processos somados no daemon | `max_parallel_tasks`; `engine_server_global_max_parallel_tasks` | Configuração | scheduler round-robin em `EngineHost._dispatch_loop` |
+| Isolamento e ciclo de vida | Exceção fica no workspace; daemon não morre por disconnect e não encerra com trabalho ativo | timeout ocioso; `/v1/shutdown` | Pública autenticada | `EngineHost.invoke`, `_run_job`, `idle_shutdown_due`, `request_shutdown` |
+
 ## Memória e aprendizado
 
 | Funcionalidade | O que resolve | Comando ou ponto de entrada | Exposição | Evidência no código |
@@ -97,8 +108,9 @@ Exposição usada nas tabelas:
 
 | Funcionalidade | O que resolve | Comando ou ponto de entrada | Exposição | Evidência no código |
 |---|---|---|---|---|
-| Eventos estruturados | Nomeia mudanças de estado, agentes, testes, validação, documentação, memória, fila e término sem poluir stdout do MCP stdio | stderr e tabela `task_events` | Interna, consumida pelas superfícies públicas | `EventType`, `RuntimeEvent`, `EventBus.emit` em `runtime/src/orchestrator_runtime/events.py:13-82`; `TaskRepository.add_event` |
-| Acompanhamento incremental padrão | Transmite eventos novos com cursor, termina no estado terminal e evita loops de shell inventados | `orchestrator task watch <id>` | Pública | `task_watch` em `runtime/src/orchestrator_runtime/cli.py:349-438`; `TaskService.follow_events:996-1023` |
+| Eventos estruturados | Nomeia mudanças e persiste identidade idempotente, Run/workspace e sequence por workspace | stderr e tabela `task_events` | Interna, consumida pelas superfícies públicas | `RuntimeEvent`; `TaskRepository.add_event`/`subscribe` |
+| Acompanhamento incremental padrão | Transmite exatamente eventos posteriores a `since_sequence`, termina no estado terminal e evita loops de shell inventados | `orchestrator task watch <id>`; `orchestrator_events` | Pública | `TaskService.follow_events`/`subscribe`; `OrchestratorMcpTools.events` |
+| Poda terminal de heartbeat | Compacta `agent_progress`/`loop_progress`, mantendo contagem e maior intervalo sem remover eventos de Timeline | automática na transição terminal | Interna | `TaskRepository.prune_terminal_heartbeats` |
 | Heartbeat de agente e de loop | Mostra vida durante CLI ativo e também entre agentes, com fase, idade do sinal e PID | `task status --text`; `orchestrator_status` | Pública | `EventType.AGENT_PROGRESS`/`LOOP_PROGRESS` em `events.py:21-27`; `TaskService.status:957-994`; `_loop_heartbeat`/`_register_heartbeat` |
 | Ledger de degradações | Consolida perda de independência, auth, serviço, launch, premissa, plano cru e desvio de escopo num formato único | campo `degradations` em status/result | Pública | `TaskService.degradations` em `runtime/src/orchestrator_runtime/tasks/service.py:1077-1202` |
 | Logs e artefatos da task | Permite auditar eventos e arquivos produzidos por uma execução específica | `orchestrator task logs`; `task artifacts` | Pública | comandos em `runtime/src/orchestrator_runtime/cli.py:340-447`; `TaskService.logs` e `TaskService.artifacts` |

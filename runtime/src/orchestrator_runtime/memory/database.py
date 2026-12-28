@@ -14,6 +14,7 @@ from sqlalchemy import (
     MetaData,
     String,
     Text,
+    UniqueConstraint,
     create_engine,
     event,
     select,
@@ -58,9 +59,23 @@ class TaskRow(Base):
 
 class TaskEventRow(Base):
     __tablename__ = "task_events"
+    __table_args__ = (
+        UniqueConstraint("event_id", name="uq_task_events_event_id"),
+        UniqueConstraint(
+            "workspace_id",
+            "sequence",
+            name="uq_task_events_workspace_sequence",
+        ),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    task_id = Column(String(32), index=True, nullable=False)
+    event_id = Column(String(64), nullable=False)
+    sequence = Column(Integer, nullable=False)
+    workspace_id = Column(Text, index=True, nullable=False)
+    session_id = Column(String(32), index=True, nullable=True)
+    run_id = Column(String(32), index=True, nullable=True)
+    task_id = Column(String(32), index=True, nullable=True)
+    agent_run_id = Column(String(64), index=True, nullable=True)
     timestamp = Column(String(64), nullable=False)
     type = Column(String(64), nullable=False)
     role = Column(String(64), nullable=True)
@@ -80,6 +95,14 @@ class TaskIterationRow(Base):
 
 
 class SubtaskRow(Base):
+    """Estágio do laço como subtarefa encadeada (0.4.88, Issue #18).
+
+    As colunas de cadeia entram NULLABLE de propósito: o runtime em execução
+    carrega o modelo antigo em memória e continua inserindo sem elas até o
+    processo reiniciar. Linha sem `stage` é subtarefa de fan-out (0.4.61), que
+    não pertence a cadeia nenhuma.
+    """
+
     __tablename__ = "subtasks"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -88,6 +111,14 @@ class SubtaskRow(Base):
     description = Column(Text, nullable=False)
     status = Column(String(64), default="pending")
     payload_json = Column(Text, default="{}")
+    stage = Column(String(64), index=True, nullable=True)
+    position = Column(Integer, nullable=True)
+    depends_on = Column(Integer, nullable=True)
+    attempt = Column(Integer, nullable=True)
+    replaces_id = Column(Integer, nullable=True)
+    started_at = Column(String(64), nullable=True)
+    finished_at = Column(String(64), nullable=True)
+    agent_run_id = Column(Integer, nullable=True)
 
 
 class AgentRunRow(Base):
@@ -206,6 +237,48 @@ class MemoryRow(Base):
     content = Column(Text, nullable=False)
     meta_json = Column(Text, default="{}")
     created_at = Column(DateTime(timezone=True), default=_utcnow)
+
+
+class SessionRow(Base):
+    """Persisted Engine conversation session (protocol 1.0)."""
+
+    __tablename__ = "sessions"
+
+    id = Column(String(32), primary_key=True)
+    workspace_id = Column(String(64), index=True, nullable=False)
+    title = Column(Text, default="")
+    created_at = Column(String(64), nullable=False)
+    updated_at = Column(String(64), nullable=False)
+    meta_json = Column(Text, default="{}")
+
+
+class RunRow(Base):
+    """Durable execution grouping used by Run Manager and Timeline."""
+
+    __tablename__ = "runs"
+
+    id = Column(String(32), primary_key=True)
+    workspace_id = Column(Text, index=True, nullable=False)
+    session_id = Column(String(32), index=True, nullable=True)
+    task_ids_json = Column(Text, default="[]")
+    status = Column(String(64), nullable=False)
+    created_at = Column(String(64), nullable=False)
+    started_at = Column(String(64), nullable=True)
+    finished_at = Column(String(64), nullable=True)
+    meta_json = Column(Text, default="{}")
+
+
+class MessageRow(Base):
+    """Persisted message ordered by creation within a protocol session."""
+
+    __tablename__ = "messages"
+
+    id = Column(String(32), primary_key=True)
+    session_id = Column(String(32), index=True, nullable=False)
+    role = Column(String(64), nullable=False)
+    content = Column(Text, nullable=False)
+    created_at = Column(String(64), nullable=False)
+    meta_json = Column(Text, default="{}")
 
 
 class AgentPerformanceRow(Base):

@@ -35,6 +35,8 @@
   "allow_parallel_workspace_writes": false,
   "max_parallel_subtasks": 4,
   "max_parallel_tasks": 3,
+  "engine_server_global_max_parallel_tasks": 4,
+  "engine_server_idle_timeout_seconds": 1800,
   "documentation_policy": {
     "required_before_completion": true,
     "message": "Ao final de cada tarefa, revisar e atualizar a documentacao afetada antes da conclusao."
