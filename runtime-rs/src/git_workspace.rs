@@ -173,20 +173,41 @@ impl Snapshot {
             .filter(|(path, code)| self.status.get(path) != Some(code))
             .map(|(path, _)| path)
             .collect();
-        files.extend(
-            self.hashes
+        let candidates: Vec<_> = self
+            .hashes
+            .iter()
+            .filter(|(path, _)| !files.contains(*path))
+            .collect();
+        let changed = |entries: &[(&String, &String)]| {
+            entries
                 .iter()
-                .filter(|(path, old)| content_hash(&self.root.join(path)) != **old)
-                .map(|(path, _)| path.clone()),
-        );
+                .filter_map(|&(path, old)| {
+                    (content_hash(&self.root.join(path)) != *old).then_some(path.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        if candidates.len() < 16 {
+            files.extend(changed(&candidates));
+        } else {
+            std::thread::scope(|scope| {
+                let changed = &changed;
+                let workers: Vec<_> = candidates
+                    .chunks(candidates.len().div_ceil(4))
+                    .map(|entries| scope.spawn(move || changed(entries)))
+                    .collect();
+                for worker in workers {
+                    files.extend(worker.join().unwrap());
+                }
+            });
+        }
         let mut warning = None;
         match self.committed() {
-            Ok(paths) => files.extend(paths.into_iter().filter(|path| {
-                // Já estava sujo e só foi commitado: o conteúdo não é desta task.
-                self.hashes
-                    .get(path)
-                    .is_none_or(|old| content_hash(&self.root.join(path)) != *old)
-            })),
+            // Arquivos sujos no baseline já foram comparados acima.
+            Ok(paths) => files.extend(
+                paths
+                    .into_iter()
+                    .filter(|path| !self.hashes.contains_key(path)),
+            ),
             Err(message) => warning = Some(message.to_owned()),
         }
         (files, warning)

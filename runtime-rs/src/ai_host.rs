@@ -392,7 +392,7 @@ fn parse(mut response: Value) -> std::result::Result<Reply, CallError> {
             response["status"]
         )));
     }
-    let Value::Array(items) = response["output"].take() else {
+    let Some(Value::Array(items)) = response.get_mut("output").map(Value::take) else {
         return Err(contract("sem `output`"));
     };
     let mut calls = vec![];

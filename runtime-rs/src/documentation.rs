@@ -76,20 +76,29 @@ fn broken_links(project: &Path, file: &str) -> Vec<String> {
 fn without_code(text: &str) -> String {
     static INLINE: LazyLock<Regex> = LazyLock::new(|| regex(r"``[^\n]+?``|`[^`\n]+`"));
     let mut out = String::with_capacity(text.len());
-    let mut fence: Option<&str> = None;
+    let mut fence = None;
     for line in text.lines() {
         let start = line.trim_start();
+        let marker = start
+            .as_bytes()
+            .first()
+            .copied()
+            .filter(|c| matches!(c, b'`' | b'~'));
+        let count = marker.map_or(0, |marker| {
+            start.bytes().take_while(|&byte| byte == marker).count()
+        });
         match fence {
-            Some(mark) if start.starts_with(mark) => fence = None,
-            Some(_) => {}
-            None => match ["```", "~~~"].into_iter().find(|m| start.starts_with(m)) {
-                Some(mark) => fence = Some(mark),
-                None => {
-                    // Sobra algo no lugar: em [`nome`](alvo) o código é o texto do link.
-                    out.push_str(&INLINE.replace_all(line, "x"));
-                    out.push('\n');
+            Some((opening, width)) => {
+                if marker == Some(opening) && count >= width && start[count..].trim().is_empty() {
+                    fence = None;
                 }
-            },
+            }
+            None if count >= 3 => fence = marker.map(|marker| (marker, count)),
+            None => {
+                // Sobra algo no lugar: em [`nome`](alvo) o código é o texto do link.
+                out.push_str(&INLINE.replace_all(line, "x"));
+                out.push('\n');
+            }
         }
     }
     out

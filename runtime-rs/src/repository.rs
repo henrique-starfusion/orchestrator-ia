@@ -183,10 +183,16 @@ impl Repository {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Grava a task. Se o banco já a tem como terminal, o objeto em memória está
-    /// velho e assume o estado do banco em vez de ressuscitá-la (bug-022).
+    /// Grava os dados da tarefa. Para uma tarefa existente, só uma transição muda seu estado.
     pub fn save(&mut self, task: &mut TaskRecord) -> Result<()> {
         let tx = self.write()?;
+        if let Some(stored) = get_task(&tx, &task.id)? {
+            if stored.status.is_terminal() && task.status != stored.status {
+                task.cancel_requested |= !task.status.is_terminal();
+                task.error = stored.error;
+            }
+            task.status = stored.status;
+        }
         save_task(&tx, task)?;
         Ok(tx.commit()?)
     }
@@ -428,12 +434,44 @@ impl Repository {
     }
 
     pub fn list_events(&self, task_id: &str) -> Result<Vec<StoredEvent>> {
-        let mut stmt = self.conn.prepare(
+        self.select_events("WHERE task_id = ?1 ORDER BY sequence", [task_id])
+    }
+
+    pub(crate) fn event_page(
+        &self,
+        task_id: &str,
+        since: i64,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        self.select_events(
+            "WHERE task_id = ?1 AND sequence > ?2 ORDER BY sequence LIMIT ?3",
+            params![task_id, since, i64::try_from(limit).unwrap_or(i64::MAX)],
+        )
+    }
+
+    /// Seleciona os eventos usados pelo status em uma única leitura do banco.
+    pub(crate) fn status_events(&self, task_id: &str) -> Result<Vec<StoredEvent>> {
+        self.select_events(
+            "WHERE event_id IN ( \
+                 SELECT event_id FROM (SELECT event_id FROM task_events \
+                     WHERE task_id = ?1 ORDER BY sequence DESC LIMIT 1) \
+                 UNION ALL \
+                 SELECT event_id FROM (SELECT event_id FROM task_events WHERE task_id = ?1 \
+                     AND type IN ('agent_started', 'agent_completed') ORDER BY sequence DESC LIMIT 1) \
+                 UNION ALL \
+                 SELECT event_id FROM (SELECT event_id FROM task_events WHERE task_id = ?1 \
+                     AND type <> 'loop_progress' ORDER BY sequence DESC LIMIT 12) \
+             ) ORDER BY sequence",
+            [task_id],
+        )
+    }
+
+    fn select_events(&self, tail: &str, args: impl rusqlite::Params) -> Result<Vec<StoredEvent>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT event_id, sequence, workspace_id, session_id, run_id, task_id, agent_run_id, \
-             timestamp, type, role, agent, data_json FROM task_events \
-             WHERE task_id = ?1 ORDER BY sequence",
-        )?;
-        let rows = stmt.query_map([task_id], |r| {
+             timestamp, type, role, agent, data_json FROM task_events {tail}",
+        ))?;
+        let rows = stmt.query_map(args, |r| {
             Ok(StoredEvent {
                 id: r.get(0)?,
                 sequence: r.get(1)?,
@@ -584,7 +622,18 @@ fn ensure_free(tx: &Connection, task: &TaskRecord) -> Result<()> {
     for (id, status) in active {
         // Sem isto, uma queda de energia deixaria o projeto ocupado para sempre.
         if status != TaskState::WaitingForUser && is_stale(tx, &id)? {
-            cancel_task(tx, &id, "processo dono morreu; sem sinal de vida há 15 min")?;
+            let reason = "processo dono morreu; sem sinal de vida há 15 min";
+            if status.check_transition(TaskState::Cancelled).is_ok() {
+                cancel_task(tx, &id, reason)?;
+            } else {
+                let mut lost = get_task(tx, &id)?.ok_or_else(|| Error::TaskNotFound(id.clone()))?;
+                let note = TransitionNote {
+                    agent: Some("runtime"),
+                    error: Some(reason),
+                    ..TransitionNote::new(reason)
+                };
+                transition(tx, &mut lost, TaskState::Failed, note)?;
+            }
             continue;
         }
         return Err(Error::WorkspaceBusy {

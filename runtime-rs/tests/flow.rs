@@ -398,6 +398,43 @@ fn a_lost_plan_does_not_stop_the_work() {
 }
 
 #[test]
+fn a_non_object_planner_response_does_not_stop_the_work() {
+    let dir = project();
+    let (summary, _) = run(
+        dir.path(),
+        vec![
+            (200, json!([])),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(summary.task.analysis.unwrap()["plan_refined"], false);
+}
+
+#[test]
+fn a_cancelled_task_does_not_return_the_report_from_its_pause() {
+    let dir = project();
+    let ask = json!({"question": "Qual moeda?", "options": ["real", "dólar"]});
+    let (summary, _) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            report("needs_decision", "relato da pausa", ask),
+        ],
+    );
+    let id = &summary.task.id;
+    let mut repo = Repository::open(&database_path(dir.path())).unwrap();
+    let waiting = orchestrator_runtime::view::result(&repo, id).unwrap();
+    assert_eq!(waiting["report"], "relato da pausa");
+    repo.cancel(id, "desisti").unwrap();
+    let cancelled = orchestrator_runtime::view::result(&repo, id).unwrap();
+    assert_eq!(cancelled["status"], "CANCELLED");
+    assert!(cancelled.get("report").is_none(), "{cancelled}");
+}
+
+#[test]
 fn a_cancel_from_another_process_stops_the_agent() {
     let dir = project();
     let task = task(dir.path(), "Implemente o valor em valor.txt");

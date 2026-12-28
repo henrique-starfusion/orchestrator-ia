@@ -59,6 +59,22 @@ fn replaces_in_files_with_crlf_and_mixed_endings() {
     assert_eq!(p.bytes("a"), b"um\r\n2\n3\n");
 }
 
+#[test]
+fn search_preserves_order_and_reports_truncation() {
+    let mut p = Project::new("c.txt", "alvo\n".repeat(300).as_bytes());
+    fs::write(p.dir.path().join("b.txt"), "alvo\n".repeat(250)).unwrap();
+    fs::write(p.dir.path().join("a.txt"), "sem resultado\n").unwrap();
+    let found = p.call("search", json!({"pattern": "alvo"})).unwrap();
+    let expected: String = [("b.txt", 250), ("c.txt", 250)]
+        .into_iter()
+        .flat_map(|(file, count)| (1..=count).map(move |line| format!("{file}:{line}: alvo\n")))
+        .collect();
+    assert_eq!(
+        found,
+        format!("{expected}[há mais resultados; restrinja o caminho ou o padrão]\n")
+    );
+}
+
 /// Fonte antigo em Windows-1252.
 #[test]
 fn legacy_encoding_is_found_but_never_damaged() {
@@ -88,6 +104,26 @@ fn only_real_links_can_fail_the_documentation_review() {
     assert_eq!(review("[ok](b%20(1).md)"), "passed");
     assert_eq!(review("```\ncódigo\n```\n[ruim](sumiu.md)"), "failed");
     assert_eq!(review("[`nome`](sumiu.md)"), "failed");
+}
+
+#[test]
+fn a_shorter_fence_cannot_close_a_code_block() {
+    let fenced = "````md\n```\n[exemplo](sumiu.md)\n```\n````\n";
+    let p = Project::new("a.md", fenced.as_bytes());
+    let files = BTreeSet::from(["a.md".to_owned()]);
+    assert_eq!(
+        documentation::review(p.dir.path(), &files).validation,
+        "passed"
+    );
+    fs::write(
+        p.dir.path().join("a.md"),
+        format!("{fenced}[ruim](sumiu.md)\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        documentation::review(p.dir.path(), &files).validation,
+        "failed"
+    );
 }
 
 #[test]

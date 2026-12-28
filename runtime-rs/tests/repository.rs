@@ -6,6 +6,63 @@ use orchestrator_runtime::{
 };
 use rusqlite::Connection;
 
+#[test]
+fn status_and_event_pages_keep_progress_and_heartbeat_semantics() {
+    use orchestrator_runtime::{repository::Event, view};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = Repository::open(&dir.path().join("o.db")).unwrap();
+    let task = TaskRecord::new("acompanhar", "/p");
+    repo.create(&task).unwrap();
+    let mut started = Event::new("agent_started", json!({"model": "codex/default"}));
+    started.role = Some("executor".into());
+    repo.add_event(&task.id, &started).unwrap();
+    for index in 0..15 {
+        repo.add_event(&task.id, &old_signal()).unwrap();
+        repo.add_event(
+            &task.id,
+            &Event::new(
+                "agent_progress",
+                json!({"tool": "read_file", "target": index.to_string()}),
+            ),
+        )
+        .unwrap();
+    }
+    // Data futura fixa: o sinal mais recente tem idade zero, sem depender do tempo de execução.
+    let mut latest = old_signal();
+    latest.timestamp = "2999-01-01T00:00:00+00:00".into();
+    repo.add_event(&task.id, &latest).unwrap();
+    let status = view::status(&repo, dir.path(), &task.id).unwrap();
+    assert_eq!(status["active_role"], "executor");
+    assert_eq!(status["active_model"], "codex/default");
+    assert_eq!(status["seconds_since_last_signal"], 0);
+    let progress = status["progress"].as_array().unwrap();
+    assert_eq!(
+        progress
+            .iter()
+            .map(|event| event["sequence"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        (9..=31).step_by(2).collect::<Vec<_>>()
+    );
+
+    let page = view::events(&repo, &task.id, 1, 3).unwrap();
+    assert_eq!(page["next_sequence"], 4);
+    assert_eq!(page["events"].as_array().unwrap().len(), 1);
+    assert_eq!(page["events"][0]["sequence"], 3);
+    for (since, limit, expected) in [(31, 1, 32), (40, 10, 40), (1, 0, 1)] {
+        let page = view::events(&repo, &task.id, since, limit).unwrap();
+        assert_eq!(page["next_sequence"], expected);
+        assert_eq!(page["events"], json!([]));
+    }
+
+    repo.add_event(&task.id, &Event::new("agent_completed", json!({})))
+        .unwrap();
+    let status = view::status(&repo, dir.path(), &task.id).unwrap();
+    assert!(status["active_role"].is_null());
+    assert_eq!(status["progress"][11]["type"], "agent_completed");
+}
+
 fn note() -> TransitionNote<'static> {
     TransitionNote::new("teste")
 }
@@ -40,6 +97,61 @@ fn concurrent_cancel_wins_and_leaves_no_ghost_event() {
     assert_eq!(
         first.require(&task.id).unwrap().status,
         TaskState::Cancelled
+    );
+}
+
+#[test]
+fn a_dead_consolidating_task_releases_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = Repository::open(&dir.path().join("o.db")).unwrap();
+    let mut lost = TaskRecord::new("tarefa órfã", "/p");
+    lost.status = TaskState::Consolidating;
+    repo.create(&lost).unwrap();
+    repo.add_event(&lost.id, &old_signal()).unwrap();
+
+    let mut next = TaskRecord::new("outra tarefa", "/p");
+    repo.admit(&mut next, note()).unwrap();
+    assert_eq!(next.status, TaskState::Analyzing);
+    assert_eq!(repo.require(&lost.id).unwrap().status, TaskState::Failed);
+}
+
+fn old_signal() -> orchestrator_runtime::repository::Event {
+    let mut event =
+        orchestrator_runtime::repository::Event::new("loop_progress", serde_json::json!({}));
+    event.timestamp = "2020-01-01T00:00:00+00:00".into();
+    event
+}
+
+#[test]
+fn admit_can_resume_a_task_with_a_dead_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("o.db");
+    let mut first = Repository::open(&path).unwrap();
+    let mut second = Repository::open(&path).unwrap();
+    let mut task = TaskRecord::new("tarefa órfã", "/p");
+    task.status = TaskState::Executing;
+    first.create(&task).unwrap();
+    first.add_event(&task.id, &old_signal()).unwrap();
+    second.admit(&mut task, note()).unwrap();
+    assert_eq!(task.status, TaskState::Analyzing);
+}
+
+#[test]
+fn a_stale_save_preserves_the_state_after_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("o.db");
+    let mut first = Repository::open(&path).unwrap();
+    let mut second = Repository::open(&path).unwrap();
+    let mut task = TaskRecord::new("tarefa em pausa", "/p");
+    task.status = TaskState::WaitingForUser;
+    first.create(&task).unwrap();
+    let mut stale = second.require(&task.id).unwrap();
+    first.admit(&mut task, note()).unwrap();
+    second.save(&mut stale).unwrap();
+    assert_eq!(stale.status, TaskState::Analyzing);
+    assert_eq!(
+        first.require(&task.id).unwrap().status,
+        TaskState::Analyzing
     );
 }
 

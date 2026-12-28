@@ -185,10 +185,12 @@ impl Flow<'_> {
             warnings: run.done.warnings,
         };
         // Quem pediu pode não ser quem executa: o resultado precisa estar no banco.
+        let mut meta = serde_json::to_value(&summary)?;
+        meta["task_status"] = summary.task.status.as_str().into();
         let result = Artifact {
             kind: RESULT_ARTIFACT.into(),
             path: String::new(),
-            meta: serde_json::to_value(&summary)?,
+            meta,
         };
         self.repo.add_artifact(&summary.task.id, &result)?;
         Ok(summary)

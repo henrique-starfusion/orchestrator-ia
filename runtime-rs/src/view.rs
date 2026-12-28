@@ -48,7 +48,7 @@ fn is_progress(event: &StoredEvent) -> bool {
 
 pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
     let task = repo.require(id)?;
-    let events = repo.list_events(id)?;
+    let events = repo.status_events(id)?;
     let terminal = task.status.is_terminal();
     let waiting = task.status == TaskState::WaitingForUser;
     let signal_age = events
@@ -103,16 +103,12 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
 
 pub fn events(repo: &Repository, id: &str, since: i64, limit: usize) -> Result<Value> {
     repo.require(id)?;
-    let all = repo.list_events(id)?;
-    let page: Vec<_> = all
-        .iter()
-        .filter(|e| e.sequence > since)
-        .take(limit)
-        .collect();
+    // O sinal de vida ocupa uma posição na página, mesmo quando fica fora da saída.
+    let page = repo.event_page(id, since, limit)?;
     Ok(json!({
         "task_id": id,
         "next_sequence": page.last().map_or(since, |e| e.sequence),
-        "events": page.iter().filter(|e| is_progress(e)).map(|e| compact(e)).collect::<Vec<_>>(),
+        "events": page.iter().filter(|e| is_progress(e)).map(compact).collect::<Vec<_>>(),
     }))
 }
 
@@ -120,7 +116,12 @@ pub fn result(repo: &Repository, id: &str) -> Result<Value> {
     let task = repo.require(id)?;
     let find = || -> Result<_> {
         let list = repo.list_artifacts(id)?;
-        Ok(list.into_iter().rfind(|a| a.kind == RESULT_ARTIFACT))
+        Ok(list.into_iter().rfind(|a| {
+            a.kind == RESULT_ARTIFACT
+                && a.meta
+                    .get("task_status")
+                    .is_none_or(|status| status == task.status.as_str())
+        }))
     };
     let mut found = find()?;
     // Quem executa grava o estado final e, logo depois, o resultado.
@@ -138,7 +139,9 @@ pub fn result(repo: &Repository, id: &str) -> Result<Value> {
     // Cancelada antes de terminar, ou executada pelo Python: não há resultado gravado.
     if let Some(last) = found {
         for (key, value) in last.meta.as_object().into_iter().flatten() {
-            out[key] = value.clone();
+            if key != "task_status" {
+                out[key] = value.clone();
+            }
         }
     }
     Ok(out)
