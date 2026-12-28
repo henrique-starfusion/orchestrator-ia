@@ -1,0 +1,42 @@
+use crate::state::TaskState;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Transição inválida: {from} -> {to}")]
+    InvalidTransition { from: TaskState, to: TaskState },
+    /// A task já terminou (cancelamento concorrente): o laço deve parar, não falhar.
+    #[error("task {id} já terminal ({status}); ignorado {ignored} ({reason})")]
+    AlreadyTerminal {
+        id: String,
+        status: TaskState,
+        ignored: TaskState,
+        reason: String,
+    },
+    #[error("Tarefa inexistente: {0}")]
+    TaskNotFound(String),
+    #[error("Critério vago ou curto demais: {0:?}")]
+    VagueCriterion(String),
+    #[error("{0}")]
+    Workspace(String),
+    #[error(
+        "O banco {0} foi criado por uma versão do runtime mais nova que a 0.4.85, \
+         ainda sem suporte aqui. Use o runtime Python."
+    )]
+    NewerSchema(String),
+    #[error("Configuração do ai-host: {0}")]
+    AiHostConfig(String),
+    #[error(transparent)]
+    AiHost(#[from] crate::ai_host::CallError),
+    #[error("O agente passou de {0} rodadas sem concluir.")]
+    TooManyRounds(usize),
+    #[error("O prazo de {0} s do agente terminou.")]
+    AgentDeadline(u64),
+    #[error("Banco de dados: {0}")]
+    Database(#[from] rusqlite::Error),
+    #[error("JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("E/S: {0}")]
+    Io(#[from] std::io::Error),
+}

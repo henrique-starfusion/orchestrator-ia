@@ -1,0 +1,54 @@
+//! Apoio a `parity/check.py`: expõe funções internas para comparar com o Python.
+
+use orchestrator_runtime::{
+    models::TaskRecord,
+    repository::{Repository, TransitionNote},
+    state::TaskState,
+    text,
+};
+use serde_json::{Value, json};
+use std::{env, io, path::Path};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = env::args().collect();
+    match args[1].as_str() {
+        "states" => {
+            let rows: Vec<Value> = TaskState::ALL
+                .iter()
+                .map(|from| {
+                    let to: Vec<_> = TaskState::ALL
+                        .iter()
+                        .filter(|to| from.check_transition(**to).is_ok())
+                        .collect();
+                    json!([from, to, from.is_terminal(), from.is_active()])
+                })
+                .collect();
+            println!("{}", Value::from(rows));
+        }
+        "text" => {
+            let input: Vec<String> = serde_json::from_reader(io::stdin())?;
+            let rows: Vec<_> = input
+                .iter()
+                .map(|t| (text::task_preview(t), text::repair_mojibake(t)))
+                .collect();
+            println!("{}", serde_json::to_string(&rows)?);
+        }
+        "write" => {
+            let mut repo = Repository::open(Path::new(&args[2]))?;
+            let mut task = TaskRecord::new("Criar função de ação", "/projeto");
+            task.plan = Some(json!({"etapas": ["a", "b"], "peso": 0.5, "vazio": {}}));
+            task.acceptance_criteria = serde_json::from_value(json!([
+                {"id": "AC-1", "description": "A suite de testes passa"}
+            ]))?;
+            repo.create(&task)?;
+            repo.transition(
+                &mut task,
+                TaskState::Analyzing,
+                TransitionNote::new("início"),
+            )?;
+            println!("{}", serde_json::to_string(&task)?);
+        }
+        other => return Err(format!("modo desconhecido: {other}").into()),
+    }
+    Ok(())
+}

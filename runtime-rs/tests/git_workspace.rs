@@ -1,0 +1,162 @@
+use orchestrator_runtime::git_workspace::Baseline;
+use std::{fs, path::Path, process::Command};
+use tempfile::TempDir;
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "user.name=Teste",
+            "-c",
+            "user.email=teste@example.com",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn repo_at(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    fs::write(dir.join("seed.txt"), "seed\n").unwrap();
+    commit(dir, "seed.txt");
+}
+
+fn commit(dir: &Path, path: &str) {
+    git(dir, &["add", path]);
+    git(dir, &["commit", "-q", "-m", path]);
+}
+
+fn repo() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    repo_at(dir.path());
+    dir
+}
+
+fn files(baseline: &Baseline) -> Vec<String> {
+    let changes = baseline.changes();
+    assert_eq!(changes.warnings, Vec::<String>::new());
+    changes.files.into_iter().collect()
+}
+
+#[test]
+fn committed_work_is_visible() {
+    let dir = repo();
+    let baseline = Baseline::capture(dir.path());
+    fs::write(dir.path().join("entrega.rs"), "a\n").unwrap();
+    commit(dir.path(), "entrega.rs");
+    assert_eq!(files(&baseline), ["entrega.rs"]);
+}
+
+#[test]
+fn committed_then_edited_appears_once() {
+    let dir = repo();
+    let baseline = Baseline::capture(dir.path());
+    fs::write(dir.path().join("entrega.rs"), "a\n").unwrap();
+    commit(dir.path(), "entrega.rs");
+    fs::write(dir.path().join("entrega.rs"), "b\n").unwrap();
+    assert_eq!(files(&baseline), ["entrega.rs"]);
+}
+
+#[test]
+fn uncommitted_work_is_visible() {
+    let dir = repo();
+    let baseline = Baseline::capture(dir.path());
+    fs::write(dir.path().join("novo.txt"), "x").unwrap();
+    fs::remove_file(dir.path().join("seed.txt")).unwrap();
+    assert_eq!(files(&baseline), ["novo.txt", "seed.txt"]);
+}
+
+#[test]
+fn previous_dirt_counts_only_when_edited_again() {
+    let dir = repo();
+    let seed = dir.path().join("seed.txt");
+    fs::write(&seed, "sujo antes\n").unwrap();
+    let baseline = Baseline::capture(dir.path());
+    assert!(files(&baseline).is_empty());
+    fs::write(&seed, "sujo pela task\n").unwrap();
+    assert_eq!(files(&baseline), ["seed.txt"]);
+    fs::write(&seed, "seed\n").unwrap();
+    assert_eq!(files(&baseline), ["seed.txt"]);
+}
+
+#[test]
+fn committing_previous_dirt_is_not_a_delivery() {
+    let dir = repo();
+    fs::write(dir.path().join("alheio.txt"), "de outro\n").unwrap();
+    let baseline = Baseline::capture(dir.path());
+    commit(dir.path(), "alheio.txt");
+    assert!(files(&baseline).is_empty());
+}
+
+#[test]
+fn repository_without_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    let baseline = Baseline::capture(dir.path());
+    assert!(baseline.is_available());
+    assert!(files(&baseline).is_empty());
+    fs::write(dir.path().join("primeiro.txt"), "x").unwrap();
+    commit(dir.path(), "primeiro.txt");
+    assert_eq!(files(&baseline), ["primeiro.txt"]);
+}
+
+#[test]
+fn rewritten_history_warns_and_keeps_uncommitted_work() {
+    let dir = repo();
+    fs::write(dir.path().join("b.txt"), "b").unwrap();
+    commit(dir.path(), "b.txt");
+    let baseline = Baseline::capture(dir.path());
+    git(dir.path(), &["commit", "-q", "--amend", "-m", "outro"]);
+    fs::write(dir.path().join("novo.txt"), "x").unwrap();
+    let changes = baseline.changes();
+    assert!(changes.files.iter().eq(["novo.txt"]));
+    assert_eq!(changes.warnings.len(), 1);
+}
+
+#[test]
+fn nested_repositories_follow_the_same_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = dir.path().join("api");
+    repo_at(&child);
+    let baseline = Baseline::capture(dir.path());
+    fs::write(child.join("main.go"), "x").unwrap();
+    commit(&child, "main.go");
+    fs::write(child.join("solto.go"), "x").unwrap();
+    assert_eq!(files(&baseline), ["api/main.go", "api/solto.go"]);
+}
+
+#[test]
+fn project_in_a_subfolder_of_the_repository() {
+    let dir = repo();
+    let project = dir.path().join("sub");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("a.txt"), "1").unwrap();
+    commit(dir.path(), "sub/a.txt");
+    fs::write(project.join("a.txt"), "2").unwrap();
+    let baseline = Baseline::capture(&project);
+    fs::write(project.join("a.txt"), "3").unwrap();
+    commit(dir.path(), "sub/a.txt");
+    assert_eq!(files(&baseline), ["sub/a.txt"]);
+}
+
+#[test]
+fn accented_names_and_renames() {
+    let dir = repo();
+    let baseline = Baseline::capture(dir.path());
+    fs::write(dir.path().join("ação nova.txt"), "x").unwrap();
+    git(dir.path(), &["mv", "seed.txt", "semente.txt"]);
+    assert_eq!(files(&baseline), ["ação nova.txt", "semente.txt"]);
+}
+
+#[test]
+fn outside_git() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!Baseline::capture(dir.path()).is_available());
+}
