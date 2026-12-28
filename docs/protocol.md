@@ -63,13 +63,13 @@ tipos TypeScript gerados.
 
 ## Versionamento e handshake
 
-O pacote/runtime está em 0.4.88. O protocolo tem versão independente `1.0.0`,
+O pacote/runtime está em 0.4.89. O protocolo tem versão independente `1.0.0`,
 definida em `protocol/version.py`. `OrchestratorMcpTools.handshake()` devolve:
 
 ```json
 {
   "protocol_version": "1.0.0",
-  "runtime_version": "0.4.88",
+  "runtime_version": "0.4.89",
   "code_fingerprint": "<fingerprint carregado>",
   "capabilities": ["events", "mcp", "messages", "runs", "sessions", "tasks"]
 }

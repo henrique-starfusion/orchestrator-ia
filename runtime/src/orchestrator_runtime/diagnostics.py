@@ -32,6 +32,10 @@ _FINGERPRINT_FILES = (
     "tasks/repository.py",
     # 0.4.88 - cadeia de subtarefas por estágio do laço
     "planning/chain.py",
+    # 0.4.89 - daemon HTTP/WebSocket multi-workspace
+    "server/host.py",
+    "server/app.py",
+    "server/runner.py",
 )
 
 # Capabilities estáveis para o cliente IDE checar sem depender só de VERSION.
@@ -167,6 +171,11 @@ FEATURES: tuple[str, ...] = (
     "subtask_retry_creates_new_row",
     "subtask_single_agent_run",
     "no_running_subtask_at_terminal",
+    # 0.4.89 - Engine Server multi-workspace (Issue #22)
+    "engine_server_http_websocket",
+    "engine_server_multi_workspace",
+    "engine_server_workspace_tokens",
+    "engine_server_global_task_ceiling",
 )
 
 

@@ -164,6 +164,7 @@ Pacote `orchestrator_runtime`: 42 módulos, cerca de 11.8 mil linhas.
 | `memory/` | Schema SQLite e learnings | `memory/database.py`, `memory/learnings.py` |
 | `execution/` | Lock de escrita, baseline git, worktrees, fan-out | `WriteLock:41`, `capture_baseline`, `create_worktree` |
 | `mcp/` | Servidor MCP e as tools | `create_fastmcp_server:39` |
+| `server/` | Host HTTP/WebSocket multi-workspace, autenticação, cotas e ciclo de vida | `EngineHost`, `create_app`, `serve` |
 | `skills/` e `rules/` | Descoberta de skills e regras do projeto para injetar no prompt | `_skill_dirs:54`, `select_rules` |
 | `callers.py` | Quem chamou muda eco, heartbeat e escolha de executor | `detect_caller:64`, `CallerProfile:40` |
 
@@ -179,10 +180,17 @@ mesma fronteira são permitidas; a terceira coluna limita consumidores externos
 | `engine.agents` | `agents/` | `engine.core` |
 | `engine.memory` | `memory/` (exceto `database.py`) | `engine.core` |
 | `engine.persistence` | `tasks/repository.py`, `memory/database.py` | `engine.core` |
-| `engine.server` | reservado para a fase que criará `server/` | ninguém interno |
+| `engine.server` | `server/` | ninguém interno |
 | `engine.cli` | `cli.py` | ninguém interno |
 | `engine.mcp` | `mcp/` | ninguém interno |
 | `engine.protocol` | `protocol/` | `engine.core`, `engine.persistence`, `engine.server`, `engine.cli`, `engine.mcp` |
+
+`engine.server` é hospedeiro: resolve `workspace_id` para um `TaskService`,
+autentica o token daquele workspace, aplica cota local e teto global e delega.
+Cada serviço abre seu próprio `.orchestrator/data/orchestrator.db`; não há banco
+global. O stream WebSocket chama o `subscribe` durável do serviço. Exceções são
+capturadas na fronteira do workspace e não encerram o dispatcher compartilhado.
+O adapter CLI carrega o pacote dinamicamente para preservar a regra de imports.
 
 O gate de CI é
 `runtime/tests/unit/test_0485_engine_internal_boundaries.py`. Ele usa `ast` para

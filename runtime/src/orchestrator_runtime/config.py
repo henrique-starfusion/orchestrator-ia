@@ -67,6 +67,10 @@ class RuntimeLimits(BaseModel):
     #
     # 1 restaura exatamente o comportamento da 0.4.73.
     max_parallel_tasks: int = 1
+    # 0.4.89 - o daemon preserva o teto por projeto acima e acrescenta um teto
+    # do processo inteiro. O timeout ocioso negativo desliga o auto-shutdown.
+    engine_server_global_max_parallel_tasks: int = 4
+    engine_server_idle_timeout_seconds: int = 1800
     caveman_enabled: bool = True
     skill_selection_enabled: bool = True
     skill_selection_max_skills: int = 5
@@ -338,6 +342,13 @@ def load_config(
         ),
         max_parallel_subtasks=int(policies.get("max_parallel_subtasks", 4)),
         max_parallel_tasks=max(1, int(policies.get("max_parallel_tasks", 1) or 1)),
+        engine_server_global_max_parallel_tasks=max(
+            1,
+            int(policies.get("engine_server_global_max_parallel_tasks", 4) or 4),
+        ),
+        engine_server_idle_timeout_seconds=int(
+            policies.get("engine_server_idle_timeout_seconds", 1800)
+        ),
         caveman_enabled=bool(
             (policies.get("token_economy") or {}).get("caveman_enabled", True)
         ),

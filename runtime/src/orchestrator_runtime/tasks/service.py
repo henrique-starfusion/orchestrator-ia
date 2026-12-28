@@ -196,6 +196,7 @@ class TaskService:
         config: RuntimeConfig,
         *,
         verbose: bool = True,
+        background_submit: Callable[[str, str], None] | None = None,
     ) -> None:
         self.config = config
         # 0.4.29 — quem chamou define o tratamento: superficie sem console (MCP,
@@ -280,6 +281,9 @@ class TaskService:
         self._repaired_agents: set[str] = set()
         # bug-098 — threads de dequeue/adoção iniciadas por ESTE processo.
         self._background_threads: list[threading.Thread] = []
+        # Engine Server injeta seu scheduler global. CLI/MCP mantem o caminho
+        # historico (thread local) porque o default continua None.
+        self._background_submit = background_submit
 
     def _ctx(self, task: "TaskRecord | str") -> TaskRunContext:
         """Contexto do run desta task, criado sob demanda (0.4.74).
@@ -1592,6 +1596,10 @@ class TaskService:
             self._start_background(atual.id, name="dequeue")
 
     def _start_background(self, task_id: str, *, name: str) -> None:
+        if self._background_submit is not None:
+            self._background_submit(task_id, name)
+            return
+
         def _bg() -> None:
             try:
                 asyncio.run(self.run_task(task_id))
@@ -1605,6 +1613,13 @@ class TaskService:
         # mas o CLI PRECISA esperá-la: quem sai do processo mata a thread junto.
         self._background_threads.append(thread)
         thread.start()
+
+    def set_background_submit(
+        self,
+        callback: Callable[[str, str], None] | None,
+    ) -> None:
+        """Troca apenas o hospedeiro de jobs internos; workflow nao muda."""
+        self._background_submit = callback
 
     def join_background(self, timeout_s: float | None = None) -> int:
         """Espera as tasks que ESTE processo tirou da fila. Devolve quantas.
@@ -5019,8 +5034,13 @@ def build_service(
     fake_agents: bool = False,
     manager_provider: str | None = None,
     verbose: bool = True,
+    background_submit: Callable[[str, str], None] | None = None,
 ) -> TaskService:
     config = load_config(
         project_path, fake_agents=fake_agents, manager_provider=manager_provider
     )
-    return TaskService(config, verbose=verbose)
+    return TaskService(
+        config,
+        verbose=verbose,
+        background_submit=background_submit,
+    )

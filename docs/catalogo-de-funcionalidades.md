@@ -83,6 +83,16 @@ Exposição usada nas tabelas:
 | Configuração do Cursor | Mescla o servidor MCP em `.cursor/mcp.json` e instala/verifica a regra do front controller | `orchestrator cursor configure\|verify\|print-config` | Pública | comandos em `runtime/src/orchestrator_runtime/cli.py:493-593`; `mcp/cursor_config.py` |
 | Proteção contra processo MCP stale | Compara fingerprint carregado com o disco e recusa/avisa quando o processo longo não executa o código atual | `orchestrator_health`; `orchestrator version --json`; `mcp doctor` | Pública | `code_fingerprint` em `runtime/src/orchestrator_runtime/diagnostics.py:149-190`; `orchestrator_health` em `mcp/server.py:56-67` |
 
+## Engine Server
+
+| Funcionalidade | O que resolve | Comando ou ponto de entrada | Exposição | Evidência no código |
+|---|---|---|---|---|
+| Daemon multi-workspace | Um único processo hospeda um `TaskService` e um SQLite independente por workspace | `orchestrator server --workspace <path> --port <n>` | Pública | `EngineHost.register_workspace` em `runtime/src/orchestrator_runtime/server/host.py` |
+| HTTP + WebSocket em loopback | Requests/queries e stream recuperável sem acoplar o Client ao transporte local futuro | `/v1/*` em `127.0.0.1`; WebSocket `/v1/events` | Pública autenticada | `create_app` em `server/app.py`; `serve` em `server/runner.py` |
+| Token com escopo por workspace | Impede token de um projeto de listar/comandar tasks de outro | `Authorization` + `X-Orchestrator-Workspace` | Interna ao Client | `EngineHost.authenticate`; arquivos `engine-server.json` com ACL restrita |
+| Cota local + teto global | Impede vizinho barulhento e limita processos somados no daemon | `max_parallel_tasks`; `engine_server_global_max_parallel_tasks` | Configuração | scheduler round-robin em `EngineHost._dispatch_loop` |
+| Isolamento e ciclo de vida | Exceção fica no workspace; daemon não morre por disconnect e não encerra com trabalho ativo | timeout ocioso; `/v1/shutdown` | Pública autenticada | `EngineHost.invoke`, `_run_job`, `idle_shutdown_due`, `request_shutdown` |
+
 ## Memória e aprendizado
 
 | Funcionalidade | O que resolve | Comando ou ponto de entrada | Exposição | Evidência no código |

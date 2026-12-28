@@ -12,6 +12,7 @@ A partir de **0.2.0**, a CLI tem duas camadas:
 |---|---|---|
 | Installer | `install`, `update`, `verify`, `repair`, `uninstall`, `status`, `route`, `dispatch`, `global-tools` | PowerShell |
 | Runtime | `run`, `task *` | Python (`orchestrator_runtime`) |
+| Engine Server | `server` | Python HTTP/WebSocket em loopback |
 | MCP / Cursor | `mcp serve\|status\|doctor`, `cursor configure\|verify\|print-config` | Python |
 
 ---
@@ -36,6 +37,25 @@ orchestrator update --cursor-mcp-scope user    # so global
 orchestrator update --discover                 # (pacote) achar projetos com .orchestrator
 orchestrator update --no-propagate             # (pacote) nao atualizar registrados
 ```
+
+---
+
+## Engine Server
+
+```bash
+orchestrator server --workspace D:\projetos\app --port 8766
+orchestrator server --workspace D:\projetos\a --workspace D:\projetos\b --port 8766
+```
+
+Um processo atende vários workspaces. Requests/queries usam HTTP e o stream
+durável usa WebSocket, sempre em `127.0.0.1`. Cada workspace recebe token
+efêmero próprio em `.orchestrator/runtime/engine-server.json`; o token é enviado
+como `Authorization: Bearer ...` junto de `X-Orchestrator-Workspace`.
+
+`--port 0` solicita porta efêmera. `--pipe` está reservado para o adapter futuro
+e não ativa named pipe nesta versão. O daemon fecha após o timeout ocioso
+configurado ou por shutdown explícito; nenhum disconnect de janela o encerra, e
+shutdown é recusado enquanto houver trabalho ativo.
 
 ---
 

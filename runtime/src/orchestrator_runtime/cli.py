@@ -207,6 +207,39 @@ def run_cmd(
     raise typer.Exit(0 if task.status.value == "COMPLETED" else 1)
 
 
+@app.command("server")
+def server_cmd(
+    workspace: Optional[list[Path]] = typer.Option(
+        None,
+        "--workspace",
+        help="Workspace inicial (repetivel); default: diretorio atual",
+    ),
+    port: Optional[int] = typer.Option(None, "--port", min=0, max=65535),
+    pipe: Optional[str] = typer.Option(
+        None,
+        "--pipe",
+        help="Reservado para adapter de named pipe futuro",
+    ),
+) -> None:
+    """Inicia o Engine Server HTTP/WebSocket multi-workspace."""
+    if pipe and port is not None:
+        raise typer.BadParameter("use --port ou --pipe, nunca ambos")
+    # Import dinamico mantem engine.cli fora da boundary engine.server; o
+    # subpacote server continua podendo importar engine.core, nunca o inverso.
+    from importlib import import_module
+
+    engine_server = import_module("orchestrator_runtime.server")
+    try:
+        engine_server.serve(
+            workspaces=list(workspace or [Path.cwd()]),
+            port=port,
+            pipe=pipe,
+        )
+    except ValueError as exc:
+        typer.echo(f"[ERRO] {exc}", err=True)
+        raise typer.Exit(2) from None
+
+
 @task_app.command("create")
 def task_create(
     prompt: str = typer.Option(..., "--prompt"),

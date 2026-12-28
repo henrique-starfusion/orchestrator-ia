@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+## 0.4.89 - 2026-08-12
+
+### Added
+
+- **Issue #22 / F4 do épico #13 — Engine Server multi-workspace.** Novo comando
+  `orchestrator server [--workspace <path>] [--port <n>|--pipe <name>]`, sem
+  substituir nem alterar `orchestrator run`
+- Host HTTP para requests/queries e WebSocket para eventos, ligado somente a
+  `127.0.0.1`; `--port 0` escolhe porta efêmera. Named pipe fica como adapter
+  reservado e falha de forma explícita até sua implementação futura
+- Registro em memória com um `TaskService` e um `TaskRepository`/SQLite por
+  workspace. Não existe banco global
+- Token efêmero diferente por workspace em
+  `.orchestrator/runtime/engine-server.json`, protegido com modo `0600` em POSIX
+  e ACL sem herança no Windows. Token de workspace A não autoriza B; shutdown
+  global usa credencial de controle separada
+- Scheduler round-robin com `max_parallel_tasks` por projeto e
+  `engine_server_global_max_parallel_tasks` para o processo inteiro. Exceção de
+  um workspace fica registrada nele e não encerra o dispatcher nem os demais
+- Streaming chama `TaskService.subscribe(workspace_id, since_sequence)` para
+  reproduzir o sufixo durável e depois entregar eventos novos na mesma conexão
+
+### Changed
+
+- `TaskService` aceita callback opcional para hospedar os jobs internos no
+  scheduler global. O default permanece `None`, mantendo as threads e o
+  comportamento existentes de CLI e MCP
+- Ciclo de vida do daemon é independente de janelas: desconectar cliente não o
+  encerra; auto-shutdown só ocorre após
+  `engine_server_idle_timeout_seconds` sem trabalho pendente/em execução, e o
+  comando explícito de shutdown recusa enquanto houver trabalho ativo
+- Fingerprint do runtime passa a cobrir `server/host.py`, `server/app.py` e
+  `server/runner.py`
+
+### Migration
+
+- `0.4.88-to-0.4.89.ps1` é declarativa: não abre nem migra banco. Os dois
+  limites novos têm defaults compatíveis quando ausentes
+
+### Tests
+
+- 15 regressões cobrem comando real (sem usar `--help`), preservação de
+  `orchestrator run` e `mcp serve`, token cruzado, ACL, banco por workspace,
+  teto global e cota local, crash isolado, replay+stream WebSocket, ociosidade e
+  subprocesso HTTP real em loopback com shutdown explícito
+
 ## 0.4.88 - 2026-08-12
 
 ### Added
