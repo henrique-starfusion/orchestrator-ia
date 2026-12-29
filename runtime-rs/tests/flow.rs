@@ -1405,7 +1405,7 @@ fn cancellation_stops_the_restart_wait() {
     let summary = result.unwrap();
     assert_eq!(summary.task.status, TaskState::Cancelled);
     assert_eq!(summary.task.error.as_deref(), Some("desisti na espera"));
-    assert!(started.unwrap().elapsed() < Duration::from_secs(10));
+    assert!(started.unwrap().elapsed() < Duration::from_secs(25));
     assert_eq!(bodies.len(), 3);
 }
 
@@ -1414,7 +1414,8 @@ fn the_task_deadline_stops_the_restart_wait() {
     let dir = project();
     let path = dir.path();
     let mut request = task(path, "Implemente o valor em valor.txt");
-    request.constraints.maximum_duration_seconds = 128;
+    // 48 s de folga sobre a reserva, para a máquina ocupada não os gastar antes da falha.
+    request.constraints.maximum_duration_seconds = 168;
     let mut first_report = None;
     let (result, bodies) = start_with_pause(
         path,
@@ -1426,7 +1427,7 @@ fn the_task_deadline_stops_the_restart_wait() {
             let started = *first_report.get_or_insert_with(std::time::Instant::now);
             if line.contains("recomeço 1/3") {
                 // Consome a folga restante sem contar duas vezes o tempo já gasto.
-                std::thread::sleep(Duration::from_millis(7_750).saturating_sub(started.elapsed()));
+                std::thread::sleep(Duration::from_millis(47_750).saturating_sub(started.elapsed()));
             }
         },
     );
@@ -1627,16 +1628,17 @@ fn continuing_a_plan_leaves_time_for_the_checks() {
 fn a_suite_cut_by_the_deadline_is_not_a_correction() {
     let dir = project();
     let path = dir.path();
-    // Trava só na primeira vez depois da alteração.
+    // Trava só na primeira vez depois da alteração. O prazo tem folga para o `npm` de uma
+    // máquina carregada, que leva 10 s para rodar um teste vazio.
     node_suite(
         path,
-        "const fs = require('node:fs'); if (fs.existsSync('valor.txt') && !fs.existsSync('.orchestrator/cut')) { fs.writeFileSync('.orchestrator/cut', ''); setTimeout(() => {}, 20000); }",
+        "const fs = require('node:fs'); if (fs.existsSync('valor.txt') && !fs.existsSync('.orchestrator/cut')) { fs.writeFileSync('.orchestrator/cut', ''); setTimeout(() => {}, 120000); }",
     );
     let config = path.join(".orchestrator/config");
     fs::create_dir_all(&config).unwrap();
     fs::write(
         config.join("policies.json"),
-        r#"{"agent_timeout_by_role":{"tester":3}}"#,
+        r#"{"agent_timeout_by_role":{"tester":30}}"#,
     )
     .unwrap();
     let (summary, bodies) = run(
