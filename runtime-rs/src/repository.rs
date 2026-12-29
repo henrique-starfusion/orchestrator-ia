@@ -115,6 +115,53 @@ pub struct Repository {
     conn: Connection,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhenBusy {
+    Queue,
+    Refuse,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Registration {
+    Ready,
+    Queued(QueuePlace),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuePlace {
+    pub position: usize,
+    pub front: Option<QueueBlocker>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueBlocker {
+    pub id: String,
+    pub status: TaskState,
+    pub reason: &'static str,
+}
+
+impl QueueBlocker {
+    fn refusal(self) -> Error {
+        let Self { id, status, reason } = self;
+        match reason {
+            "interrupted" | "paused" => Error::WorkspaceInterrupted { id, status },
+            "stopped" => Error::WorkspaceStopped { id, status },
+            _ => Error::WorkspaceBusy {
+                id,
+                status,
+                hint: if reason == "waiting_for_user" {
+                    ", responda a ela com `resume`"
+                } else {
+                    ""
+                },
+            },
+        }
+    }
+}
+
+const QUEUE_LEASE_SECONDS: i64 = 30;
+const QUEUE_LAUNCH_AT: &str = "queue_launch_at";
+
 impl Repository {
     /// Abre para escrita e cria as tabelas que faltarem.
     pub fn open(path: &Path) -> Result<Self> {
@@ -160,10 +207,7 @@ impl Repository {
 
     /// Fila FIFO do projeto.
     pub fn list_queued(&self, project_path: &str) -> Result<Vec<TaskRecord>> {
-        self.select_tasks(
-            "WHERE status = 'QUEUED' AND project_path = ?1 ORDER BY created_at",
-            params![project_path],
-        )
+        queued_tasks(&self.conn, project_path)
     }
 
     /// Todas as tasks em execução no projeto, a mais antiga primeiro.
@@ -213,33 +257,190 @@ impl Repository {
         Ok(())
     }
 
-    /// Grava uma task nova, para outro processo executar. Recusa se o projeto está ocupado.
-    pub fn register(&mut self, task: &TaskRecord) -> Result<()> {
+    /// Registra a chegada e, quando necessário, coloca a tarefa na fila na mesma transação.
+    pub fn register(&mut self, task: &TaskRecord, when_busy: WhenBusy) -> Result<Registration> {
         let tx = self.write()?;
-        let abandoned = ensure_free(&tx, task)?;
-        insert_new(&tx, task)?;
-        tx.commit()?;
-        for id in abandoned {
-            checkpoint::discard(Path::new(&task.project_path), &id);
+        let (occupant, abandoned) = occupancy(&tx, &task.project_path, &task.id)?;
+        let queued = queued_tasks(&tx, &task.project_path)?;
+        let front = occupant.or_else(|| queued.first().map(queued_blocker));
+        if when_busy == WhenBusy::Refuse
+            && let Some(front) = front
+        {
+            return Err(front.refusal());
         }
-        Ok(())
+        end_abandoned_tasks(&tx, &abandoned)?;
+        insert_new(&tx, task)?;
+        let registration = if let Some(front) = front {
+            let position = queued.len() + 1;
+            let marker = format!("queued_behind:{}|pos={position}", front.id);
+            let mut task = task.clone();
+            task.error = Some(marker);
+            let note = TransitionNote {
+                agent: Some("runtime"),
+                ..TransitionNote::new("workspace_busy")
+            };
+            transition(&tx, &mut task, TaskState::Queued, note)?;
+            let mut event = Event::new(
+                "task_queued",
+                json!({
+                    "to": TaskState::Queued,
+                    "summary": format!("QUEUED behind {} pos={position}", front.id),
+                    "blocked_by": front.id,
+                    "queue_position": position,
+                    "reason": "workspace_busy",
+                }),
+            );
+            event.agent = Some("runtime".into());
+            insert_event(&tx, &task.id, &event)?;
+            Registration::Queued(QueuePlace {
+                position,
+                front: Some(front),
+            })
+        } else {
+            Registration::Ready
+        };
+        tx.commit()?;
+        discard_abandoned(&task.project_path, &abandoned);
+        Ok(registration)
     }
 
-    /// Ocupa o projeto e leva a task a ANALYZING, criando-a se for nova. A conferência
-    /// e a ocupação são uma transação só, então duas execuções nunca entram juntas.
+    /// Ocupa o projeto e leva a tarefa a ANALYZING numa transação de escrita.
     pub fn admit(&mut self, task: &mut TaskRecord, note: TransitionNote<'_>) -> Result<()> {
         let tx = self.write()?;
-        let abandoned = ensure_free(&tx, task)?;
-        if get_task(&tx, &task.id)?.is_none() {
+        let current = get_task(&tx, &task.id)?;
+        if let Some(current) = &current
+            && current.status.is_terminal()
+        {
+            return Err(Error::AlreadyTerminal {
+                id: current.id.clone(),
+                status: current.status,
+                ignored: TaskState::Analyzing,
+                reason: note.reason.to_owned(),
+            });
+        }
+        let (occupant, abandoned) = occupancy(&tx, &task.project_path, &task.id)?;
+        if let Some(occupant) = occupant {
+            return Err(occupant.refusal());
+        }
+        if !current.as_ref().is_some_and(|t| t.status.is_active()) {
+            let ahead = tx.query_row(
+                "SELECT id FROM tasks WHERE project_path = ?1 AND status = 'QUEUED' AND id <> ?2 \
+                 AND ((created_at, rowid) < (SELECT created_at, rowid FROM tasks WHERE id = ?2) \
+                      OR NOT EXISTS (SELECT 1 FROM tasks WHERE id = ?2)) \
+                 ORDER BY created_at, rowid LIMIT 1",
+                params![task.project_path, task.id], |row| row.get::<_, String>(0),
+            ).optional()?;
+            if let Some(id) = ahead {
+                return Err(QueueBlocker {
+                    id,
+                    status: TaskState::Queued,
+                    reason: "queued",
+                }
+                .refusal());
+            }
+        }
+        end_abandoned_tasks(&tx, &abandoned)?;
+        if let Some(current) = current {
+            if current.status == TaskState::Queued {
+                task.error = None;
+                task.analysis = current.analysis;
+                if let Some(Value::Object(analysis)) = &mut task.analysis {
+                    analysis.remove(QUEUE_LAUNCH_AT);
+                }
+                tx.execute("UPDATE tasks SET error = NULL WHERE id = ?1", [&task.id])?;
+            }
+        } else {
             insert_new(&tx, task)?;
         }
         let next = transition(&tx, task, TaskState::Analyzing, note)?;
         tx.commit()?;
-        for id in abandoned {
-            checkpoint::discard(Path::new(&task.project_path), &id);
-        }
+        discard_abandoned(&task.project_path, &abandoned);
         *task = next;
         Ok(())
+    }
+
+    pub fn queue_place(&self, id: &str) -> Result<Option<QueuePlace>> {
+        let task = self.require(id)?;
+        if task.status != TaskState::Queued {
+            return Ok(None);
+        }
+        let queued = self.list_queued(&task.project_path)?;
+        let Some(index) = queued.iter().position(|other| other.id == id) else {
+            return Ok(None);
+        };
+        let (occupant, _) = occupancy(&self.conn, &task.project_path, id)?;
+        Ok(Some(QueuePlace {
+            position: index + 1,
+            front: occupant.or_else(|| (index > 0).then(|| queued_blocker(&queued[0]))),
+        }))
+    }
+
+    /// Reserva somente a cabeça da fila. Uma queda antes de `admit` não tira a tarefa da fila.
+    pub fn claim_next(&mut self, project: &str, ignore: &str) -> Result<Option<TaskRecord>> {
+        let tx = self.write()?;
+        let (occupant, abandoned) = occupancy(&tx, project, ignore)?;
+        end_abandoned_tasks(&tx, &abandoned)?;
+        let mut next = None;
+        if occupant.is_none()
+            && let Some(mut head) = queued_tasks(&tx, project)?.into_iter().next()
+            && checkpoint::lock_state(Path::new(project), &head.id) != LockState::Held
+        {
+            let now = Utc::now().timestamp();
+            let mut analysis = head.analysis.take().unwrap_or_else(|| json!({}));
+            let lease = analysis[QUEUE_LAUNCH_AT].as_i64();
+            if lease.is_none_or(|at| at <= now - QUEUE_LEASE_SECONDS) {
+                if !analysis.is_object() {
+                    analysis = json!({});
+                }
+                analysis[QUEUE_LAUNCH_AT] = now.into();
+                tx.execute(
+                    "UPDATE tasks SET analysis_json = ?2 WHERE id = ?1",
+                    params![head.id, dumps(&analysis)?],
+                )?;
+                head.analysis = Some(analysis);
+                next = Some(head);
+            }
+        }
+        tx.commit()?;
+        discard_abandoned(project, &abandoned);
+        Ok(next)
+    }
+
+    /// Devolve uma tentativa de início que perdeu a vez, sem perder a ordem de chegada.
+    pub fn defer_start(&mut self, id: &str) -> Result<()> {
+        let tx = self.write()?;
+        let mut task = get_task(&tx, id)?.ok_or_else(|| Error::TaskNotFound(id.to_owned()))?;
+        if task.status == TaskState::Queued {
+            tx.execute("UPDATE tasks SET analysis_json = json_remove(analysis_json, '$.queue_launch_at') WHERE id = ?1", [id])?;
+        } else if task.status == TaskState::Received {
+            let (occupant, _) = occupancy(&tx, &task.project_path, id)?;
+            let queued = queued_tasks(&tx, &task.project_path)?;
+            let front = occupant.or_else(|| queued.first().map(queued_blocker));
+            let position: i64 = tx.query_row(
+                "SELECT count(*) + 1 FROM tasks WHERE project_path = ?1 AND status = 'QUEUED' \
+                 AND (created_at, rowid) < (SELECT created_at, rowid FROM tasks WHERE id = ?2)",
+                params![task.project_path, id],
+                |r| r.get(0),
+            )?;
+            let by = front.as_ref().map(|f| f.id.as_str());
+            task.error = by.map(|by| format!("queued_behind:{by}|pos={position}"));
+            transition(
+                &tx,
+                &mut task,
+                TaskState::Queued,
+                TransitionNote::new("workspace_busy"),
+            )?;
+            let mut event = Event::new(
+                "task_queued",
+                json!({
+                    "to": TaskState::Queued, "summary": format!("QUEUED pos={position}"),
+                    "blocked_by": by, "queue_position": position, "reason": "workspace_busy",
+                }),
+            );
+            event.agent = Some("runtime".into());
+            insert_event(&tx, id, &event)?;
+        }
+        Ok(tx.commit()?)
     }
 
     /// Cancela se a task ainda não terminou.
@@ -697,45 +898,109 @@ fn get_task(conn: &Connection, id: &str) -> Result<Option<TaskRecord>> {
         .optional()?)
 }
 
-/// Preserva tarefas vivas ou retomáveis. Retorna as órfãs encerradas para limpeza após o commit.
-fn ensure_free(tx: &Connection, task: &TaskRecord) -> Result<Vec<String>> {
-    let project = Path::new(&task.project_path);
-    let active = tx
-        .prepare("SELECT id, status, coalesce(iteration, 0) FROM tasks WHERE project_path = ?1 AND id <> ?2")?
-        .query_map([&task.project_path, &task.id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .filter_map(|(id, status, iteration)| Some((id, status.parse::<TaskState>().ok()?, iteration)))
-        .filter(|(_, status, _)| status.is_active());
+fn queued_tasks(conn: &Connection, project: &str) -> Result<Vec<TaskRecord>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {TASK_COLUMNS} FROM tasks WHERE project_path = ?1 AND status = 'QUEUED' ORDER BY created_at, rowid"
+    ))?;
+    Ok(stmt
+        .query_map([project], task_from_row)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn queued_blocker(task: &TaskRecord) -> QueueBlocker {
+    QueueBlocker {
+        id: task.id.clone(),
+        status: task.status,
+        reason: "queued",
+    }
+}
+
+/// Classifica sem escrever para que o mesmo diagnóstico funcione em `task status`.
+fn occupancy(
+    conn: &Connection,
+    project: &str,
+    ignore: &str,
+) -> Result<(Option<QueueBlocker>, Vec<String>)> {
+    let path = Path::new(project);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {TASK_COLUMNS}, created_at >= ?3 FROM tasks WHERE project_path = ?1 AND id <> ?2 \
+         AND status NOT IN ('QUEUED', 'COMPLETED', 'INCOMPLETE', 'FAILED', 'CANCELLED') \
+         ORDER BY (status = 'RECEIVED'), created_at, rowid"
+    ))?;
+    let recent = (Utc::now() - chrono::TimeDelta::seconds(QUEUE_LEASE_SECONDS))
+        .format("%Y-%m-%d %H:%M:%S%.6f")
+        .to_string();
+    let rows = stmt.query_map(params![project, ignore, recent], |row| {
+        Ok((
+            task_from_row(row)?,
+            row.get::<_, Option<bool>>(20)?.unwrap_or(false),
+        ))
+    })?;
     let mut abandoned = Vec::new();
-    for (id, status, iteration) in active {
-        if status != TaskState::WaitingForUser {
-            let lock = checkpoint::lock_state(project, &id);
-            if lock == LockState::Released && checkpoint::can_recover(project, &id, iteration) {
-                return Err(Error::WorkspaceInterrupted { id, status });
+    for row in rows {
+        let (task, recent) = row?;
+        let lock = checkpoint::lock_state(path, &task.id);
+        let reason = match task.status {
+            TaskState::Received if recent || lock == LockState::Held => "starting",
+            TaskState::Received => continue,
+            TaskState::WaitingForUser => "waiting_for_user",
+            _ if lock == LockState::Held => "running",
+            _ if checkpoint::paused(&task).is_some() => "paused",
+            _ if lock == LockState::Released
+                && checkpoint::can_recover(path, &task.id, task.iteration) =>
+            {
+                "interrupted"
             }
-            if lock != LockState::Held && is_stale(tx, &id)? {
-                end_abandoned(tx, &id, "processo dono morreu; sem sinal de vida há 15 min")?;
-                abandoned.push(id);
+            _ if is_stale(conn, &task.id)? => {
+                abandoned.push(task.id);
                 continue;
             }
-            if lock == LockState::Released {
-                return Err(Error::WorkspaceStopped { id, status });
-            }
-        }
-        return Err(Error::WorkspaceBusy {
-            id,
-            status,
-            hint: if status == TaskState::WaitingForUser {
-                ", responda a ela com `resume`"
-            } else {
-                ""
-            },
-        });
+            _ if lock == LockState::Released => "stopped",
+            _ => "running",
+        };
+        return Ok((
+            Some(QueueBlocker {
+                id: task.id,
+                status: task.status,
+                reason,
+            }),
+            abandoned,
+        ));
     }
-    Ok(abandoned)
+    for id in checkpoint::held_task_ids(path)? {
+        if id != ignore
+            && let Some(task) = get_task(conn, &id)?
+            && task.project_path == project
+            && task.status.is_terminal()
+        {
+            return Ok((
+                Some(QueueBlocker {
+                    id,
+                    status: task.status,
+                    reason: "finishing",
+                }),
+                abandoned,
+            ));
+        }
+    }
+    Ok((None, abandoned))
+}
+
+fn end_abandoned_tasks(conn: &Connection, ids: &[String]) -> Result<()> {
+    for id in ids {
+        end_abandoned(
+            conn,
+            id,
+            "processo dono morreu; sem sinal de vida há 15 min",
+        )?;
+    }
+    Ok(())
+}
+
+fn discard_abandoned(project: &str, ids: &[String]) {
+    for id in ids {
+        checkpoint::discard(Path::new(project), id);
+    }
 }
 
 fn end_abandoned(conn: &Connection, id: &str, reason: &str) -> Result<TaskRecord> {

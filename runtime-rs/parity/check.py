@@ -381,6 +381,28 @@ def check_chain(tmp: Path) -> None:
     same("cancelar uma tarefa com estágios abertos", ended(by_rust), ended(by_python))
 
 
+def check_queue(tmp: Path) -> None:
+    from orchestrator_runtime.tasks.service import TaskService
+
+    db = tmp / "queue.db"
+    project = str(tmp)
+    front, *ids = json.loads(run("examples/parity_dump", "queue", str(db), project))
+    repo = TaskRepository(str(db))
+    same("Python lê a fila FIFO gravada pelo Rust", [t.id for t in repo.list_queued(project)], ids)
+    known = {e.value for e in EventType}
+    for position, task_id in enumerate(ids, start=1):
+        task = repo.get(task_id)
+        assert task is not None and task.status is TaskState.QUEUED
+        assert TaskService._blocked_by_from_error(task.error) == front
+        events = repo.list_events(task_id)
+        assert {e["type"] for e in events} <= known
+        queued, = [e["data"] for e in events if e["type"] == "task_queued"]
+        assert queued == {
+            "to": "QUEUED", "summary": f"QUEUED behind {front} pos={position}",
+            "blocked_by": front, "queue_position": position, "reason": "workspace_busy",
+        }
+
+
 def main() -> None:
     subprocess.run(["cargo", "build", "-q", "--bins", "--examples"], cwd=CRATE, check=True)
     # No Windows o SQLite do Python ainda segura o banco na hora de apagar a pasta.
@@ -391,6 +413,7 @@ def main() -> None:
         check_integrity()
         check_suites(Path(raw))
         check_database(Path(raw))
+        check_queue(Path(raw))
         check_cli(Path(raw))
         check_run(Path(raw))
         check_chain(Path(raw))

@@ -149,10 +149,15 @@ enum Step {
 impl Flow<'_> {
     /// Roda a tarefa até um estado final ou uma pergunta ao usuário. Falha de um agente ou
     /// do ai-host vira o estado da tarefa; `Err` é só para o que impede até de registrá-lo.
-    pub fn run(&mut self, mut task: TaskRecord) -> Result<Summary> {
+    pub fn run(&mut self, task: TaskRecord) -> Result<Summary> {
+        let mut owner = Owner::claim(self.project, &task.id)?;
+        self.run_owned(task, &mut owner)
+    }
+
+    /// Executa usando a trava já adquirida pelo chamador, inclusive após esperar na fila.
+    pub fn run_owned(&mut self, mut task: TaskRecord, owner: &mut Owner) -> Result<Summary> {
         self.models.check()?;
         let id = task.id.clone();
-        let mut owner = Owner::claim(self.project, &id)?;
         // Outro processo pode tê-la levado adiante enquanto esperávamos a trava.
         let current = self.repo.get(&id)?;
         if let Some(current) = &current
@@ -1050,12 +1055,9 @@ impl Flow<'_> {
         run.task.documentation_review = Some(serde_json::to_value(&docs)?);
         self.repo.save(&mut run.task)?;
         self.repo.add_documentation(&run.task.id, &docs)?;
-        self.event(
-            run,
-            "documentation_completed",
-            None,
-            serde_json::to_value(&docs)?,
-        )?;
+        let mut event_data = serde_json::to_value(&docs)?;
+        crate::redact::value(&mut event_data, Some(self.host.token()));
+        self.event(run, "documentation_completed", None, event_data)?;
         self.move_to(run, TaskState::Consolidating, "completion gate", None)?;
         self.finish(run, TaskState::Completed, "all gates passed")
     }
@@ -1201,25 +1203,8 @@ impl Flow<'_> {
                     );
                 }
                 Activity::ToolStarted(call) => {
-                    let tool = tracker.safe(&call.name);
-                    let target = tracker.safe(&target(&call.arguments));
-                    let is_command = call.name == "run_command";
-                    let what = if is_command {
-                        format!("rodando {target}")
-                    } else {
-                        format!("{tool} {target}")
-                    };
-                    if is_command {
-                        begin(&what);
-                        let _ = repo.add_event(
-                            id,
-                            &progress(json!({
-                                "phase": "started", "tool": tool, "target": target,
-                                "model": model, "summary": what,
-                            })),
-                        );
-                    } else {
-                        tracker.start_unannounced(&what, Some(role.name()), Some(model));
+                    if let Some(data) = start_tool(tracker, call, role, model) {
+                        let _ = repo.add_event(id, &progress(data));
                     }
                 }
                 Activity::ToolFinished {
@@ -1476,6 +1461,22 @@ fn root_entries(project: &Path) -> Vec<String> {
 
 /// O caminho, o comando ou a busca de uma chamada, inteiro: quem mostra oculta os segredos
 /// antes de cortar.
+fn start_tool(tracker: &Tracker, call: &FunctionCall, role: Role, model: &str) -> Option<Value> {
+    let tool = tracker.safe(&call.name);
+    let target = tracker.safe(&target(&call.arguments));
+    if call.name == "run_command" {
+        let what = format!("rodando {target}");
+        tracker.start(Lane::Agent, &what, Some(role.name()), Some(model));
+        Some(json!({
+            "phase": "started", "tool": tool, "target": target,
+            "model": model, "summary": what,
+        }))
+    } else {
+        tracker.start_unannounced(&format!("{tool} {target}"), Some(role.name()), Some(model));
+        None
+    }
+}
+
 fn target(arguments: &str) -> String {
     let value: Value = serde_json::from_str(arguments).unwrap_or_default();
     ["command", "pattern", "path"]
@@ -1640,9 +1641,30 @@ fn a_slow_read_appears_in_status_before_the_periodic_signal() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    tracker.start_unannounced("read_file rapido.txt", Some("executor"), None);
+    let read = |path: &str| FunctionCall {
+        call_id: path.into(),
+        name: "read_file".into(),
+        arguments: json!({"path": path}).to_string(),
+    };
+    assert!(
+        start_tool(
+            &tracker,
+            &read("rapido.txt"),
+            Role::Executor,
+            "codex/default"
+        )
+        .is_none()
+    );
     tracker.finish(Lane::Agent);
-    tracker.start_unannounced("read_file lento.txt", Some("executor"), None);
+    assert!(
+        start_tool(
+            &tracker,
+            &read("lento.txt"),
+            Role::Executor,
+            "codex/default"
+        )
+        .is_none()
+    );
     let start = Instant::now();
     loop {
         let status = crate::view::status(&repo, dir.path(), &task.id).unwrap();

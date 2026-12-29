@@ -30,7 +30,7 @@ pub enum Error {
     #[error(transparent)]
     AiHost(#[from] crate::ai_host::CallError),
     #[error(
-        "A tarefa {id} está em {status} neste projeto. A fila ainda não existe nesta versão; \
+        "A tarefa {id} está em {status} neste projeto; \
          espere ela terminar{hint}, ou encerre-a com `cancel {id}`."
     )]
     WorkspaceBusy {
@@ -49,6 +49,8 @@ pub enum Error {
          Use `cancel {id}` para liberar o projeto. No MCP, use `orchestrator_cancel`."
     )]
     WorkspaceStopped { id: String, status: TaskState },
+    #[error("a tarefa {0} já está sendo executada por outro processo")]
+    TaskOwned(String),
     #[error("A tarefa não iniciou em segundo plano: {0}")]
     Background(String),
     #[error("Cancelamento pedido.")]

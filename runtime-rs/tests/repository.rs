@@ -68,6 +68,61 @@ fn note() -> TransitionNote<'static> {
 }
 
 #[test]
+fn only_one_connection_reserves_the_queue_head_after_the_owner_releases_it() {
+    use orchestrator_runtime::{
+        checkpoint::Owner,
+        repository::{Registration, WhenBusy},
+        workspace::database_path,
+    };
+    use std::sync::Barrier;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().to_str().unwrap();
+    let path = database_path(dir.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&path).unwrap();
+    let mut front = TaskRecord::new("frente", project);
+    let owner = Owner::claim(dir.path(), &front.id).unwrap();
+    repo.admit(&mut front, note()).unwrap();
+    let first = TaskRecord::new("primeira", project);
+    let mut second = TaskRecord::new("segunda", project);
+    for task in [&first, &second] {
+        assert!(matches!(
+            repo.register(task, WhenBusy::Queue).unwrap(),
+            Registration::Queued(_)
+        ));
+    }
+    repo.cancel(&front.id, "teste").unwrap();
+    assert!(repo.claim_next(project, "").unwrap().is_none());
+    drop(owner);
+    assert!(
+        matches!(repo.admit(&mut second, note()), Err(Error::WorkspaceBusy { id, .. }) if id == first.id)
+    );
+
+    let barrier = Barrier::new(4);
+    let winners = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let mut contender = Repository::open(&path).unwrap();
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    contender
+                        .claim_next(project, "")
+                        .unwrap()
+                        .map(|task| task.id)
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .filter_map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(winners, vec![first.id]);
+}
+
+#[test]
 fn concurrent_cancel_wins_and_leaves_no_ghost_event() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("o.db");
@@ -146,7 +201,10 @@ fn an_interrupted_planner_keeps_the_project_without_a_checkpoint() {
     std::fs::create_dir_all(&runs).unwrap();
     std::fs::write(runs.join(format!("{}.lock", lost.id)), []).unwrap();
     let next = TaskRecord::new("outra tarefa", &lost.project_path);
-    let error = repo.register(&next).unwrap_err().to_string();
+    let error = repo
+        .register(&next, orchestrator_runtime::repository::WhenBusy::Refuse)
+        .unwrap_err()
+        .to_string();
     for expected in [&lost.id, "interrompida", "resume", "cancel"] {
         assert!(error.contains(expected), "{error}");
     }
@@ -192,7 +250,10 @@ fn a_recent_stopped_task_without_a_checkpoint_requires_cancellation() {
         }
 
         let next = TaskRecord::new("outra tarefa", &lost.project_path);
-        let message = repo.register(&next).unwrap_err().to_string();
+        let message = repo
+            .register(&next, orchestrator_runtime::repository::WhenBusy::Refuse)
+            .unwrap_err()
+            .to_string();
         for expected in [
             "parou",
             "não dá para retomá-la",
@@ -204,7 +265,8 @@ fn a_recent_stopped_task_without_a_checkpoint_requires_cancellation() {
         assert_eq!(repo.require(&lost.id).unwrap().status, TaskState::Executing);
         checkpoint::cancel(&mut repo, project, &lost.id, "desisti").unwrap();
         assert_eq!(std::fs::read_dir(runs).unwrap().count(), 0);
-        repo.register(&next).unwrap();
+        repo.register(&next, orchestrator_runtime::repository::WhenBusy::Refuse)
+            .unwrap();
     }
 }
 
@@ -224,7 +286,8 @@ fn stale_tasks_without_a_way_to_resume_leave_no_run_files() {
         if lock_left_behind {
             repo.admit(&mut next, note()).unwrap();
         } else {
-            repo.register(&next).unwrap();
+            repo.register(&next, orchestrator_runtime::repository::WhenBusy::Refuse)
+                .unwrap();
         }
         assert_eq!(repo.require(&lost.id).unwrap().status, TaskState::Cancelled);
         assert_eq!(std::fs::read_dir(&runs).unwrap().count(), 0);
@@ -246,8 +309,11 @@ fn an_interrupted_consolidating_task_can_be_discarded() {
     assert_eq!(cancelled.status, TaskState::Failed);
     assert_eq!(cancelled.error.as_deref(), Some("desisti"));
     assert_eq!(std::fs::read_dir(runs).unwrap().count(), 0);
-    repo.register(&TaskRecord::new("outra tarefa", &lost.project_path))
-        .unwrap();
+    repo.register(
+        &TaskRecord::new("outra tarefa", &lost.project_path),
+        orchestrator_runtime::repository::WhenBusy::Refuse,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -262,7 +328,7 @@ fn refused_admission_keeps_files_for_tasks_rolled_back_with_the_transaction() {
     let waiting = abandoned_task(project, &mut repo, TaskState::WaitingForUser, 0);
     let next = TaskRecord::new("outra tarefa", &lost.project_path);
     assert!(
-        matches!(repo.register(&next), Err(Error::WorkspaceBusy { id, .. }) if id == waiting.id)
+        matches!(repo.register(&next, orchestrator_runtime::repository::WhenBusy::Refuse), Err(Error::WorkspaceBusy { id, .. }) if id == waiting.id)
     );
     assert_eq!(repo.require(&lost.id).unwrap().status, TaskState::Executing);
     assert!(Checkpoint::load(project, &lost.id).unwrap().is_some());

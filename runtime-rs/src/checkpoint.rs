@@ -147,9 +147,7 @@ impl Owner {
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
         }
-        Err(Error::Usage(format!(
-            "a tarefa {id} já está sendo executada por outro processo"
-        )))
+        Err(Error::TaskOwned(id.to_owned()))
     }
 
     /// Ao soltar a trava, deixa seu arquivo para permitir a retomada.
@@ -199,6 +197,25 @@ pub(crate) fn lock_state(project: &Path, id: &str) -> LockState {
         Err(TryLockError::WouldBlock) => LockState::Held,
         Err(TryLockError::Error(_)) => LockState::Absent,
     }
+}
+
+pub(crate) fn held_task_ids(project: &Path) -> Result<Vec<String>> {
+    let runs = database_path(project).with_file_name("runs");
+    let entries = match fs::read_dir(runs) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        if let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".lock"))
+            && lock_state(project, id) == LockState::Held
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ids)
 }
 
 pub(crate) fn can_recover(project: &Path, id: &str, iteration: i64) -> bool {

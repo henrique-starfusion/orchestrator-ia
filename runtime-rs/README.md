@@ -203,22 +203,31 @@ processo não devolve. Se a parada foi no validador, a retomada roda as suítes 
 novo e valida, sem chamar o executor. A tarefa para mesmo que o prazo restante já não
 baste para outra conversa; nesse caso, é o `resume` que a encerra, com
 `maximum_duration_seconds`. Se o processo cair durante a retomada, a próxima continua
-na mesma volta e na mesma etapa. Enquanto a tarefa está parada, o projeto
-recusa outra; `cancel` o libera.
+na mesma volta e na mesma etapa. Enquanto a tarefa está parada, ela mantém o lugar
+à frente da fila; `resume` continua a tarefa e `cancel` libera o projeto.
 
-`run` e `resume` saem com 0 só quando a tarefa foi concluída, com 3 quando ela espera
-uma resposta (use `resume --message`), com 4 quando parou porque o ai-host não respondeu
-(use `resume` quando ele voltar), com 130 em Ctrl+C e com 1 nos demais casos. Com
-`--background`, o código só diz se a tarefa começou. Em primeiro plano, Ctrl+C cancela a tarefa
-e limpa o checkpoint e a trava desta execução. Um projeto executa uma tarefa
-por vez. Uma tarefa viva ou à espera de resposta mantém o projeto ocupado. Se a
-tarefa foi interrompida e pode continuar, a próxima é recusada imediatamente e
-a mensagem indica como usar `resume` ou `cancel`. Se a trava estiver solta e
-a tarefa tiver parado sem possibilidade de retomada, a mensagem orienta usar
-`cancel` para liberar o projeto. Após 15 minutos sem sinal, a
-próxima encerra uma tarefa sem trava (como as do Python) ou com trava solta e sem
-retomada possível, e limpa os arquivos dela em `.orchestrator/data/runs`. Enquanto
-o processo mantiver a trava, o prazo de 15 minutos não libera o projeto.
+`run` e `resume` em primeiro plano saem com 0 ao concluir, 3 se a tarefa espera
+resposta, 4 se ela parou por falta do ai-host, 130 em Ctrl+C e 1 nos demais casos.
+Em primeiro plano, Ctrl+C cancela a própria tarefa, mesmo se ainda estiver na fila.
+Com `--background`, o código indica se a tarefa foi admitida ou enfileirada, não
+se ela terminou com sucesso.
+
+Cada projeto executa uma tarefa por vez. `run` e `orchestrator_run` enfileiram
+por ordem de chegada; use `run --no-queue` ou `queue: false` no MCP para recusar
+se o projeto estiver ocupado. `run` em primeiro plano mostra a posição na saída
+de erro e espera a vez. `run --background` e `orchestrator_run` voltam com o ID,
+a posição e a tarefa da frente. O tempo de fila não conta no prazo de execução.
+
+A próxima tarefa começa em processo próprio quando a anterior termina. Uma
+pergunta, interrupção ou pausa segura a fila; `task status`, `task watch` e
+`orchestrator_status` mostram o bloqueio e como liberar a fila. `task watch`
+continua acompanhando quando a tarefa começa. `cancel` também remove uma tarefa
+que ainda não começou. Se a fila ficar parada, um novo `run` ou `orchestrator_status`
+pode iniciar a próxima. `task list`, `task status` e `task watch` só leem.
+
+Após 15 minutos sem sinal, uma tarefa sem trava ou com trava solta e sem retomada
+possível pode ser encerrada no próximo avanço da fila. Enquanto o dono mantém a
+trava, esse prazo não libera o projeto.
 
 ## Diferenças intencionais em relação ao Python
 
@@ -238,7 +247,10 @@ o processo mantiver a trava, o prazo de 15 minutos não libera o projeto.
 - Trabalho commitado pelo executor aparece nos arquivos alterados (issue #30). Se o
   histórico for reescrito ou a branch mudar, o resultado traz um aviso.
 - Nomes de arquivo com acento são reconhecidos. O Python recebe o nome escapado pelo git.
-- `task list` só lê. No Python ele também varre a fila e altera tarefas.
+- `task list` e `task status` só leem no Rust. `orchestrator_status` pode avançar a fila.
+- O Python pode ler a fila do Rust, mas não respeita suas travas. Não execute os dois
+  runtimes simultaneamente no mesmo projeto. A tarefa iniciada pela fila herda o
+  ambiente do processo que a iniciou.
 - Estado, gravação e evento de uma transição ficam na mesma transação do SQLite.
 
 ## Situação
@@ -262,7 +274,7 @@ orquestrador do projeto, que as migrações dele o convertem.
 | Servidor MCP | executar e acompanhar: pronto; análise, delegação e busca na memória faltam |
 | Retomada de tarefa interrompida | pronto |
 | Acompanhamento ao vivo: `task watch` | pronto |
-| Fila, concorrência | falta |
+| Fila FIFO por projeto | pronto; execução paralela por escopo fora do escopo |
 | Troca em `bin/orchestrator.js` e distribuição do binário | falta |
 
 ## Verificação

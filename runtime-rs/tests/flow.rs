@@ -139,6 +139,33 @@ fn states(project: &Path, id: &str) -> Vec<String> {
 }
 
 #[test]
+fn documentation_completed_redacts_document_paths() {
+    let dir = project();
+    let (summary, _) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            calls(&[(
+                "write_file",
+                json!({"path": "segredo.md", "content": "# Documento"}),
+            )]),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    let repo = Repository::open(&database_path(dir.path())).unwrap();
+    let event = repo
+        .list_events(&summary.task.id)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.kind == "documentation_completed")
+        .unwrap();
+    assert_eq!(event.data["files_updated"], json!(["***.md"]));
+    assert!(!event.data.to_string().contains("segredo.md"));
+}
+
+#[test]
 fn agent_completed_redacts_changed_paths_in_the_database() {
     let dir = project();
     let (summary, _) = run(
@@ -1442,7 +1469,10 @@ fn a_paused_task_holds_the_project_until_it_is_cancelled() {
     replies.extend(outage(4));
     let (stopped, _) = run(path, replies);
     let mut repo = Repository::open(&database_path(path)).unwrap();
-    let refused = repo.register(&task(path, "Outra tarefa"));
+    let refused = repo.register(
+        &task(path, "Outra tarefa"),
+        orchestrator_runtime::repository::WhenBusy::Refuse,
+    );
     assert!(matches!(refused, Err(Error::WorkspaceInterrupted { .. })));
     let cancelled = checkpoint::cancel(&mut repo, path, &stopped.task.id, "desisti").unwrap();
     assert_eq!(cancelled.status, TaskState::Cancelled);

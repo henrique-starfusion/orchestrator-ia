@@ -184,6 +184,11 @@ fn describe(event: &StoredEvent, verbose: bool) -> Option<String> {
         },
         "correction_requested" => "correção pedida".into(),
         "task_created" => "tarefa criada".into(),
+        "task_queued" => format!(
+            "entrou na fila: posição {}, tarefa da frente {}",
+            data["queue_position"],
+            field("blocked_by").unwrap_or_default()
+        ),
         "routing_decided" => "modelos escolhidos".into(),
         "plan_created" => "plano pronto".into(),
         "task_completed" => "tarefa concluída".into(),
@@ -294,10 +299,25 @@ pub fn follow(repo: &Repository, project: &Path, id: &str, options: &Options) ->
     let started = Instant::now();
     let mut failures = 0;
     let mut warned = false;
+    let mut last_place = None;
     let end = loop {
         match reader.step(repo, project) {
             Ok(Some(end)) => break end,
-            Ok(None) => failures = 0,
+            Ok(None) => {
+                failures = 0;
+                match repo.queue_place(id) {
+                    Ok(place) => {
+                        if place != last_place
+                            && let Some(place) = &place
+                        {
+                            notice(&view::queue_message(place))?;
+                        }
+                        last_place = place;
+                    }
+                    Err(Error::Database(_)) if failures < MAX_FAILURES => failures += 1,
+                    Err(error) => return Err(error),
+                }
+            }
             // O banco pode estar ocupado: a próxima leitura continua do mesmo ponto.
             Err(Error::Database(_)) if failures < MAX_FAILURES => failures += 1,
             Err(error) => return Err(error),
@@ -306,7 +326,12 @@ pub fn follow(repo: &Repository, project: &Path, id: &str, options: &Options) ->
         let age = reader
             .last_signal
             .map_or(0, |t| Utc::now().signed_duration_since(t).num_seconds());
-        if !warned && age > SILENCE && checkpoint::lock_state(project, id) == LockState::Absent {
+        if last_place.is_none()
+            && failures == 0
+            && !warned
+            && age > SILENCE
+            && checkpoint::lock_state(project, id) == LockState::Absent
+        {
             warned = true;
             notice(&format!(
                 "sem sinal de vida há {age} s; o processo pode ter caído"

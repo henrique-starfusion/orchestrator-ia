@@ -4,7 +4,8 @@
 //! aparece na árvore de processos de quem pediu, e encerrar essa árvore não o atinge.
 
 use crate::{
-    Error, Result, models::TaskRecord, process, repository::Repository, workspace::database_path,
+    Error, Result, ai_host::AiHost, models::TaskRecord, process, redact, repository::Repository,
+    workspace::database_path,
 };
 use std::{
     env, fs,
@@ -59,6 +60,41 @@ pub fn start(
         }
         sleep(Duration::from_millis(50));
     }
+}
+
+/// Tenta avançar a fila sem esperar o primeiro evento do executor.
+/// Erros de disparo não mudam o resultado da tarefa que liberou o projeto.
+pub fn advance(project: &Path, ignore: &str) {
+    let Ok(host) = AiHost::from_env() else {
+        return;
+    };
+    if let Err(error) = advance_queue(project, ignore) {
+        let message = redact::hide(&error.to_string(), Some(host.token()));
+        eprintln!("[AVISO] não foi possível avançar a fila: {message}");
+    }
+}
+
+fn advance_queue(project: &Path, ignore: &str) -> Result<()> {
+    let mut repo = Repository::open(&database_path(project))?;
+    let Some(task) = repo.claim_next(&project.to_string_lossy(), ignore)? else {
+        return Ok(());
+    };
+    keep_stdio_private();
+    // Não usa process::run: no Ctrl+C os comandos do executor já foram bloqueados.
+    let status = Command::new(env::current_exe()?)
+        .args(["launch", &task.id, "--project"])
+        .arg(project)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(Error::Background(format!(
+            "launch de {} saiu com {status}",
+            task.id
+        )));
+    }
+    Ok(())
 }
 
 /// Abre `work` desligado deste processo. Falso quando ele continua no mesmo job do Windows.

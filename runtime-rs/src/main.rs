@@ -8,7 +8,7 @@ use orchestrator_runtime::{
     models::TaskRecord,
     policies::Policies,
     process,
-    repository::{Repository, TransitionNote},
+    repository::{Registration, Repository, TransitionNote, WhenBusy},
     request::{self, NewTask},
     state::TaskState,
     text, view, watch, workspace,
@@ -43,6 +43,9 @@ enum Command {
         /// Prazo total em segundos. O padrão vem de policies.json.
         #[arg(long, value_parser = clap::value_parser!(i64).range(60..))]
         timeout: Option<i64>,
+        /// Recusa a tarefa em vez de colocá-la na fila de um projeto ocupado.
+        #[arg(long)]
+        no_queue: bool,
     },
     /// Continua uma tarefa que espera uma resposta, que parou porque o ai-host não respondeu
     /// ou cujo processo foi encerrado no meio.
@@ -232,16 +235,22 @@ fn exit_code(summary: &Summary) -> ExitCode {
 }
 
 /// Roda o fluxo de uma tarefa neste processo, até ela terminar ou fazer uma pergunta.
-fn run_flow(host: &AiHost, repo: Repository, project: &Path, task: TaskRecord) -> Result<Summary> {
+fn run_flow(
+    host: &AiHost,
+    repo: &mut Repository,
+    project: &Path,
+    task: TaskRecord,
+    owner: &mut checkpoint::Owner,
+) -> Result<Summary> {
     let database = workspace::database_path(project);
     let policies = Policies::load(project)?;
     let id = task.id.clone();
-    let since = watch::position(&repo, &id);
+    let since = watch::position(repo, &id);
     show(io::stderr(), &format!("tarefa {id}"), Some(host));
     // Quem mostra os passos é o leitor dos eventos, o mesmo de `task watch`.
     watch::mirror(&database, &id, since, host, || {
         Flow {
-            repo,
+            repo: Repository::open(&database)?,
             database: &database,
             host,
             project,
@@ -249,7 +258,7 @@ fn run_flow(host: &AiHost, repo: Repository, project: &Path, task: TaskRecord) -
             models: Models::of(&task.constraints),
             report: &mut |_: &str| {},
         }
-        .run(task)
+        .run_owned(task, owner)
     })
 }
 
@@ -280,6 +289,7 @@ fn log_summary(summary: &Summary, host: &AiHost) {
 /// `prepare` devolve a tarefa e se ela é nova.
 fn execute(
     options: RunOptions,
+    when_busy: WhenBusy,
     prepare: impl FnOnce(&mut Repository, &Path, &RunOptions) -> Result<(TaskRecord, bool)>,
 ) -> Result<ExitCode> {
     let project = workspace::resolve_project(options.project.as_deref())?;
@@ -289,7 +299,21 @@ fn execute(
     let (task, new) = prepare(&mut repo, &project, &options)?;
     if options.background {
         if new {
-            repo.register(&task)?;
+            let registered = repo.register(&task, when_busy);
+            background::advance(&project, "");
+            if let Registration::Queued(place) = registered? {
+                if options.json {
+                    print_json(&view::queued_status(&task.id, &place))?;
+                } else {
+                    writeln!(
+                        io::stdout(),
+                        "{} QUEUED — {}",
+                        task.id,
+                        view::queue_message(&place)
+                    )?;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
         }
         let (task, warning) = background::start(&repo, &project, &task)?;
         if let Some(warning) = warning {
@@ -306,8 +330,57 @@ fn execute(
             _ => ExitCode::SUCCESS,
         });
     }
+    let mut owner = checkpoint::Owner::claim(&project, &task.id)?;
     cancel_on_interrupt(&project, &task.id)?;
-    let summary = run_flow(&host, repo, &project, task)?;
+    let done = (|| {
+        if new {
+            let registered = repo.register(&task, when_busy);
+            background::advance(&project, "");
+            registered?;
+        }
+        let mut last_place = None;
+        loop {
+            let current = repo.require(&task.id)?;
+            if current.status.is_terminal() {
+                if options.json {
+                    print_json(&view::status(&repo, &project, &task.id)?)?;
+                } else {
+                    writeln!(io::stdout(), "{} {}", current.id, current.status)?;
+                }
+                return Ok(None);
+            }
+            if current.status == TaskState::Queued {
+                let place = repo.queue_place(&task.id)?;
+                if place != last_place {
+                    if let Some(place) = &place {
+                        show(
+                            io::stderr(),
+                            &format!("{}: {}", task.id, view::queue_message(place)),
+                            Some(&host),
+                        );
+                    }
+                    last_place = place;
+                }
+                if last_place.as_ref().is_some_and(|p| p.front.is_some()) {
+                    background::advance(&project, "");
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+            }
+            match run_flow(&host, &mut repo, &project, current.clone(), &mut owner) {
+                Err(error) if current.status == TaskState::Queued && workspace_occupied(&error) => {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                Err(Error::AlreadyTerminal { .. }) if new => continue,
+                result => return result.map(Some),
+            }
+        }
+    })();
+    drop(owner);
+    background::advance(&project, "");
+    let Some(summary) = done? else {
+        return Ok(ExitCode::FAILURE);
+    };
     if options.json {
         let mut out = serde_json::to_value(&summary)?;
         out["task"] = serde_json::to_value(&summary.task)?;
@@ -318,38 +391,67 @@ fn execute(
     Ok(exit_code(&summary))
 }
 
+fn workspace_occupied(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::WorkspaceBusy { .. }
+            | Error::WorkspaceInterrupted { .. }
+            | Error::WorkspaceStopped { .. }
+    )
+}
+
 /// O lado que roda em segundo plano. Quem pediu só enxerga o banco, então um erro antes
 /// de o fluxo começar precisa chegar lá.
 fn work(id: &str, project: &str) -> Result<ExitCode> {
     let project = workspace::resolve_project(Some(project))?;
-    let repo = Repository::open(&workspace::database_path(&project))?;
-    let task = repo.require(id)?;
+    let mut repo = Repository::open(&workspace::database_path(&project))?;
+    let mut owner = match checkpoint::Owner::claim(&project, id) {
+        Ok(owner) => owner,
+        Err(Error::TaskOwned(_)) => return Ok(ExitCode::SUCCESS),
+        Err(error) => return Err(error),
+    };
     // Aqui ninguém digita Ctrl+C: quem encerra é o sistema ou o fim da sessão, e isso não é
     // desistir da tarefa. Ela fica interrompida, para `resume`.
     on_interrupt(process::kill_running)?;
-    let done = AiHost::from_env().and_then(|host| {
-        let summary = run_flow(&host, repo, &project, task)?;
-        log_summary(&summary, &host);
-        Ok(summary)
-    });
-    match done {
-        Ok(summary) => Ok(exit_code(&summary)),
-        Err(error) => {
-            let host = AiHost::from_env().ok();
-            show(io::stderr(), &format!("[ERRO] {error}"), host.as_ref());
-            let mut repo = Repository::open(&workspace::database_path(&project))?;
-            let mut task = repo.require(id)?;
-            if task.status == TaskState::Received {
-                let message = error.to_string();
-                let note = TransitionNote {
-                    error: Some(&message),
-                    ..TransitionNote::new("não iniciou")
-                };
-                repo.transition(&mut task, TaskState::Failed, note)?;
-            }
-            Ok(ExitCode::FAILURE)
+    let done = (|| {
+        let task = repo.require(id)?;
+        if task.status.is_terminal() {
+            return Ok(ExitCode::SUCCESS);
         }
-    }
+        let outcome = AiHost::from_env().and_then(|host| {
+            let summary = run_flow(&host, &mut repo, &project, task, &mut owner)?;
+            log_summary(&summary, &host);
+            Ok(summary)
+        });
+        match outcome {
+            Ok(summary) => Ok(exit_code(&summary)),
+            Err(Error::AlreadyTerminal { .. }) => Ok(ExitCode::SUCCESS),
+            Err(error) if workspace_occupied(&error) => {
+                repo.defer_start(id)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(error) => {
+                let host = AiHost::from_env().ok();
+                show(io::stderr(), &format!("[ERRO] {error}"), host.as_ref());
+                let mut task = repo.require(id)?;
+                if matches!(task.status, TaskState::Received | TaskState::Queued) {
+                    let message = error.to_string();
+                    let note = TransitionNote {
+                        error: Some(&message),
+                        ..TransitionNote::new("não iniciou")
+                    };
+                    match repo.transition(&mut task, TaskState::Failed, note) {
+                        Ok(()) | Err(Error::AlreadyTerminal { .. }) => (),
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(ExitCode::FAILURE)
+            }
+        }
+    })();
+    drop(owner);
+    background::advance(&project, "");
+    done
 }
 
 /// Ctrl+C não pode deixar a tarefa ocupando o projeto nem um comando rodando sozinho.
@@ -363,6 +465,7 @@ fn cancel_on_interrupt(project: &Path, id: &str) -> Result<()> {
             .and_then(|mut repo| repo.cancel(&id, "interrompida pelo usuário"))
         {
             Ok(_) | Err(Error::TaskNotFound(_)) => {
+                background::advance(&project, &id);
                 let _owned = checkpoint::clean_owned_run_for_exit(&project, &id);
                 std::process::exit(130);
             }
@@ -434,22 +537,31 @@ fn run(cli: Cli) -> Result<ExitCode> {
             options,
             max_iterations,
             timeout,
-        } => execute(options, |_, project, options| {
-            let request = NewTask {
-                prompt,
-                planner: options.planner.clone(),
-                executor: options.executor.clone(),
-                validator: options.validator.clone(),
-                maximum_iterations: max_iterations,
-                maximum_duration_seconds: timeout,
-            };
-            Ok((request.into_task(project, &Policies::load(project)?)?, true))
-        }),
+            no_queue,
+        } => execute(
+            options,
+            if no_queue {
+                WhenBusy::Refuse
+            } else {
+                WhenBusy::Queue
+            },
+            |_, project, options| {
+                let request = NewTask {
+                    prompt,
+                    planner: options.planner.clone(),
+                    executor: options.executor.clone(),
+                    validator: options.validator.clone(),
+                    maximum_iterations: max_iterations,
+                    maximum_duration_seconds: timeout,
+                };
+                Ok((request.into_task(project, &Policies::load(project)?)?, true))
+            },
+        ),
         Command::Resume {
             task_id,
             message,
             options,
-        } => execute(options, |repo, project, options| {
+        } => execute(options, WhenBusy::Refuse, |repo, project, options| {
             let mut task = match message {
                 Some(message) => request::answer(repo, &task_id, &message)?,
                 None => checkpoint::interrupted(repo, project, &task_id)?,
@@ -499,6 +611,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 let mut repo = Repository::open(&database)?;
                 checkpoint::cancel(&mut repo, &project, &task_id, "cancelada pelo usuário")?
             };
+            background::advance(&project, "");
             writeln!(io::stdout(), "{} {}", task.id, task.status)?;
             Ok(ExitCode::SUCCESS)
         }

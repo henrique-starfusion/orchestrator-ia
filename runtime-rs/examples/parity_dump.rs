@@ -67,6 +67,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             println!("{}", serde_json::to_string(&task)?);
         }
+        "queue" => {
+            let mut repo = Repository::open(Path::new(&args[2]))?;
+            let mut front = TaskRecord::new("Tarefa da frente", &args[3]);
+            repo.admit(&mut front, TransitionNote::new("início"))?;
+            let mut ids = vec![front.id];
+            for prompt in ["Primeira da fila", "Segunda da fila"] {
+                let task = TaskRecord::new(prompt, &args[3]);
+                repo.register(&task, orchestrator_runtime::repository::WhenBusy::Queue)?;
+                ids.push(task.id);
+            }
+            println!("{}", serde_json::to_string(&ids)?);
+        }
         other => return Err(format!("modo desconhecido: {other}").into()),
     }
     Ok(())

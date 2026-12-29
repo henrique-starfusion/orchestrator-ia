@@ -9,7 +9,7 @@ use crate::{
     ai_host::AiHost,
     background, checkpoint,
     policies::Policies,
-    repository::Repository,
+    repository::{Registration, Repository, WhenBusy},
     request::{self, NewTask},
     view, workspace,
 };
@@ -25,7 +25,9 @@ const REVISIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-
 const INSTRUCTIONS: &str = "Orquestrador de tarefas de código: planeja, desenvolve, testa, \
 valida com um modelo de outro provedor e corrige. Os arquivos são alterados nesta máquina. \
 Chame orchestrator_run, acompanhe com orchestrator_status no intervalo indicado em \
-next_poll_after_seconds e leia orchestrator_result no fim. A tarefa roda em um processo próprio \
+next_poll_after_seconds e leia orchestrator_result no fim. Se o projeto estiver ocupado, a tarefa \
+entra na fila por ordem de chegada. orchestrator_status também pode recuperar uma fila parada. \
+A tarefa roda em um processo próprio \
 e continua mesmo que esta sessão termine; se ainda assim cair, use orchestrator_resume. Se ela \
 parar porque o ai-host não respondeu (`paused`), use orchestrator_resume quando ele voltar. \
 Só COMPLETED é sucesso.";
@@ -102,6 +104,7 @@ struct RunArgs {
     planner: Option<String>,
     executor: Option<String>,
     validator: Option<String>,
+    queue: Option<bool>,
     #[serde(default)]
     constraints: Limits,
 }
@@ -163,6 +166,7 @@ fn tools() -> Value {
                 "planner": model("Quem planeja"),
                 "executor": model("Quem desenvolve e corrige"),
                 "validator": model("Quem valida. Precisa ser de outro provedor"),
+                "queue": {"type": "boolean", "default": true, "description": "Enfileira se o projeto estiver ocupado. Use false para recusar."},
                 "constraints": {"type": "object", "properties": {
                     "maximum_iterations": {"type": "integer", "minimum": 1},
                     "maximum_duration_seconds": {"type": "integer", "minimum": 60},
@@ -173,8 +177,8 @@ fn tools() -> Value {
         tool(
             "orchestrator_status",
             "Estado de uma tarefa, passo em andamento e há quanto tempo ele roda (`current_step` e `current_suite_step`), últimos passos e há quanto tempo ela deu sinal \
-             de vida. Traz a pergunta quando a tarefa espera uma decisão.",
-            true,
+             de vida. Traz a pergunta quando a tarefa espera uma decisão e a posição quando está na fila. Pode iniciar a próxima tarefa se a fila estiver parada.",
+            false,
             task(json!({})),
             json!(["task_id"])
         ),
@@ -237,6 +241,8 @@ fn call(project: Option<&str>, name: &str, arguments: &Value) -> Option<Result<V
             locate(project, arguments["workspace"].as_str()).map(|project| health(&project))
         }
         "orchestrator_status" => on_task(project, arguments, |repo, project, a| {
+            repo.require(&a.task_id)?;
+            background::advance(project, "");
             view::status(repo, project, &a.task_id)
         }),
         "orchestrator_events" => on_task(project, arguments, |repo, _, a| {
@@ -262,6 +268,7 @@ fn call(project: Option<&str>, name: &str, arguments: &Value) -> Option<Result<V
                 reason => reason,
             };
             let task = checkpoint::cancel(repo, project, &a.task_id, reason)?;
+            background::advance(project, "");
             Ok(json!({"task_id": task.id, "status": task.status}))
         }),
         _ => return None,
@@ -318,8 +325,17 @@ fn run(project: Option<&str>, arguments: &Value) -> Result<Value> {
     };
     let task = request.into_task(&project, &Policies::load(&project)?)?;
     let mut repo = request::open(&project)?;
-    repo.register(&task)?;
-    started(&repo, &project, &task)
+    let when_busy = if args.queue == Some(false) {
+        WhenBusy::Refuse
+    } else {
+        WhenBusy::Queue
+    };
+    let registered = repo.register(&task, when_busy);
+    background::advance(&project, "");
+    match registered? {
+        Registration::Ready => started(&repo, &project, &task),
+        Registration::Queued(place) => Ok(view::queued_status(&task.id, &place)),
+    }
 }
 
 fn started(repo: &Repository, project: &Path, task: &crate::models::TaskRecord) -> Result<Value> {

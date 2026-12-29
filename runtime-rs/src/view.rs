@@ -7,7 +7,7 @@ use crate::{
     flow::{Models, RESULT_ARTIFACT},
     models::TaskRecord,
     redact,
-    repository::{Repository, StoredEvent},
+    repository::{QueuePlace, Repository, StoredEvent},
     state::TaskState,
 };
 use chrono::{DateTime, Utc};
@@ -69,6 +69,7 @@ fn seconds_since(timestamp: &str) -> Option<i64> {
 /// O passo do agente e o da suíte em andamento, ou nulo. Tarefa parada não tem nenhum.
 fn steps(task: &TaskRecord, events: &[StoredEvent], interrupted: bool) -> (Value, Value) {
     let running = !task.status.is_terminal()
+        && task.status != TaskState::Queued
         && task.status != TaskState::WaitingForUser
         && !interrupted
         && !task.cancel_requested
@@ -133,8 +134,56 @@ fn is_progress(event: &StoredEvent) -> bool {
     event.kind != HEARTBEAT_EVENT
 }
 
+pub fn queue_message(place: &QueuePlace) -> String {
+    let position = place.position;
+    let Some(front) = &place.front else {
+        return format!(
+            "Na fila: posição {position}, sem tarefa na frente. Se não iniciar, um novo `run` ou `orchestrator_status` põe a fila para andar."
+        );
+    };
+    let id = &front.id;
+    let action = match front.reason {
+        "waiting_for_user" => format!(
+            "Espera resposta: use `resume {id} --message` ou `orchestrator_message`, ou `cancel {id}`."
+        ),
+        "interrupted" => format!("Foi interrompida: use `resume {id}` ou `cancel {id}`."),
+        "paused" => format!(
+            "Parou por falta do ai-host: use `resume {id}` quando ele voltar, ou `cancel {id}`."
+        ),
+        "stopped" => format!("Parou sem ponto de retomada: use `cancel {id}`."),
+        "starting" => "Está iniciando.".into(),
+        "finishing" => "Está liberando o projeto.".into(),
+        "queued" => "Também está na fila.".into(),
+        _ => "Está em execução.".into(),
+    };
+    format!(
+        "Na fila: posição {position}, tarefa da frente {id} ({}). {action}",
+        front.status
+    )
+}
+
+/// Resposta da inscrição, com a posição observada na própria transação.
+pub fn queued_status(id: &str, place: &QueuePlace) -> Value {
+    json!({
+        "task_id": id, "status": TaskState::Queued, "terminal": false, "interrupted": false,
+        "queue_position": place.position,
+        "blocked_by": place.front.as_ref().map(|front| &front.id),
+        "blocked_by_status": place.front.as_ref().map(|front| front.status),
+        "blocked_reason": place.front.as_ref().map(|front| front.reason),
+        "message": queue_message(place), "error": null,
+        "current_step": null, "current_suite_step": null,
+        "next_poll_after_seconds": POLL_SECONDS,
+    })
+}
+
 pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
-    let task = repo.require(id)?;
+    let mut task = repo.require(id)?;
+    if task.status == TaskState::Queued {
+        if let Some(place) = repo.queue_place(id)? {
+            return Ok(queued_status(id, &place));
+        }
+        task = repo.require(id)?;
+    }
     let events = repo.status_events(id)?;
     let terminal = task.status.is_terminal();
     let waiting = task.status == TaskState::WaitingForUser;
