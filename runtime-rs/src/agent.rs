@@ -3,7 +3,7 @@
 
 use crate::{
     Error, Result,
-    ai_host::{AiHost, Answer, Format, FunctionCall, Reply, Turn},
+    ai_host::{AiHost, Answer, CallError, Format, FunctionCall, Reply, Turn},
     git_workspace::Baseline,
     tools::{Access, Toolbox},
 };
@@ -191,7 +191,8 @@ fn converse(
             format: job.format.map(|format| Format { format }),
         };
         let Answer { reply, model } = host.respond(&turn, deadline).map_err(|e| {
-            if Instant::now() >= deadline {
+            if matches!(e, CallError::Deadline) || (!e.is_permanent() && Instant::now() >= deadline)
+            {
                 expired()
             } else {
                 e.into()

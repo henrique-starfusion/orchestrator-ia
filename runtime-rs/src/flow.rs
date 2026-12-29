@@ -37,6 +37,9 @@ pub const RESULT_ARTIFACT: &str = "task_result";
 
 const STRATEGY: &str = "execute_review_repair";
 const MAX_ROUNDS: usize = 120;
+const MAX_RESTARTS: u32 = 3;
+const AI_HOST_RESTARTS: &str = "ai_host_restarts";
+const AI_HOST_INTERRUPTED: &str = "AI-HOST-INTERRUPTED";
 /// Menos que isto não dá para um agente concluir nada.
 const MIN_AGENT_TIME: Duration = Duration::from_secs(60);
 /// O runtime Python usa este sinal para saber que a tarefa tem dono vivo.
@@ -248,8 +251,15 @@ impl Flow<'_> {
             }
             run.task.iteration += 1;
             self.repo.save(&mut run.task)?;
-            if let Step::Finished = self.iterate(run)? {
-                return Ok(());
+            match self.iterate(run) {
+                Ok(Step::Correct) => {}
+                Ok(Step::Finished) => return Ok(()),
+                Err(Error::Unanswered { reason, detail }) => {
+                    check_cancelled(&self.repo, &run.task.id)?;
+                    run.done.warnings.insert(detail);
+                    return self.finish(run, TaskState::Incomplete, reason);
+                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -305,7 +315,7 @@ impl Flow<'_> {
             .flatten()
         {
             let kept = key.starts_with("user_") || key.starts_with("plan_");
-            if kept || key == "requires_input_count" {
+            if kept || matches!(key.as_str(), "requires_input_count" | AI_HOST_RESTARTS) {
                 analysis[key] = value.clone();
             }
         }
@@ -487,12 +497,19 @@ impl Flow<'_> {
                 },
             );
             let attempt = self.agent(run, role, &model, &prompt, Some(&format))?;
+            let changed = !attempt.changed_files.is_empty();
             run.done.changed.extend(attempt.changed_files);
             run.done.warnings.extend(attempt.warnings);
-            let models = attempt.models.iter().map(|m| provider(m).to_owned());
-            run.done.authors.extend(models);
+            run.done
+                .authors
+                .extend(attempt.models.iter().map(|m| provider(m).to_owned()));
             let text = match attempt.result {
                 Ok(text) => text,
+                Err(error) if !changed && transient(&error) => {
+                    self.checkpoint(run)?;
+                    self.restart(run, role, &error)?;
+                    continue;
+                }
                 Err(error) => return Ok((None, Some(error))),
             };
             let report: Report = match serde_json::from_str(&text) {
@@ -524,6 +541,79 @@ impl Flow<'_> {
                 run.done.continuations, self.policies.max_plan_continuations
             ));
             remaining = Some(report.remaining);
+        }
+    }
+
+    fn restart(&mut self, run: &mut Run, role: Role, error: &Error) -> Result<()> {
+        check_cancelled(&self.repo, &run.task.id)?;
+        let used = run
+            .task
+            .analysis
+            .as_ref()
+            .and_then(|a| a[AI_HOST_RESTARTS].as_u64())
+            .unwrap_or(0);
+        // A mensagem do servidor pode conter conteúdo do turno. Registre apenas a causa.
+        let error = match error {
+            Error::AiHost(crate::ai_host::CallError::Status { status, .. }) => {
+                format!("HTTP {status}")
+            }
+            _ => "erro de transporte".into(),
+        };
+        if used >= u64::from(MAX_RESTARTS) {
+            return Err(Error::Unanswered {
+                reason: "ai_host_unavailable",
+                detail: format!(
+                    "O ai-host não respondeu após {MAX_RESTARTS} recomeços ({}): {error}",
+                    role.name()
+                ),
+            });
+        }
+        let pause = self.policies.restart_pause.saturating_mul(1 << used);
+        let minimum = if role == Role::Validator {
+            MIN_AGENT_TIME
+        } else {
+            2 * MIN_AGENT_TIME
+        };
+        let deadline_error = || Error::Unanswered {
+            reason: "maximum_duration_seconds",
+            detail: format!(
+                "Sem prazo para chamar {} novamente após falha do ai-host ({error}).",
+                role.name()
+            ),
+        };
+        if run.left() <= pause.saturating_add(minimum) {
+            return Err(deadline_error());
+        }
+        self.annotate(run, json!({(AI_HOST_RESTARTS): used + 1}))?;
+        let summary = format!(
+            "{}: recomeço {}/{MAX_RESTARTS} após falha do ai-host ({error})",
+            role.name(),
+            used + 1
+        );
+        self.event(
+            run,
+            "agent_repair",
+            Some(role),
+            json!({
+                "summary": summary, "error": error, "restart": used + 1,
+                "limit": MAX_RESTARTS, "wait_s": pause.as_secs_f64(),
+            }),
+        )?;
+        (self.report)(&summary);
+        let until = Instant::now() + pause;
+        loop {
+            check_cancelled(&self.repo, &run.task.id)?;
+            if run.left() <= minimum {
+                return Err(deadline_error());
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(
+                left.min(Duration::from_millis(200))
+                    .min(run.left().saturating_sub(minimum)),
+            );
         }
     }
 
@@ -573,11 +663,16 @@ impl Flow<'_> {
             &run.done.tests,
             self.project,
         );
+        let mut interrupted = None;
         if let Some(error) = failure {
             let text = format!(
                 "O agente parou antes de concluir ({error}). Continue do que já está no disco."
             );
-            verdict.block(Issue::blocking("AGENT-UNFINISHED", text), 0.2);
+            if transient(error) {
+                interrupted = Some(Issue::blocking(AI_HOST_INTERRUPTED, text));
+            } else {
+                verdict.block(Issue::blocking("AGENT-UNFINISHED", text), 0.2);
+            }
         }
         let docs = documentation::review(self.project, &run.done.changed);
         if docs.validation != "passed" {
@@ -595,6 +690,8 @@ impl Flow<'_> {
                 .non_blocking_issues
                 .push(Issue::note(&format!("TEST-INTEGRITY-{:02}", i + 1), text));
         }
+        let mut issues = verdict.blocking_issues.clone();
+        issues.extend(interrupted.iter().cloned());
         let prompt = prompts::validator(
             &run.task,
             &Evidence {
@@ -603,11 +700,27 @@ impl Flow<'_> {
                 diff: &diff,
                 tests: &run.done.tests,
                 baseline_tests: &run.done.baseline_tests,
-                issues: &verdict.blocking_issues,
+                issues: &issues,
                 integrity: &findings,
             },
         );
-        let judged = match self.judge(run, &prompt)? {
+        let judgement = match self.judge(run, &prompt) {
+            Err(error @ Error::Unanswered { .. }) => {
+                if verdict.approved {
+                    run.task.last_score = None;
+                    self.repo.save(&mut run.task)?;
+                    run.done.verdict = None;
+                } else {
+                    self.record_validation(run, verdict)?;
+                }
+                return Err(error);
+            }
+            result => result?,
+        };
+        if let Some(issue) = interrupted {
+            verdict.block(issue, 0.2);
+        }
+        let judged = match judgement {
             Ok(judgement) => {
                 verdict.judge(judgement, self.policies.minimum_validation_score);
                 true
@@ -623,6 +736,11 @@ impl Flow<'_> {
             let issue = Issue::blocking("VALIDATOR-UNAVAILABLE", verdict.summary.as_str());
             verdict.block(issue, 0.5);
         }
+        self.record_validation(run, verdict)?;
+        Ok(usable)
+    }
+
+    fn record_validation(&mut self, run: &mut Run, verdict: Verdict) -> Result<()> {
         run.task.last_score = Some(verdict.score);
         self.repo.save(&mut run.task)?;
         self.repo
@@ -630,17 +748,27 @@ impl Flow<'_> {
         let data = json!({"status": verdict.status(), "score": verdict.score});
         self.event(run, "validation_completed", Some(Role::Validator), data)?;
         run.done.verdict = Some(verdict);
-        Ok(usable)
+        Ok(())
     }
 
     /// O erro de dentro é o motivo de não haver julgamento.
-    fn judge(&mut self, run: &Run, prompt: &str) -> Result<std::result::Result<Judgement, String>> {
+    fn judge(
+        &mut self,
+        run: &mut Run,
+        prompt: &str,
+    ) -> Result<std::result::Result<Judgement, String>> {
         if run.left() < MIN_AGENT_TIME {
             return Ok(Err("o prazo da tarefa acabou".into()));
         }
         let model = self.models.validator.clone();
         let format = validation::judgement_format();
-        let attempt = self.agent(run, Role::Validator, &model, prompt, Some(&format))?;
+        let attempt = loop {
+            let attempt = self.agent(run, Role::Validator, &model, prompt, Some(&format))?;
+            match &attempt.result {
+                Err(error) if transient(error) => self.restart(run, Role::Validator, error)?,
+                _ => break attempt,
+            }
+        };
         let same = attempt
             .models
             .iter()
@@ -665,6 +793,9 @@ impl Flow<'_> {
         };
         let mut seen = BTreeSet::new();
         for issue in &verdict.blocking_issues {
+            if issue.id == AI_HOST_INTERRUPTED {
+                continue;
+            }
             // O número da issue é só a posição dela na rodada; o texto é que identifica (bug-052).
             let text = issue.description.to_lowercase();
             let key: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -989,6 +1120,10 @@ fn record_test_progress(
         }
     };
     repo.add_event(id, &event)
+}
+
+fn transient(error: &Error) -> bool {
+    matches!(error, Error::AiHost(error) if error.is_transient())
 }
 
 fn check_cancelled(repo: &Repository, id: &str) -> Result<()> {

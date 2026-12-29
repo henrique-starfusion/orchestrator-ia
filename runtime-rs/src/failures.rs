@@ -25,6 +25,9 @@ pub(crate) fn digest(stdout: &str, stderr: &str) -> String {
             let line = re!(r"(\bin \d+(?:\.\d+)?s) \((?:\d+ days?, )?\d+:\d{2}:\d{2}\)").replace_all(&line, "${1}");
             let line = re!(r"\b(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?|\d{2}:\d{2}:\d{2}(?:\.\d+)?)\b").replace_all(&line, "<time>");
             let line = re!(r"\b\d+(?:\.\d+)?\s*(?:ns|µs|ms|s|sec|secs|seconds|m|min)\b").replace_all(&line, "<duration>");
+            let line = re!(r"^((?:# |ℹ )?duration_ms:?) [\d.]+$").replace_all(&line, "${1} <duration>");
+            let line = re!(r"^(Time:.*), estimated <duration>$").replace_all(&line, "${1}");
+            let line = re!(r"^((?:PASS |FAIL |[✓✕] ).*) \(<duration>\)$").replace_all(&line, "${1}");
             let line = re!(r"(Makefile:)\d+:").replace_all(&line, "${1}<line>:");
             let line = re!(r"(target[/\\][^\s]+[/\\]deps[/\\][^\s]+)-[0-9a-f]{8,}\b").replace_all(&line, "${1}-<hash>");
             re!(r"\b0x[0-9a-fA-F]+\b").replace_all(&line, "<address>").into_owned()
@@ -247,6 +250,12 @@ fn dotnet(text: &str) -> Option<Vec<String>> {
 }
 
 fn jest(text: &str) -> Option<Vec<String>> {
+    let test_totals =
+        re!(r"(?m)^Tests:[ \t]+(?:\d+ (?:failed|passed|skipped|todo|total)\b|no tests\b)");
+    let suite_totals = re!(r"(?m)^Test Suites:[ \t]+\d+ (?:failed|passed|skipped|total)\b");
+    if !test_totals.is_match(text) || !suite_totals.is_match(text) {
+        return None;
+    }
     let test_count = sum_matches(re!(r"(?m)^Tests:[ \t]*(\d+) failed\b"), text)?;
     let suite_count = sum_matches(re!(r"(?m)^Test Suites:[ \t]*(\d+) failed\b"), text)?;
     let mut names = Vec::new();
@@ -282,7 +291,7 @@ fn jest(text: &str) -> Option<Vec<String>> {
     if failed_suites != suite_count {
         return None;
     }
-    checked(names, test_count.checked_add(broken_suites)?)
+    (names.len() == test_count.checked_add(broken_suites)?).then_some(names)
 }
 
 fn vitest(text: &str) -> Option<Vec<String>> {
@@ -293,6 +302,11 @@ fn vitest(text: &str) -> Option<Vec<String>> {
     }
     let file_totals = re!(r"(?m)^[ \t]*Test Files[ \t]+(\d+) failed\b");
     let test_totals = re!(r"(?m)^[ \t]*Tests[ \t]+(\d+) failed\b");
+    if !file_totals.is_match(text)
+        && !re!(r"(?m)^[ \t]*Test Files[ \t]+(?:no tests|\d+ (?:passed|skipped))\b").is_match(text)
+    {
+        return None;
+    }
     let expected_files = sum_matches(file_totals, text)?;
     let expected_tests = sum_matches(test_totals, text)?;
     if !test_totals.is_match(text)
@@ -318,8 +332,7 @@ fn vitest(text: &str) -> Option<Vec<String>> {
             names.push(file.to_owned());
         }
     }
-    (expected_files > 0 && files.len() == expected_files && tests == expected_tests)
-        .then_some(names)
+    (files.len() == expected_files && tests == expected_tests).then_some(names)
 }
 
 fn npm_report(text: &str) -> (Option<Vec<String>>, bool) {
@@ -333,7 +346,7 @@ fn npm_report(text: &str) -> (Option<Vec<String>>, bool) {
         return (mocha(text), false);
     };
     let ambiguous = names.is_none();
-    (names, ambiguous)
+    (names.filter(|names| !names.is_empty()), ambiguous)
 }
 
 fn mocha(text: &str) -> Option<Vec<String>> {
@@ -361,12 +374,15 @@ fn node(text: &str) -> Option<(Option<Vec<String>>, bool)> {
     } else if text
         .lines()
         .any(|line| matches!(line, "✖ failing tests:" | "failing tests:"))
+        || re!(r"(?m)^ℹ fail \d+[ \t]*$").is_match(text)
     {
         node_spec(text)
     } else {
         return None;
     };
-    Some(parsed.map_or((None, true), |(names, ambiguous)| (Some(names), ambiguous)))
+    Some(parsed.map_or((None, true), |(names, ambiguous)| {
+        ((!names.is_empty()).then_some(names), ambiguous)
+    }))
 }
 
 fn node_file(location: &str) -> Option<String> {
@@ -386,7 +402,14 @@ fn node_name(file: &str, suites: impl Iterator<Item = impl AsRef<str>>, title: &
 }
 
 fn node_tap(text: &str) -> Option<(Vec<String>, bool)> {
-    let count = sum_matches(re!(r"(?m)^# fail (\d+)[ \t]*$"), text)?;
+    let totals = re!(r"(?m)^# fail (\d+)[ \t]*$");
+    if !totals.is_match(text) {
+        return None;
+    }
+    let count = sum_matches(totals, text)?;
+    if count == 0 && re!(r"(?m)^ *not ok \d+ - ").is_match(text) {
+        return None;
+    }
     let mut suites = Vec::new();
     let mut lines = text.lines().peekable();
     let mut names = Vec::new();
@@ -443,7 +466,7 @@ fn node_tap(text: &str) -> Option<(Vec<String>, bool)> {
             names.push(title.to_owned());
         }
     }
-    Some((checked(names, count)?, ambiguous))
+    (names.len() == count).then_some((names, ambiguous))
 }
 
 fn spec_title(line: &str) -> &str {
@@ -453,7 +476,21 @@ fn spec_title(line: &str) -> &str {
 }
 
 fn node_spec(text: &str) -> Option<(Vec<String>, bool)> {
-    let count = sum_matches(re!(r"(?m)^ℹ fail (\d+)[ \t]*$"), text)?;
+    let totals = re!(r"(?m)^ℹ fail (\d+)[ \t]*$");
+    if !totals.is_match(text) {
+        return None;
+    }
+    let count = sum_matches(totals, text)?;
+    if count == 0 {
+        let has_failure_marker = text
+            .lines()
+            .take_while(|line| !totals.is_match(line))
+            .any(|line| line.trim_start().starts_with('✖'));
+        let has_failure_section = text
+            .lines()
+            .any(|line| matches!(line, "✖ failing tests:" | "failing tests:"));
+        return (!has_failure_marker && !has_failure_section).then_some((Vec::new(), false));
+    }
     let mut lines = text.lines();
     let mut suites = Vec::new();
     let mut leaves = Vec::new();
@@ -495,7 +532,7 @@ fn node_spec(text: &str) -> Option<(Vec<String>, bool)> {
             .zip(&details)
             .all(|((leaf, _), (_, title))| leaf == title);
     let mut ambiguous = false;
-    let names = details
+    let names: Vec<_> = details
         .into_iter()
         .enumerate()
         .map(|(index, (file, title))| {
@@ -507,7 +544,7 @@ fn node_spec(text: &str) -> Option<(Vec<String>, bool)> {
             }
         })
         .collect();
-    Some((checked(names, count)?, ambiguous))
+    (names.len() == count).then_some((names, ambiguous))
 }
 
 #[cfg(test)]
@@ -524,6 +561,22 @@ mod tests {
 
     fn npm(text: &str) -> Option<Vec<String>> {
         npm_report(text).0
+    }
+
+    #[test]
+    fn inconsistent_zero_failure_reports_are_ambiguous() {
+        for output in [
+            "FAIL example.test.js\n  ● alpha\nTest Suites: 1 passed, 1 total\nTests: 1 passed, 1 total\n",
+            " FAIL  example.test.js > alpha\n Test Files  1 passed (1)\n      Tests  1 passed (1)\n",
+            "Unhandled Errors\n Test Files  1 passed (1)\n      Tests  1 passed (1)\n",
+            "TAP version 13\nok 1 - alpha\n# pass 1\n",
+            "TAP version 13\nnot ok 1 - alpha\n# fail 0\n",
+            "✖ alpha\nℹ fail 0\n",
+        ] {
+            assert_eq!(npm_report(output), (None, true), "{output}");
+        }
+        let (_, ambiguous) = npm_report("TAP version 13\nnot ok 1 - alpha\n# fail 1\n");
+        assert!(ambiguous);
     }
 
     #[test]

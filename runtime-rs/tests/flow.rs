@@ -73,14 +73,18 @@ fn start(
     observe: &mut dyn FnMut(&str),
 ) -> (Result<Summary>, Vec<Value>) {
     let server = Server::start(replies);
-    let host = AiHost::new(&server.url, "segredo", None, Duration::from_secs(10)).unwrap();
+    let host = AiHost::new(&server.url, "segredo", None, Duration::from_secs(10))
+        .unwrap()
+        .with_retry_unit(Duration::from_millis(1));
+    let mut policies = Policies::load(project).unwrap();
+    policies.restart_pause = Duration::from_millis(1);
     let database = database_path(project);
     let result = Flow {
         repo: Repository::open(&database).unwrap(),
         database: &database,
         host: &host,
         project,
-        policies: Policies::load(project).unwrap(),
+        policies,
         models,
         report: observe,
     }
@@ -200,6 +204,28 @@ fn plans_develops_tests_validates_and_corrects() {
     assert_eq!(count(dir.path(), "memories"), 1);
 }
 
+#[test]
+fn transient_executor_failure_restarts_the_conversation_in_the_same_iteration() {
+    let dir = project();
+    let (summary, bodies) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            calls(&[("read_file", json!({"path": "README.md"}))]),
+            error(504),
+            error(504),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(summary.task.iteration, 1);
+    assert_eq!(bodies[2], bodies[3]);
+    assert_eq!(bodies[4]["input"].as_array().unwrap().len(), 1);
+    assert!(summary.changed_files.iter().eq(["valor.txt"]));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_suite_that_already_failed_does_not_count_against_the_task() {
@@ -225,6 +251,63 @@ fn node_suite(dir: &Path, script: &str) {
     )
     .unwrap();
     fs::write(dir.join("suite.cjs"), script).unwrap();
+}
+
+#[test]
+fn identical_node_tap_errors_with_zero_failed_tests_are_preexisting() {
+    let dir = project();
+    node_suite(
+        dir.path(),
+        "const elapsed = require('node:fs').existsSync('valor.txt') ? 57.34 : 45.12; console.log(`TAP version 13\n# Subtest: sample\nok 1 - sample\n1..1\n# pass 1\n# fail 0\n# duration_ms ${elapsed}`); console.error('coverage below threshold'); process.exitCode = 1;",
+    );
+    let (summary, _) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(summary.tests[0].exit_code, Some(1));
+    assert_eq!(summary.tests[0].failure_kind, Some("preexisting"));
+}
+
+#[test]
+fn transient_corrector_failures_preserve_issues_and_test_output() {
+    let dir = project();
+    node_suite(
+        dir.path(),
+        "if (require('node:fs').existsSync('quebrado.txt')) { console.error('saída da suíte'); process.exitCode = 1; }",
+    );
+    let (summary, bodies) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            write("quebrado.txt", "1"),
+            done(),
+            verdict(false, &["problema apontado pelo validador"]),
+            error(504),
+            error(504),
+            error(504),
+            error(504),
+            calls(&[(
+                "run_command",
+                json!({"command": "node -e \"require('node:fs').unlinkSync('quebrado.txt')\""}),
+            )]),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(summary.task.iteration, 2);
+    assert_eq!(count(dir.path(), "test_runs"), 3);
+    for index in [4, 6, 8] {
+        assert_eq!(bodies[index]["input"].as_array().unwrap().len(), 1);
+        assert!(prompt(&bodies[index]).contains("problema apontado pelo validador"));
+        assert!(prompt(&bodies[index]).contains("saída da suíte"));
+    }
 }
 
 #[test]
@@ -462,6 +545,135 @@ fn committed_work_reaches_the_validator() {
     assert!(summary.changed_files.iter().eq(["valor.txt"]));
     let seen = prompt(&bodies[4]);
     assert!(seen.contains("-antigo\n+novo"), "{seen}");
+}
+
+#[test]
+fn the_ai_host_restart_budget_is_shared_with_the_validator() {
+    let dir = project();
+    node_suite(dir.path(), "console.log('suite ran');");
+    let (summary, bodies) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            error(504),
+            error(504),
+            write("valor.txt", "1"),
+            done(),
+            calls(&[("read_file", json!({"path": "valor.txt"}))]),
+            error(504),
+            error(504),
+            error(504),
+            error(504),
+            error(504),
+            error(504),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    assert_eq!(summary.task.error.as_deref(), Some("ai_host_unavailable"));
+    assert_eq!(summary.task.iteration, 1);
+    assert!(summary.changed_files.iter().eq(["valor.txt"]));
+    assert!(summary.validation.is_none());
+    assert_eq!(count(dir.path(), "test_runs"), 2);
+    assert_eq!(bodies[8]["input"].as_array().unwrap().len(), 1);
+    let repo = Repository::open(&database_path(dir.path())).unwrap();
+    let events = repo.list_events(&summary.task.id).unwrap();
+    let restarts: Vec<_> = events.iter().filter(|e| e.kind == "agent_repair").collect();
+    assert_eq!(restarts.len(), 3);
+    for (index, (event, role)) in restarts
+        .iter()
+        .zip(["executor", "validator", "validator"])
+        .enumerate()
+    {
+        assert_eq!(event.role.as_deref(), Some(role));
+        assert_eq!(event.data["restart"], json!(index + 1));
+        assert_eq!(event.data["wait_s"], json!([0.001, 0.002, 0.004][index]));
+        assert_eq!(event.data["error"], "HTTP 504");
+        assert!(!event.data.to_string().contains("valor.txt"));
+    }
+}
+
+#[test]
+fn an_interrupted_write_does_not_count_as_a_repeated_issue() {
+    let dir = project();
+    let (summary, _) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            error(504),
+            error(504),
+            verdict(true, &[]),
+            write("valor.txt", "2"),
+            error(504),
+            error(504),
+            verdict(true, &[]),
+            write("valor.txt", "3"),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(summary.task.iteration, 3);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("valor.txt")).unwrap(),
+        "3"
+    );
+}
+
+#[test]
+fn the_restart_budget_survives_a_user_answer() {
+    let dir = project();
+    let path = dir.path();
+    let (waiting, _) = run(
+        path,
+        vec![
+            text("plano"),
+            error(504),
+            error(504),
+            report("needs_decision", "", json!({"question": "Qual valor?"})),
+        ],
+    );
+    assert_eq!(waiting.task.status, TaskState::WaitingForUser);
+    let mut repo = Repository::open(&database_path(path)).unwrap();
+    let task = orchestrator_runtime::request::answer(&mut repo, &waiting.task.id, "três").unwrap();
+    let mut replies = vec![text("plano")];
+    replies.extend((0..6).map(|_| error(504)));
+    let (result, _) = start(path, task, models(), replies, &mut |_| {});
+    let summary = result.unwrap();
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    assert_eq!(summary.task.error.as_deref(), Some("ai_host_unavailable"));
+    assert_eq!(summary.task.analysis.unwrap()["ai_host_restarts"], 3);
+}
+
+#[test]
+fn validator_rejects_the_provider_that_corrected_files_via_command() {
+    let dir = project();
+    let (status, mut correction) = calls(&[(
+        "run_command",
+        json!({"command": "node -e \"require('node:fs').writeFileSync('valor.txt', '2')\""}),
+    )]);
+    correction["model"] = json!("claude/default");
+    let (summary, _) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(false, &["valor.txt deve conter 2"]),
+            (status, correction),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("valor.txt")).unwrap(),
+        "2"
+    );
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    assert_eq!(
+        summary.task.error.as_deref(),
+        Some("independent_validation_unavailable")
+    );
 }
 
 #[test]

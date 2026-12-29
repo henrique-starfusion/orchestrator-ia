@@ -96,8 +96,12 @@ comando, a pasta, se é uma execução de base e o tempo decorrido em segundos.
    Uma lista inconsistente do Jest ou Vitest, uma falha do `node:test` sem origem
    identificável ou um nome ambíguo do pytest torna inconclusiva a comparação que
    não encontrou falhas novas. Quando a saída não lista os testes individuais, como
-   em um erro de coleta do pytest, o runtime pode comparar a saída normalizada. Uma
-   falha nova ou uma comparação inconclusiva (`not_compared`) bloqueia a tarefa. Em
+   em um erro de coleta do pytest, o runtime pode comparar a saída normalizada.
+   Se Jest, Vitest ou `node:test` informam totais consistentes com zero falhas e o
+   comando sai com erro, a falha é preexistente quando a saída normalizada e o
+   código de saída coincidem com os da base. Erros não tratados do Vitest mantêm
+   a comparação inconclusiva. Uma falha nova ou uma comparação inconclusiva
+   (`not_compared`) bloqueia a tarefa. Em
    ambas as fases, cada suíte tem o prazo de `agent_timeout_by_role.tester`
    em `policies.json` (600 segundos por padrão), limitado pelo prazo restante da tarefa.
    O resultado e o pedido ao validador indicam as suítes interrompidas pelo prazo
@@ -106,6 +110,17 @@ comando, a pasta, se é uma execução de base e o tempo decorrido em segundos.
 5. **Corrigir**: suíte quebrada ou reprovação volta ao executor e repete 3 e 4, até
    aprovar ou chegar ao limite de voltas.
 
+Depois que o cliente esgota as repetições do turno, erros de transporte e
+respostas 429, 502, 503 ou 504 permitem recomeçar com uma conversa nova.
+Executor e corretor recomeçam na mesma volta se aquela chamada não alterou
+arquivos. Se alterou, o runtime testa e valida o que ficou no disco. O
+validador recomeça com os resultados dos testes já executados. O limite
+compartilhado é de três recomeços por tarefa, inclusive após `resume`, com
+esperas de 15, 30 e 60 segundos sujeitas ao prazo e ao cancelamento. Ao esgotar
+o limite, a tarefa termina `INCOMPLETE` com o motivo `ai_host_unavailable` e
+os arquivos alterados aparecem no resultado. Cada recomeço aparece em
+`task logs`.
+
 `run` sai com 0 só quando a tarefa foi concluída, com 3 quando espera uma resposta
 (use `resume`) e com 130 em Ctrl+C, que cancela a tarefa. Um projeto executa uma tarefa
 por vez: enquanto não há fila, a segunda é recusada. `cancel` libera o projeto, e uma
@@ -113,8 +128,9 @@ tarefa sem sinal de vida há 15 minutos é encerrada pela próxima.
 
 ## Diferenças intencionais em relação ao Python
 
-- Sem validação independente a tarefa termina INCOMPLETE, nunca aprovada. Vale também
-  quando o ai-host troca a rota e o validador acaba no provedor de quem escreveu.
+- A aprovação exige validação independente. Respostas do provedor que escreveu o
+  código são recusadas. Falhas passageiras do validador usam o limite de recomeços
+  da tarefa.
 - O plano do modelo chega ao executor. No Python ele se perdia.
 - Relatório do executor e veredito vêm em JSON com esquema, não extraídos por regex.
 - Projeto sem README não é reprovado por isso; no Python ele nunca concluía.

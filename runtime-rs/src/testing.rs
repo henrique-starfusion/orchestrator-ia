@@ -454,6 +454,78 @@ fn identical_pytest_collection_errors_are_preexisting() {
     assert!(!run.is_blocking());
 }
 
+#[cfg(test)]
+#[test]
+fn npm_non_test_errors_are_compared_by_output_and_exit_code() {
+    let reports = [
+        (
+            "Jest",
+            "PASS sample.test.js (12 ms)\nTest Suites: 1 passed, 1 total\nTests:       1 passed, 1 total\nTime:        0.25 s, estimated 1 s\n",
+            "PASS sample.test.js\nTest Suites: 1 passed, 1 total\nTests:       1 passed, 1 total\nTime:        0.33 s\n",
+        ),
+        (
+            "Vitest",
+            " ✓ sample.test.js (1 test) 12ms\n Test Files  1 passed (1)\n      Tests  1 passed (1)\n",
+            " ✓ sample.test.js (1 test) 24ms\n Test Files  1 passed (1)\n      Tests  1 passed (1)\n",
+        ),
+        (
+            "node TAP",
+            "TAP version 13\n# Subtest: sample\nok 1 - sample\n  ---\n  duration_ms: 12.4\n  ...\n1..1\n# pass 1\n# fail 0\n# duration_ms 45.12\n",
+            "TAP version 13\n# Subtest: sample\nok 1 - sample\n  ---\n  duration_ms: 17.8\n  ...\n1..1\n# pass 1\n# fail 0\n# duration_ms 57.34\n",
+        ),
+        (
+            "node spec",
+            "✔ sample (12.4ms)\nℹ pass 1\nℹ fail 0\nℹ duration_ms 45.12\n",
+            "✔ sample (17.8ms)\nℹ pass 1\nℹ fail 0\nℹ duration_ms 57.34\n",
+        ),
+    ];
+    let run = |stdout: &str, stderr: &str, exit_code| {
+        let args = ["npm".to_owned(), "test".to_owned()];
+        let (failures, failures_ambiguous) = failures::parse(&args, stdout, stderr);
+        TestRun {
+            command: args.join(" "),
+            exit_code: Some(exit_code),
+            duration_s: 0.0,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            status: "failed",
+            discovery_source: "package.json".into(),
+            dir: String::new(),
+            failure_kind: Some("introduced"),
+            failures,
+            failures_ambiguous,
+            new_failures: Vec::new(),
+            output_digest: Some(failures::digest(stdout, stderr)),
+            note: String::new(),
+        }
+    };
+    let lint_output = "✔ sample (12.4ms)\nℹ pass 1\nℹ fail 0\nℹ duration_ms 45.12\n\n✖ 1 problem (1 error, 0 warnings)\n";
+    let mut current = run(lint_output, "", 1);
+    let baseline = [current.clone()];
+    classify(&mut current, &baseline);
+    assert_eq!(
+        current.failure_kind,
+        Some("preexisting"),
+        "node spec + ESLint"
+    );
+
+    for (tool, before, after) in reports {
+        let baseline = [run(before, "coverage: 72%", 1)];
+        for (output, error, code, expected) in [
+            (before, "coverage: 72%", 1, "preexisting"),
+            (after, "coverage: 72%", 1, "preexisting"),
+            (after, "coverage: 67%", 1, "not_compared"),
+            (after, "coverage: 72%", 2, "not_compared"),
+        ] {
+            let mut current = run(output, error, code);
+            classify(&mut current, &baseline);
+            assert_eq!(current.failure_kind, Some(expected), "{tool}");
+            assert!(!current.failures_ambiguous, "{tool}");
+            assert!(current.failures.is_none(), "{tool}");
+        }
+    }
+}
+
 fn run_suite(
     project: &Path,
     suite: &Suite,

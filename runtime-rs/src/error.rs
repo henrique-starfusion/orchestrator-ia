@@ -52,6 +52,11 @@ pub enum Error {
     AgentUnfinished(String),
     #[error("O prazo de {0} s do agente terminou.")]
     AgentDeadline(u64),
+    #[error("{detail}")]
+    Unanswered {
+        reason: &'static str,
+        detail: String,
+    },
     #[error("Banco de dados: {0}")]
     Database(#[from] rusqlite::Error),
     #[error("JSON: {0}")]

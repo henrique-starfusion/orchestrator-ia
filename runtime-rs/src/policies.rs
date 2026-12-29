@@ -11,6 +11,7 @@ pub struct Policies {
     pub max_plan_continuations: usize,
     pub minimum_validation_score: f64,
     pub maximum_duration_seconds: i64,
+    pub restart_pause: Duration,
     /// Planejador, executor, corretor, validador e testes, em segundos.
     timeouts: [(&'static str, u64); 5],
 }
@@ -23,6 +24,7 @@ impl Default for Policies {
             max_plan_continuations: 5,
             minimum_validation_score: 0.9,
             maximum_duration_seconds: 3600,
+            restart_pause: Duration::from_secs(15),
             timeouts: [
                 ("planner", 900),
                 ("executor", 2400),

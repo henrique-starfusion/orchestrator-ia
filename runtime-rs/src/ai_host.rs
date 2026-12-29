@@ -45,6 +45,8 @@ pub enum CallError {
     Transport(String),
     #[error("Resposta do ai-host fora do contrato: {0}")]
     Contract(String),
+    #[error("Prazo do agente esgotado")]
+    Deadline,
 }
 
 impl CallError {
@@ -61,6 +63,16 @@ impl CallError {
         }
     }
 
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Status {
+                status: 429 | 502 | 503 | 504,
+                ..
+            } | Self::Transport(_)
+        )
+    }
+
     /// Repetir um turno só custa cota do modelo: nenhuma função foi executada ainda.
     fn attempts(&self) -> u32 {
         match self {
@@ -73,7 +85,7 @@ impl CallError {
                 _ => 1,
             },
             Self::Transport(_) => 2,
-            Self::Contract(_) => 1,
+            Self::Contract(_) | Self::Deadline => 1,
         }
     }
 }
@@ -174,6 +186,7 @@ pub struct AiHost {
     authorization: String,
     token: String,
     timeout: Duration,
+    retry_unit: Duration,
 }
 
 impl AiHost {
@@ -273,7 +286,13 @@ impl AiHost {
             authorization: format!("Bearer {token}"),
             token: token.to_owned(),
             timeout,
+            retry_unit: Duration::from_secs(1),
         })
+    }
+
+    pub fn with_retry_unit(mut self, unit: Duration) -> Self {
+        self.retry_unit = unit;
+        self
     }
 
     /// Um turno do modelo, repetido com espera quando o ai-host está ocupado.
@@ -289,7 +308,7 @@ impl AiHost {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(CallError::Transport("prazo do agente esgotado".into()));
+                return Err(CallError::Deadline);
             }
             let error = match self.post(body.as_bytes(), self.timeout.min(left)) {
                 Ok(value) => {
@@ -301,9 +320,12 @@ impl AiHost {
                 }
                 Err(error) => error,
             };
-            let pause = Duration::from_secs(1 << attempt.min(5));
-            if attempt >= error.attempts() || Instant::now() + pause >= deadline {
+            if attempt >= error.attempts() {
                 return Err(error);
+            }
+            let pause = self.retry_unit.saturating_mul(1 << attempt.min(5));
+            if pause >= deadline.saturating_duration_since(Instant::now()) {
+                return Err(CallError::Deadline);
             }
             sleep(pause);
             attempt += 1;
