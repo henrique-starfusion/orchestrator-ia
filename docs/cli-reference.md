@@ -202,7 +202,7 @@ Fluxo:
 
 Versões iguais: sincroniza **somente o que falta** (aditivo).  
 Pacote mais novo: backup + upgrade de VERSION.  
-`-Force`: reaplica arquivos managed.
+Com `-Force`, o update reaplica arquivos gerenciados, preserva arquivos `user-owned` existentes e acrescenta chaves ausentes ao JSON válido em modo `merge`.
 
 `upgrade` é alias de `update`.
 
@@ -266,7 +266,7 @@ orchestrator-ia.bat repair -ProjectPath C:\dev\meu-app
 orchestrator-ia.bat repair -DryRun
 ```
 
-Força re-aplicação do manifest com `-Force` interno.
+Reaplica arquivos gerenciados, restaura JSON vazio ou inválido em modo `merge` e preserva configurações válidas e arquivos `user-owned` existentes.
 
 ---
 
@@ -347,7 +347,7 @@ A execução é sempre acompanhada: a saída do agente filho é transmitida ao v
 | Parâmetro | Tipo | Descrição |
 |---|---|---|
 | `-DryRun` | switch | Simula; não grava lock nem copia arquivos |
-| `-Force` | switch | Sobrescreve managed/generated; força migração legada |
+| `-Force` | switch | Sobrescreve `managed` e `generated`, preserva `user-owned` e valores existentes no JSON válido em modo `merge` e força a migração legada. |
 | `-NonInteractive` | switch | Reservado para automação |
 | `-PackageRoot` | string | Raiz do pacote orchestrator-ia (padrão: pai de `scripts/`) |
 

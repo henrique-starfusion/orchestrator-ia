@@ -135,7 +135,7 @@ Biblioteca compartilhada. Funções principais:
 | `Read-PackageVersion` / `Read-WorkspaceVersion` | Lê arquivos VERSION |
 | `Compare-SemVer` | Compara semver (System.Version) |
 | `Import-Manifest` / `Apply-Manifest` | Aplica entradas do manifest |
-| `Copy-TemplateTree` | Copia árvore template (skip se existe, salvo `-Force`) |
+| `Copy-TemplateTree` | Copia arquivos ausentes. Com `-Force`, reaplica o template e preserva arquivos existentes em modo `user-owned` e `merge`, com restauração de JSON vazio ou inválido. |
 | `Copy-ManagedFile` | Copia unitária respeitando modo |
 | `Test-PackageIntegrity` | Valida manifest + sources |
 | `New-BackupBundle` / backups | Snapshots em `.orchestrator/backups/` |
@@ -152,12 +152,12 @@ Cada entrada em `package/manifest.json` tem um `mode`:
 | Modo | Comportamento no install |
 |---|---|
 | `managed` | Copia se ausente; skip se existe (use `-Force` para sobrescrever) |
-| `merge` | Copia só se destino ausente (preserva customizações) |
+| `merge` | Copia quando o destino está ausente. Em objetos JSON existentes, acrescenta recursivamente as chaves ausentes e preserva seus valores. |
 | `generated` | Copia se ausente; skip se existe (ex.: `detected.json`, `tools/registry.json`) |
 | `user-owned` | Nunca sobrescreve destino existente |
 | `runtime` | Reservado para artefatos de execução |
 
-O `repair` força re-aplicação com `-Force` nos modos gerenciados.
+O `repair` reaplica arquivos gerenciados, restaura JSON vazio ou inválido em modo `merge` e preserva configurações válidas e arquivos `user-owned` existentes.
 
 ---
 

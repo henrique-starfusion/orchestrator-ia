@@ -288,6 +288,21 @@ function Merge-JsonObjectAdditive {
     return $changed
 }
 
+function Test-JsonFileReadable {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $false }
+
+    try {
+        $raw | ConvertFrom-Json -ErrorAction Stop | Out-Null
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
 function Merge-JsonFileAdditive {
     <#
     .SYNOPSIS
@@ -515,6 +530,14 @@ function Copy-TemplateTree {
         throw ('Template root not found: {0}' -f $sourceRoot)
     }
 
+    $modeByDestination = @{}
+    if ($Force.IsPresent) {
+        $manifest = Import-Manifest -PackageRoot $PackageRoot
+        foreach ($entry in $manifest.files) {
+            $modeByDestination[($entry.destination -replace '\\', '/')] = $entry.mode
+        }
+    }
+
     Ensure-Directory -Path $destRoot | Out-Null
     $copied = 0
     $skipped = 0
@@ -524,9 +547,25 @@ function Copy-TemplateTree {
         $destPath = Join-Path $destRoot $relative
         $destExists = Test-Path -LiteralPath $destPath
 
-        if ($destExists -and -not $Force.IsPresent) {
-            $skipped++
-            return
+        if ($destExists) {
+            $key = '.orchestrator/' + ($relative -replace '\\', '/')
+            $mode = $modeByDestination[$key]
+            if (-not $Force.IsPresent -or $mode -eq 'user-owned') {
+                $skipped++
+                return
+            }
+
+            if ($mode -eq 'merge') {
+                # Leave existing content for Apply-Manifest, except broken JSON.
+                if ([IO.Path]::GetExtension($destPath) -ne '.json' -or
+                    (Test-JsonFileReadable -Path $destPath)) {
+                    $skipped++
+                    return
+                }
+                if (-not $DryRun.IsPresent) {
+                    Write-Host ('[AVISO] Restaurando JSON invalido ou vazio: {0}' -f $destPath)
+                }
+            }
         }
 
         if ($DryRun.IsPresent) {
