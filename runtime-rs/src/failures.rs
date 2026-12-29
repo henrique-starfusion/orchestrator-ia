@@ -63,17 +63,25 @@ pub(crate) fn difference(before: &[String], after: &[String]) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn parse(args: &[String], stdout: &str, stderr: &str) -> Option<Vec<String>> {
-    let mut names = match args.first()?.as_str() {
-        "cargo" => cargo(stdout, stderr),
-        "pytest" => pytest(stdout),
-        "python" if args.get(2).is_some_and(|arg| arg == "pytest") => pytest(stdout),
-        "dotnet" => dotnet(stdout),
-        "npm" => npm(&format!("{stdout}\n{stderr}")),
-        _ => None,
-    }?;
-    names.sort_unstable();
-    Some(names)
+pub(crate) fn parse(args: &[String], stdout: &str, stderr: &str) -> (Option<Vec<String>>, bool) {
+    let (mut names, ambiguous) = match args.first().map(String::as_str) {
+        Some("cargo") => (cargo(stdout, stderr), false),
+        Some("pytest") => pytest_report(stdout),
+        Some("python") if args.get(2).is_some_and(|arg| arg == "pytest") => pytest_report(stdout),
+        Some("dotnet") => (dotnet(stdout), false),
+        Some("npm") => npm_report(&format!("{stdout}\n{stderr}")),
+        _ => (None, false),
+    };
+    if let Some(names) = &mut names {
+        names.sort_unstable();
+    }
+    (names, ambiguous)
+}
+
+fn pytest_report(stdout: &str) -> (Option<Vec<String>>, bool) {
+    let mut ambiguous = false;
+    let names = pytest(stdout, &mut ambiguous);
+    (names, ambiguous)
 }
 
 fn checked(names: Vec<String>, expected: usize) -> Option<Vec<String>> {
@@ -147,8 +155,19 @@ fn cargo(stdout: &str, stderr: &str) -> Option<Vec<String>> {
     (failed_targets >= errors.max(summary) && !names.is_empty()).then_some(names)
 }
 
-fn pytest(text: &str) -> Option<Vec<String>> {
-    let (_, summary) = text.rsplit_once("short test summary info")?;
+fn pytest(text: &str, ambiguous: &mut bool) -> Option<Vec<String>> {
+    let (details, summary) = text.rsplit_once("short test summary info")?;
+    let headings: std::collections::BTreeSet<_> = re!(r"(?m)^_{2,}[ \t]+(.+?)[ \t]+_{2,}[ \t]*$")
+        .captures_iter(details)
+        .filter_map(|row| row.get(1))
+        .map(|heading| {
+            let title = heading.as_str();
+            ["ERROR at setup of ", "ERROR at teardown of "]
+                .iter()
+                .find_map(|prefix| title.strip_prefix(prefix))
+                .unwrap_or(title)
+        })
+        .collect();
     let footer = summary.lines().rev().find(|line| {
         re!(r"\bin \d+(?:\.\d+)?s(?: \((?:\d+ days?, )?\d+:\d{2}:\d{2}\))?(?:\s*=+)?\s*$")
             .is_match(line)
@@ -160,24 +179,59 @@ fn pytest(text: &str) -> Option<Vec<String>> {
     let names = re!(r"(?m)^(FAILED|ERROR) (.+)$")
         .captures_iter(summary)
         .map(|row| {
-            let name = &row[2];
-            let mut depth = 0_usize;
-            let mut end = name.len();
-            for (index, ch) in name.char_indices() {
-                match ch {
-                    '[' => depth += 1,
-                    ']' => depth = depth.saturating_sub(1),
-                    ' ' if depth == 0 && name[index..].starts_with(" - ") => {
-                        end = index;
-                        break;
-                    }
-                    _ => {}
+            let name = pytest_name(&row[2], &headings);
+            *ambiguous |= name.is_none();
+            name.map(|name| format!("{} {name}", &row[1]))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    checked(names, expected)
+}
+
+fn pytest_name<'a>(line: &'a str, headings: &std::collections::BTreeSet<&str>) -> Option<&'a str> {
+    let first = line.split_once(" - ").map_or(line, |(name, _)| name);
+    let Some(open) = first.find('[') else {
+        return Some(first);
+    };
+    let prefix = &line[..open];
+    let parts: Vec<_> = prefix.split("::").skip(1).collect();
+    let qualified = parts.join(".");
+    let test = parts.last().copied().unwrap_or(prefix);
+    let mut candidates = Vec::new();
+    let mut matched = Vec::new();
+    let mut balanced = None;
+    let mut depth = 0_usize;
+    for (index, ch) in line[open..].char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                let end = open + index + 1;
+                if end != line.len() && !line[end..].starts_with(" - ") {
+                    continue;
+                }
+                let parameter = &line[open..end];
+                candidates.push(end);
+                if headings.contains(format!("{test}{parameter}").as_str())
+                    || headings.contains(format!("{qualified}{parameter}").as_str())
+                {
+                    matched.push(end);
+                }
+                if depth == 0 && balanced.is_none() {
+                    balanced = Some(end);
                 }
             }
-            format!("{} {}", &row[1], &name[..end])
-        })
-        .collect();
-    checked(names, expected)
+            _ => {}
+        }
+    }
+    let end = match matched.as_slice() {
+        [end] => Some(*end),
+        [] => balanced.or(match candidates.as_slice() {
+            [end] => Some(*end),
+            _ => None,
+        }),
+        _ => None,
+    }?;
+    Some(&line[..end])
 }
 
 fn dotnet(text: &str) -> Option<Vec<String>> {
@@ -192,52 +246,97 @@ fn dotnet(text: &str) -> Option<Vec<String>> {
     checked(names, expected)
 }
 
-fn npm(text: &str) -> Option<Vec<String>> {
-    if re!(r"(?m)^Tests:\s").is_match(text) {
-        let test_count = sum_matches(re!(r"(?m)^Tests:\s*(\d+) failed"), text)?;
-        let suite_count = sum_matches(re!(r"(?m)^Test Suites:\s*(\d+) failed"), text)?;
-        let mut names = Vec::new();
-        let mut broken_suites = 0;
-        let mut failed_suites = 0;
-        let mut current = "";
-        for line in text.lines() {
-            if let Some(file) = line.strip_prefix("FAIL ") {
-                current = file.split_whitespace().next()?;
-                failed_suites += 1;
-            } else if let Some(title) = line.trim_start().strip_prefix("● ") {
-                if current.is_empty() {
-                    return None;
-                }
-                if title == "Test suite failed to run" {
-                    broken_suites += 1;
-                }
-                names.push(format!("{current} :: {title}"));
+fn jest(text: &str) -> Option<Vec<String>> {
+    let test_count = sum_matches(re!(r"(?m)^Tests:[ \t]*(\d+) failed\b"), text)?;
+    let suite_count = sum_matches(re!(r"(?m)^Test Suites:[ \t]*(\d+) failed\b"), text)?;
+    let mut names = Vec::new();
+    let mut broken_suites = 0;
+    let mut failed_suites = 0;
+    let mut current = None;
+    let mut in_summary = false;
+    for line in text.lines() {
+        if line.trim() == "Summary of all failing tests" {
+            in_summary = true;
+            current = None;
+        } else if line.starts_with("Test Suites:") {
+            in_summary = false;
+            current = None;
+        } else if in_summary {
+            continue;
+        } else if let Some(file) = line.strip_prefix("FAIL ") {
+            current = Some(file.split_whitespace().next()?);
+            failed_suites += 1;
+        } else if line.starts_with("PASS ") {
+            current = None;
+        } else if let Some(title) = line.trim_start().strip_prefix("● ") {
+            if title == "Console" {
+                continue;
             }
+            let file = current?;
+            if title == "Test suite failed to run" {
+                broken_suites += 1;
+            }
+            names.push(format!("{file} :: {title}"));
         }
-        if failed_suites != suite_count {
-            return None;
-        }
-        return checked(names, test_count.checked_add(broken_suites)?);
     }
-    if re!(r"(?m)^\s*Test Files\s+").is_match(text) {
-        let tests = sum_matches(re!(r"(?m)^\s*Tests\s+(\d+) failed"), text)?;
-        let names = re!(r"(?m)^\s*FAIL\s+(\S+)(?:\s+>\s+(.+))?\s*$")
-            .captures_iter(text)
-            .map(|row| {
-                row.get(2).map_or_else(
-                    || row[1].to_owned(),
-                    |name| format!("{} :: {}", &row[1], name.as_str()),
-                )
-            })
-            .collect::<Vec<_>>();
-        if names.iter().filter(|name| name.contains(" :: ")).count() != tests {
-            return None;
-        }
-        return checked(
-            names.clone(),
-            tests + names.iter().filter(|name| !name.contains(" :: ")).count(),
-        );
+    if failed_suites != suite_count {
+        return None;
     }
+    checked(names, test_count.checked_add(broken_suites)?)
+}
+
+fn vitest(text: &str) -> Option<Vec<String>> {
+    if re!(r"(?m)^[^\p{L}\p{N}\r\n]*Unhandled Errors\b|^[ \t]*Errors[ \t]+[1-9]\d* errors?\b")
+        .is_match(text)
+    {
+        return None;
+    }
+    let file_totals = re!(r"(?m)^[ \t]*Test Files[ \t]+(\d+) failed\b");
+    let test_totals = re!(r"(?m)^[ \t]*Tests[ \t]+(\d+) failed\b");
+    let expected_files = sum_matches(file_totals, text)?;
+    let expected_tests = sum_matches(test_totals, text)?;
+    if !test_totals.is_match(text)
+        && !re!(r"(?m)^[ \t]*Tests[ \t]+(?:no tests|\d+ (?:passed|skipped|todo))\b").is_match(text)
+    {
+        return None;
+    }
+    let mut files = std::collections::BTreeSet::new();
+    let mut names = Vec::new();
+    let mut tests = 0;
+    for line in text.lines().map(str::trim) {
+        if !re!(r"^FAIL(?:[ \t]|$)").is_match(line) {
+            continue;
+        }
+        let row = re!(r"^FAIL[ \t]+(\S+)(?:[ \t]+>[ \t]+(.+)|[ \t]+\[[ \t]+(.+?)[ \t]+\])?$")
+            .captures(line)?;
+        let file = row.get(1)?.as_str();
+        files.insert(file);
+        if let Some(title) = row.get(2) {
+            tests += 1;
+            names.push(format!("{file} :: {}", title.as_str()));
+        } else {
+            names.push(file.to_owned());
+        }
+    }
+    (expected_files > 0 && files.len() == expected_files && tests == expected_tests)
+        .then_some(names)
+}
+
+fn npm_report(text: &str) -> (Option<Vec<String>>, bool) {
+    let names = if re!(r"(?m)^Tests:[ \t]").is_match(text) {
+        jest(text)
+    } else if re!(r"(?m)^[ \t]*Test Files[ \t]+").is_match(text) {
+        vitest(text)
+    } else if let Some(report) = node(text) {
+        return report;
+    } else {
+        return (mocha(text), false);
+    };
+    let ambiguous = names.is_none();
+    (names, ambiguous)
+}
+
+fn mocha(text: &str) -> Option<Vec<String>> {
     if let Some(row) = re!(r"(?m)^\s*(\d+) failing\s*$").captures(text) {
         let details = &text[row.get(0)?.end()..];
         let names = re!(r"(?m)^  \d+\) (.+?(?:\n {7,}\S[^\n]*?)*?):[ \t]*$")
@@ -252,30 +351,180 @@ fn npm(text: &str) -> Option<Vec<String>> {
             .collect();
         return checked(names, row[1].parse().ok()?);
     }
-    if text.contains("TAP version") {
-        let count = sum_matches(re!(r"(?m)^# fail (\d+)\s*$"), text)?;
-        let names = re!(r"(?m)^ *not ok \d+ - (.+)$")
-            .captures_iter(text)
-            .map(|row| row[1].to_owned())
-            .collect();
-        return checked(names, count);
+    None
+}
+
+// A saída reconhecida pode listar falhas sem identificar a origem de todas elas.
+fn node(text: &str) -> Option<(Option<Vec<String>>, bool)> {
+    let parsed = if text.lines().any(|line| line.starts_with("TAP version ")) {
+        node_tap(text)
+    } else if text
+        .lines()
+        .any(|line| matches!(line, "✖ failing tests:" | "failing tests:"))
+    {
+        node_spec(text)
+    } else {
+        return None;
+    };
+    Some(parsed.map_or((None, true), |(names, ambiguous)| (Some(names), ambiguous)))
+}
+
+fn node_file(location: &str) -> Option<String> {
+    let row = re!(r"^(.+):\d+:\d+$").captures(location)?;
+    Some(row[1].replace("\\\\", "\\").replace('\\', "/"))
+}
+
+fn node_name(file: &str, suites: impl Iterator<Item = impl AsRef<str>>, title: &str) -> String {
+    let mut name = file.to_owned();
+    for suite in suites {
+        name.push_str(" :: ");
+        name.push_str(suite.as_ref());
     }
-    let count = sum_matches(re!(r"(?m)^ℹ fail (\d+)\s*$"), text)?;
-    let (_, details) = text.split_once("failing tests:")?;
-    let names = re!(r"(?m)^✖ ([^\n]+)$")
-        .captures_iter(details)
-        .map(|row| {
-            re!(r" \(\d+(?:\.\d+)?ms\)$")
-                .replace(&row[1], "")
-                .into_owned()
+    name.push_str(" :: ");
+    name.push_str(title);
+    name
+}
+
+fn node_tap(text: &str) -> Option<(Vec<String>, bool)> {
+    let count = sum_matches(re!(r"(?m)^# fail (\d+)[ \t]*$"), text)?;
+    let mut suites = Vec::new();
+    let mut lines = text.lines().peekable();
+    let mut names = Vec::new();
+    let mut ambiguous = false;
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        if let Some(title) = trimmed.strip_prefix("# Subtest: ") {
+            suites.retain(|&(level, _)| level < indent);
+            suites.push((indent, title));
+            continue;
+        }
+        let Some(row) = re!(r"^(not ok|ok) \d+ - (.+)$").captures(trimmed) else {
+            continue;
+        };
+        suites.retain(|&(level, _)| level < indent);
+        if &row[1] == "ok" {
+            continue;
+        }
+        let mut file = None;
+        let mut suite = false;
+        let mut children_failed = false;
+        if lines.peek().is_some_and(|line| line.trim() == "---") {
+            lines.next();
+            for diagnostic in lines.by_ref() {
+                if diagnostic.trim() == "..." {
+                    break;
+                }
+                if diagnostic.len() - diagnostic.trim_start_matches(' ').len() != indent + 2 {
+                    continue;
+                }
+                let diagnostic = diagnostic.trim();
+                suite |= diagnostic == "type: 'suite'";
+                children_failed |= diagnostic == "failureType: 'subtestsFailed'";
+                if let Some(location) = diagnostic.strip_prefix("location: ") {
+                    file = node_file(location.trim_matches(['\'', '"']));
+                }
+            }
+        }
+        if suite && children_failed {
+            continue;
+        }
+        let title = &row[2];
+        if let Some(file) = file
+            .filter(|_| indent == 0 || suites.last().is_some_and(|&(level, _)| level + 4 == indent))
+        {
+            names.push(node_name(
+                &file,
+                suites.iter().map(|&(_, name)| name),
+                title,
+            ));
+        } else {
+            ambiguous = true;
+            names.push(title.to_owned());
+        }
+    }
+    Some((checked(names, count)?, ambiguous))
+}
+
+fn spec_title(line: &str) -> &str {
+    re!(r" \(\d+(?:\.\d+)?ms\)$")
+        .find(line)
+        .map_or(line, |duration| &line[..duration.start()])
+}
+
+fn node_spec(text: &str) -> Option<(Vec<String>, bool)> {
+    let count = sum_matches(re!(r"(?m)^ℹ fail (\d+)[ \t]*$"), text)?;
+    let mut lines = text.lines();
+    let mut suites = Vec::new();
+    let mut leaves = Vec::new();
+    for line in lines.by_ref() {
+        if matches!(line, "✖ failing tests:" | "failing tests:") {
+            break;
+        }
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        let Some((mark, title)) = trimmed.split_once(' ') else {
+            continue;
+        };
+        if !matches!(mark, "▶" | "✖" | "✔") {
+            continue;
+        }
+        let title = spec_title(title);
+        let closes_suite = suites
+            .iter()
+            .any(|&(level, name)| level == indent && name == title);
+        suites.retain(|&(level, _)| level < indent);
+        if mark == "▶" {
+            suites.push((indent, title));
+        } else if mark == "✖" && !closes_suite {
+            leaves.push((title, suites.clone()));
+        }
+    }
+    let mut file = None;
+    let mut details = Vec::new();
+    for line in lines {
+        if let Some(location) = line.strip_prefix("test at ") {
+            file = node_file(location);
+        } else if let Some(title) = line.strip_prefix("✖ ") {
+            details.push((file.take(), spec_title(title)));
+        }
+    }
+    let tree_matches = leaves.len() == details.len()
+        && leaves
+            .iter()
+            .zip(&details)
+            .all(|((leaf, _), (_, title))| leaf == title);
+    let mut ambiguous = false;
+    let names = details
+        .into_iter()
+        .enumerate()
+        .map(|(index, (file, title))| {
+            if let Some(file) = file.filter(|_| tree_matches) {
+                node_name(&file, leaves[index].1.iter().map(|&(_, name)| name), title)
+            } else {
+                ambiguous = true;
+                title.to_owned()
+            }
         })
         .collect();
-    checked(names, count)
+    Some((checked(names, count)?, ambiguous))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(args: &[String], stdout: &str, stderr: &str) -> Option<Vec<String>> {
+        super::parse(args, stdout, stderr).0
+    }
+
+    fn pytest(text: &str) -> Option<Vec<String>> {
+        pytest_report(text).0
+    }
+
+    fn npm(text: &str) -> Option<Vec<String>> {
+        npm_report(text).0
+    }
 
     #[test]
     fn recognized_summaries_require_all_failure_names() {
@@ -379,6 +628,89 @@ mod tests {
         let current = parse(&args, after, "").unwrap();
         assert_eq!(baseline, ["alpha", "beta (10ms)"]);
         assert!(difference(&baseline, &current).is_empty());
+    }
+
+    #[test]
+    fn vitest_accepts_brackets_in_failed_file_paths() {
+        let test_failure = " FAIL  app/[id]/page.test.tsx > alpha\n Test Files  1 failed (1)\n      Tests  1 failed (1)\n";
+        let load_failure = " FAIL  app/[id]/page.test.tsx [ app/[id]/page.test.tsx ]\n Test Files  1 failed (1)\n      Tests  no tests\n";
+        assert_eq!(
+            npm(test_failure).as_deref(),
+            Some(["app/[id]/page.test.tsx :: alpha".to_owned()].as_slice())
+        );
+        assert_eq!(
+            npm(load_failure).as_deref(),
+            Some(["app/[id]/page.test.tsx".to_owned()].as_slice())
+        );
+    }
+
+    #[test]
+    fn vitest_detects_a_new_file_that_fails_to_load() {
+        let baseline =
+            " FAIL  a.test.js > alpha\n Test Files  1 failed (1)\n      Tests  1 failed (1)\n";
+        let current = " FAIL  b.test.js [ b.test.js ]\n FAIL  a.test.js > alpha\n Test Files  2 failed (2)\n      Tests  1 failed (1)\n";
+        assert_eq!(
+            difference(&npm(baseline).unwrap(), &npm(current).unwrap()),
+            ["b.test.js"]
+        );
+        assert!(npm(&current.replace("2 failed (2)", "3 failed (3)")).is_none());
+        assert!(npm(&format!("Unhandled Errors\n{current}")).is_none());
+    }
+
+    #[test]
+    fn jest_ignores_console_and_does_not_count_failure_summary_twice() {
+        let details = "FAIL a.test.js\n  ● Console\n  ● alpha\nPASS c.test.js\n  ● Console\nFAIL b.test.js\n  ● Test suite failed to run\n";
+        let totals =
+            "Test Suites: 2 failed, 19 passed, 21 total\nTests: 1 failed, 20 passed, 21 total\n";
+        for output in [
+            format!("{details}{totals}"),
+            format!(
+                "{details}Summary of all failing tests\nFAIL a.test.js\n  ● alpha\nFAIL b.test.js\n  ● Test suite failed to run\n{totals}"
+            ),
+        ] {
+            assert_eq!(
+                npm(&output).unwrap(),
+                [
+                    "a.test.js :: alpha",
+                    "b.test.js :: Test suite failed to run"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn pytest_uses_failure_heading_for_unbalanced_parameter_brackets() {
+        let before = "__________________________________ test_x[[] __________________________________\n=========================== short test summary info ===========================\nFAILED test_x.py::test_x[[] - assert 1 == 2\n1 failed in 0.12s\n";
+        let after = before.replace("assert 1 == 2", "assert [1] == [] - details");
+        for output in [before, &after] {
+            assert_eq!(pytest(output).unwrap(), ["FAILED test_x.py::test_x[[]"]);
+        }
+        assert_eq!(
+            pytest_report(after.split_once('\n').unwrap().1),
+            (None, true)
+        );
+    }
+
+    #[test]
+    fn node_reports_distinguish_test_file_and_suite() {
+        let tap = "TAP version 13\n# Subtest: group\n    # Subtest: same\n    not ok 1 - same\n      ---\n      type: 'test'\n      location: 'a.test.cjs:1:64'\n      failureType: 'testCodeFailure'\n      ...\n    1..1\nnot ok 1 - group\n  ---\n  type: 'suite'\n  location: 'a.test.cjs:1:43'\n  failureType: 'subtestsFailed'\n  ...\n1..1\n# tests 1\n# suites 1\n# fail 1\n";
+        let spec = "▶ group\n  ✖ same (1.1647ms)\n✖ group (3.4184ms)\nℹ fail 1\n\n✖ failing tests:\n\ntest at a.test.cjs:1:64\n✖ same (1.1647ms)\n  Error: first\n";
+        for output in [tap, spec] {
+            let before = npm(output).unwrap();
+            assert_eq!(before, ["a.test.cjs :: group :: same"]);
+            let moved_line = npm(&output.replace(":1:64", ":8:64")).unwrap();
+            assert_eq!(before, moved_line);
+            let other_file = npm(&output.replace("a.test.cjs", "b.test.cjs")).unwrap();
+            assert_eq!(
+                difference(&before, &other_file),
+                ["b.test.cjs :: group :: same"]
+            );
+            let other_suite = npm(&output.replace("group", "other")).unwrap();
+            assert_eq!(
+                difference(&before, &other_suite),
+                ["a.test.cjs :: other :: same"]
+            );
+        }
     }
 
     #[test]

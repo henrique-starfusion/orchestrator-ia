@@ -92,9 +92,13 @@ comando, a pasta, se é uma execução de base e o tempo decorrido em segundos.
 2. **Desenvolver**: o executor altera os arquivos.
 3. **Testar**: rodam as suítes da raiz e as das subpastas que a tarefa tocou. As suítes
    de base começam enquanto o planejador trabalha. O runtime compara os nomes dos testes
-   que falharam nos formatos reconhecidos e usa a saída normalizada quando ela coincide
-   com a da base. Uma falha nova ou uma comparação inconclusiva (`not_compared`) bloqueia
-   a tarefa. Em ambas as fases, cada suíte tem o prazo de `agent_timeout_by_role.tester`
+   que falharam nos formatos reconhecidos, incluindo arquivo e suíte quando disponíveis.
+   Uma lista inconsistente do Jest ou Vitest, uma falha do `node:test` sem origem
+   identificável ou um nome ambíguo do pytest torna inconclusiva a comparação que
+   não encontrou falhas novas. Quando a saída não lista os testes individuais, como
+   em um erro de coleta do pytest, o runtime pode comparar a saída normalizada. Uma
+   falha nova ou uma comparação inconclusiva (`not_compared`) bloqueia a tarefa. Em
+   ambas as fases, cada suíte tem o prazo de `agent_timeout_by_role.tester`
    em `policies.json` (600 segundos por padrão), limitado pelo prazo restante da tarefa.
    O resultado e o pedido ao validador indicam as suítes interrompidas pelo prazo
    (`not_finished`) e o tempo gasto.

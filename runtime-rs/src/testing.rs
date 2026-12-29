@@ -47,6 +47,8 @@ pub struct TestRun {
     #[serde(default)]
     pub failures: Option<Vec<String>>,
     #[serde(default)]
+    pub failures_ambiguous: bool,
+    #[serde(default)]
     pub new_failures: Vec<String>,
     #[serde(default)]
     pub output_digest: Option<String>,
@@ -74,6 +76,7 @@ impl TestRun {
             dir: suite.dir.clone(),
             failure_kind: Some(kind),
             failures: None,
+            failures_ambiguous: false,
             new_failures: Vec::new(),
             output_digest: None,
             note: String::new(),
@@ -392,9 +395,17 @@ fn classify(run: &mut TestRun, baseline: &[TestRun]) {
     if old.status == "failed" {
         if let (Some(before), Some(after)) = (&old.failures, &run.failures) {
             run.new_failures = failures::difference(before, after);
-            if run.new_failures.is_empty() {
-                run.failure_kind = Some("preexisting");
+            if !run.new_failures.is_empty() {
+                return;
             }
+            if !old.failures_ambiguous && !run.failures_ambiguous {
+                run.failure_kind = Some("preexisting");
+                return;
+            }
+        }
+        if old.failures_ambiguous || run.failures_ambiguous {
+            run.failure_kind = Some("not_compared");
+            run.note = "A saída da suíte não identifica todas as falhas de forma confiável.".into();
             return;
         }
         if old.exit_code == run.exit_code
@@ -412,6 +423,35 @@ fn classify(run: &mut TestRun, baseline: &[TestRun]) {
     } else {
         "Não foi possível comparar as falhas com a execução de base. Não há uma lista confiável de testes nem saídas equivalentes."
     }.into();
+}
+
+#[cfg(test)]
+#[test]
+fn identical_pytest_collection_errors_are_preexisting() {
+    let stdout = "E   ModuleNotFoundError: No module named 'missing_pytest_fixture_module'\n=========================== short test summary info ===========================\nERROR test_collect.py\n!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!\n1 error in 0.23s\n";
+    let args = ["pytest".to_owned()];
+    let (failures, failures_ambiguous) = failures::parse(&args, stdout, "");
+    let mut run = TestRun {
+        command: "pytest".into(),
+        exit_code: Some(2),
+        duration_s: 0.23,
+        stdout: stdout.into(),
+        stderr: String::new(),
+        status: "failed",
+        discovery_source: "pyproject.toml".into(),
+        dir: String::new(),
+        failure_kind: Some("introduced"),
+        failures,
+        failures_ambiguous,
+        new_failures: Vec::new(),
+        output_digest: Some(failures::digest(stdout, "")),
+        note: String::new(),
+    };
+    let baseline = run.clone();
+    classify(&mut run, &[baseline]);
+    assert!(run.failures.is_none());
+    assert_eq!(run.failure_kind, Some("preexisting"));
+    assert!(!run.is_blocking());
 }
 
 fn run_suite(
@@ -475,6 +515,7 @@ fn run_suite(
         dir: suite.dir.clone(),
         failure_kind: Some("introduced"),
         failures: None,
+        failures_ambiguous: false,
         new_failures: Vec::new(),
         output_digest: None,
         note: String::new(),
@@ -516,7 +557,7 @@ fn run_suite(
             {
                 let stdout = failures::clean(stdout);
                 let stderr = failures::clean(stderr);
-                run.failures = failures::parse(args, &stdout, &stderr);
+                (run.failures, run.failures_ambiguous) = failures::parse(args, &stdout, &stderr);
                 run.output_digest = Some(failures::digest(&stdout, &stderr));
             }
         }

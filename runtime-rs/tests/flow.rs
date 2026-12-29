@@ -288,6 +288,38 @@ fn named_failures_are_compared_before_output_is_truncated() {
 }
 
 #[test]
+fn identical_node_failures_without_locations_block_comparison() {
+    let dir = project();
+    node_suite(
+        dir.path(),
+        "console.log(`TAP version 13\nnot ok 1 - same\n# fail 1`); process.exitCode = 1;",
+    );
+    let mut request = task(dir.path(), "Atualize valor.txt");
+    request.constraints.maximum_iterations = 1;
+    let (result, _) = start(
+        dir.path(),
+        request,
+        models(),
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    let summary = result.unwrap();
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    let suite = &summary.tests[0];
+    assert_eq!(
+        suite.failures.as_deref(),
+        Some(["same".to_owned()].as_slice())
+    );
+    assert_eq!(suite.failure_kind, Some("not_compared"));
+    assert!(suite.is_blocking());
+}
+
+#[test]
 fn the_tester_deadline_applies_to_both_phases() {
     let dir = project();
     node_suite(
