@@ -6,6 +6,7 @@ use common::{Reply, Server, calls, text};
 use orchestrator_runtime::{
     Error, Result,
     ai_host::AiHost,
+    checkpoint::{self, Checkpoint},
     flow::{Flow, Models, Summary},
     models::TaskRecord,
     policies::Policies,
@@ -468,7 +469,7 @@ fn status_shows_the_running_suite_in_both_phases() {
     let dir = project();
     node_suite(
         dir.path(),
-        "const fs = require('node:fs'); const release = fs.existsSync('valor.txt') ? 'after' : 'before'; const started = Date.now(); const poll = setInterval(() => { if (fs.existsSync(release)) clearInterval(poll); else if (Date.now() - started > 12000) process.exit(1); }, 25);",
+        "const fs = require('node:fs'); const release = fs.existsSync('valor.txt') ? 'after' : 'before'; const started = Date.now(); const poll = setInterval(() => { if (fs.existsSync(release)) clearInterval(poll); else if (Date.now() - started > 40000) process.exit(1); }, 25);",
     );
     let path = dir.path();
     let request = task(path, "Atualize valor.txt");
@@ -493,7 +494,8 @@ fn status_shows_the_running_suite_in_both_phases() {
             .unwrap()
         });
         let wait = |before_task: bool, release: &str| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(6);
+            // Com a máquina ocupada pelos outros testes, o npm demora a começar.
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
             let found = loop {
                 if let Ok(status) = orchestrator_runtime::view::status(&repo, path, &id)
                     && status["active_suite"]["before_task"] == before_task
@@ -586,8 +588,10 @@ fn the_ai_host_restart_budget_is_shared_with_the_validator() {
             error(504),
         ],
     );
-    assert_eq!(summary.task.status, TaskState::Incomplete);
-    assert_eq!(summary.task.error.as_deref(), Some("ai_host_unavailable"));
+    assert_eq!(summary.task.status, TaskState::Validating);
+    assert!(summary.paused.is_some());
+    let analysis = summary.task.analysis.as_ref().unwrap();
+    assert_eq!(analysis["ai_host_paused"]["role"], "validator");
     assert_eq!(summary.task.iteration, 1);
     assert!(summary.changed_files.iter().eq(["valor.txt"]));
     assert!(summary.validation.is_none());
@@ -620,18 +624,17 @@ fn an_interrupted_write_does_not_count_as_a_repeated_issue() {
             write("valor.txt", "1"),
             error(504),
             error(504),
-            verdict(true, &[]),
             write("valor.txt", "2"),
             error(504),
             error(504),
-            verdict(true, &[]),
             write("valor.txt", "3"),
             done(),
             verdict(true, &[]),
         ],
     );
     assert_eq!(summary.task.status, TaskState::Completed);
-    assert_eq!(summary.task.iteration, 3);
+    assert_eq!(summary.task.iteration, 1);
+    assert_eq!(count(dir.path(), "validation_rounds"), 1);
     assert_eq!(
         fs::read_to_string(dir.path().join("valor.txt")).unwrap(),
         "3"
@@ -639,7 +642,7 @@ fn an_interrupted_write_does_not_count_as_a_repeated_issue() {
 }
 
 #[test]
-fn the_restart_budget_survives_a_user_answer() {
+fn a_user_answer_returns_the_restart_budget() {
     let dir = project();
     let path = dir.path();
     let (waiting, _) = run(
@@ -655,11 +658,13 @@ fn the_restart_budget_survives_a_user_answer() {
     let mut repo = Repository::open(&database_path(path)).unwrap();
     let task = orchestrator_runtime::request::answer(&mut repo, &waiting.task.id, "três").unwrap();
     let mut replies = vec![text("plano")];
-    replies.extend((0..6).map(|_| error(504)));
+    replies.extend(outage(4));
     let (result, _) = start(path, task, models(), replies, &mut |_| {});
     let summary = result.unwrap();
-    assert_eq!(summary.task.status, TaskState::Incomplete);
-    assert_eq!(summary.task.error.as_deref(), Some("ai_host_unavailable"));
+    assert_eq!(summary.task.status, TaskState::Executing);
+    assert!(summary.paused.is_some());
+    // Um recomeço antes da pergunta e três depois da resposta.
+    assert_eq!(repairs(path, &summary.task.id).len(), 4);
     assert_eq!(summary.task.analysis.unwrap()["ai_host_restarts"], 3);
 }
 
@@ -675,7 +680,6 @@ fn repairs(project: &Path, id: &str) -> Vec<orchestrator_runtime::repository::St
 
 #[test]
 fn the_restart_budget_survives_an_interruption() {
-    use orchestrator_runtime::checkpoint;
     use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 
     let dir = project();
@@ -712,14 +716,466 @@ fn the_restart_budget_survives_an_interruption() {
         &mut |_| {},
     );
     let summary = result.unwrap();
-    assert_eq!(summary.task.status, TaskState::Incomplete);
-    assert_eq!(summary.task.error.as_deref(), Some("ai_host_unavailable"));
+    assert_eq!(summary.task.status, TaskState::Executing);
+    assert!(summary.paused.is_some());
     assert_eq!(summary.task.analysis.unwrap()["ai_host_restarts"], 3);
     assert!(bodies.iter().all(|body| body["model"] == "codex/default"));
     let events = repairs(path, &id);
     assert_eq!(events.len(), 3);
     for (index, event) in events.iter().enumerate() {
         assert_eq!(event.data["restart"], index + 1);
+    }
+}
+
+const CONTINUES: &str = "continue a partir dele";
+
+/// Conversas perdidas: o cliente repete cada turno uma vez antes de desistir.
+fn outage(conversations: usize) -> Vec<Reply> {
+    (0..2 * conversations).map(|_| error(504)).collect()
+}
+
+fn resume(project: &Path, id: &str, replies: Vec<Reply>) -> (Summary, Vec<Value>) {
+    let repo = Repository::open(&database_path(project)).unwrap();
+    let task = checkpoint::interrupted(&repo, project, id).unwrap();
+    let (result, bodies) = start(project, task, models(), replies, &mut |_| {});
+    (result.unwrap(), bodies)
+}
+
+#[test]
+fn a_paused_corrector_resumes_in_the_same_iteration_with_new_restarts() {
+    use orchestrator_runtime::view;
+
+    let dir = project();
+    let path = dir.path();
+    node_suite(path, "console.log('suite ran');");
+    let mut replies = vec![
+        text("plano de um passo"),
+        write("valor.txt", "1"),
+        done(),
+        verdict(false, &["problema apontado"]),
+        write("valor.txt", "2"),
+    ];
+    replies.extend(outage(4));
+    let (stopped, _) = run(path, replies);
+    let id = stopped.task.id.clone();
+    assert_eq!(stopped.task.status, TaskState::Executing);
+    assert_eq!(stopped.task.iteration, 2);
+    assert_eq!(count(path, "test_runs"), 2);
+
+    let repo = Repository::open(&database_path(path)).unwrap();
+    let status = view::status(&repo, path, &id).unwrap();
+    assert_eq!(status["interrupted"], true);
+    for shown in [&status, &view::result(&repo, &id).unwrap()] {
+        assert_eq!(shown["paused"], true, "{shown}");
+        assert_eq!(shown["error"], "ai_host_unavailable");
+        assert_eq!(shown["terminal"], false);
+        assert_eq!(shown["message"].as_str(), stopped.paused.as_deref());
+    }
+    let message = stopped.paused.unwrap();
+    assert!(message.contains("ai-host não respondeu"), "{message}");
+    assert!(message.contains(&format!("resume {id}")), "{message}");
+
+    let mut replies = outage(3);
+    replies.extend([write("valor.txt", "3"), done(), verdict(true, &[])]);
+    let request = checkpoint::interrupted(&repo, path, &id).unwrap();
+    let mut during = None;
+    let (result, bodies) = start(path, request, models(), replies, &mut |line| {
+        if line.contains("recomeço 1/3") {
+            during = Some(view::result(&repo, &id).unwrap());
+        }
+    });
+    let summary = result.unwrap();
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(summary.task.iteration, 2);
+    assert!(summary.paused.is_none());
+    // O resultado da parada não vale para a execução que a retomou.
+    let during = during.unwrap();
+    assert_eq!(during["status"], "EXECUTING");
+    assert!(during.get("paused").is_none(), "{during}");
+    assert!(during.get("report").is_none(), "{during}");
+    // Nem o planejador nem as suítes de base rodam de novo.
+    assert_eq!(bodies.len(), 9);
+    assert_eq!(bodies[0]["model"], "codex/default");
+    assert_eq!(count(path, "test_runs"), 3);
+    let again = prompt(&bodies[0]);
+    for expected in [
+        "plano de um passo",
+        "problema apontado",
+        "valor.txt",
+        CONTINUES,
+    ] {
+        assert!(again.contains(expected), "{expected}: {again}");
+    }
+    assert_eq!(repairs(path, &id).len(), 6);
+}
+
+#[test]
+fn a_crash_while_resuming_keeps_the_iteration_and_the_stage() {
+    for validator in [false, true] {
+        let dir = project();
+        let path = dir.path();
+        let mut replies = vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(false, &["problema apontado"]),
+            write("valor.txt", "2"),
+        ];
+        if validator {
+            replies.push(done());
+        }
+        replies.extend(outage(4));
+        let stopped = run(path, replies).0.task;
+        assert_eq!(stopped.iteration, 2);
+
+        // Duas quedas antes de a retomada chegar a um agente.
+        let repo = Repository::open(&database_path(path)).unwrap();
+        for at in ["[RETRIEVING_MEMORY]", "[SELECTING_AGENTS]"] {
+            let request = checkpoint::interrupted(&repo, path, &stopped.id).unwrap();
+            crash(path, request, vec![], at, &mut |_| {});
+        }
+
+        let replies = if validator {
+            vec![verdict(true, &[])]
+        } else {
+            vec![done(), verdict(true, &[])]
+        };
+        let expected = replies.len();
+        let (summary, bodies) = resume(path, &stopped.id, replies);
+        assert_eq!(summary.task.status, TaskState::Completed);
+        assert_eq!(summary.task.iteration, 2);
+        assert_eq!(bodies.len(), expected);
+        if !validator {
+            assert_eq!(bodies[0]["model"], "codex/default");
+            assert!(prompt(&bodies[0]).contains("problema apontado"));
+        }
+    }
+}
+
+#[test]
+fn the_last_failure_pauses_even_below_the_time_reserve() {
+    let dir = project();
+    let path = dir.path();
+    let mut request = task(path, "Implemente o valor em valor.txt");
+    request.constraints.maximum_duration_seconds = 130;
+    let mut replies = vec![text("plano")];
+    replies.extend(outage(4));
+    let mut first_report = None;
+    let mut conversations = 0;
+    let (result, _) = start(path, request, models(), replies, &mut |line| {
+        let started = *first_report.get_or_insert_with(std::time::Instant::now);
+        if line == "executor: codex/default" {
+            conversations += 1;
+            if conversations == 4 {
+                // A última conversa cai com menos que os 120 s de uma volta.
+                std::thread::sleep(Duration::from_millis(10_500).saturating_sub(started.elapsed()));
+            }
+        }
+    });
+    let stopped = result.unwrap();
+    assert_eq!(stopped.task.status, TaskState::Executing);
+    assert!(stopped.paused.is_some());
+    let id = stopped.task.id;
+    let saved = Checkpoint::load(path, &id).unwrap().unwrap();
+    assert!((10..130).contains(&saved.spent_seconds));
+
+    // O limite vale na retomada.
+    let (summary, bodies) = resume(path, &id, vec![]);
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    let reason = Some("maximum_duration_seconds");
+    assert_eq!(summary.task.error.as_deref(), reason);
+    assert!(bodies.is_empty());
+}
+
+#[test]
+fn a_paused_validator_resumes_without_the_executor() {
+    let dir = project();
+    let path = dir.path();
+    node_suite(path, "console.log('suite ran');");
+    let mut replies = vec![text("plano"), write("valor.txt", "1"), done()];
+    replies.extend(outage(4));
+    let (stopped, _) = run(path, replies);
+    assert_eq!(stopped.task.status, TaskState::Validating);
+    assert_eq!(count(path, "validation_rounds"), 0);
+    let (summary, bodies) = resume(path, &stopped.task.id, vec![verdict(true, &[])]);
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(summary.task.iteration, 1);
+    assert_eq!(summary.report, "fiz");
+    assert!(summary.changed_files.iter().eq(["valor.txt"]));
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["model"], "claude/default");
+    // Base, antes da parada e de novo na retomada.
+    assert_eq!(count(path, "test_runs"), 3);
+}
+
+#[test]
+fn a_paused_validator_does_not_approve_unfinished_work() {
+    let dir = project();
+    let path = dir.path();
+    let mut request = task(path, "Implemente o valor em valor.txt");
+    request.constraints.maximum_iterations = 1;
+    let mut replies = vec![
+        text("plano"),
+        write("valor.txt", "1"),
+        report(
+            "needs_decision",
+            "metade",
+            json!({"question": "Qual valor?"}),
+        ),
+    ];
+    replies.extend(outage(4));
+    let (result, _) = start(path, request, models(), replies, &mut |_| {});
+    let id = result.unwrap().task.id;
+    let (summary, _) = resume(path, &id, vec![verdict(true, &[])]);
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    let issues = summary.validation.unwrap().blocking_issues;
+    assert!(issues.iter().any(|issue| issue.id == "AGENT-UNFINISHED"));
+}
+
+#[test]
+fn the_task_deadline_includes_the_time_spent_before_the_pause() {
+    let dir = project();
+    let path = dir.path();
+    let request = task(path, "Implemente o valor em valor.txt");
+    let mut replies = vec![text("plano")];
+    replies.extend(outage(4));
+    // As esperas somam 1,4 s.
+    let pause = Duration::from_millis(200);
+    let (result, _) = start_with_pause(path, request, models(), replies, pause, &mut |_| {});
+    let stopped = result.unwrap().task;
+    let mut saved = Checkpoint::load(path, &stopped.id).unwrap().unwrap();
+    assert!(saved.spent_seconds >= 1);
+    saved.spent_seconds = stopped.constraints.maximum_duration_seconds as u64 - 30;
+    saved.save(path, &stopped.id).unwrap();
+    let (summary, _) = resume(path, &stopped.id, vec![]);
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    let reason = Some("maximum_duration_seconds");
+    assert_eq!(summary.task.error.as_deref(), reason);
+}
+
+#[test]
+fn a_paused_validator_resumes_with_only_the_time_it_needs() {
+    let dir = project();
+    let path = dir.path();
+    let mut replies = vec![text("plano"), write("valor.txt", "1"), done()];
+    replies.extend(outage(4));
+    let stopped = run(path, replies).0.task;
+    assert_eq!(stopped.status, TaskState::Validating);
+    // Entre o mínimo do validador (60 s) e o de uma volta inteira (120 s).
+    leave(path, &stopped, 90);
+    let (summary, bodies) = resume(path, &stopped.id, vec![verdict(true, &[])]);
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["model"], "claude/default");
+}
+
+/// Deixa à tarefa parada só `seconds` de prazo.
+fn leave(project: &Path, task: &TaskRecord, seconds: u64) {
+    let mut saved = Checkpoint::load(project, &task.id).unwrap().unwrap();
+    saved.spent_seconds = task.constraints.maximum_duration_seconds as u64 - seconds;
+    saved.save(project, &task.id).unwrap();
+}
+
+/// Derruba a execução quando a linha `at` aparece, e deixa a trava como a queda deixaria.
+fn crash(
+    project: &Path,
+    request: TaskRecord,
+    replies: Vec<Reply>,
+    at: &str,
+    observe: &mut dyn FnMut(&str),
+) {
+    use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+
+    let id = request.id.clone();
+    let crashed = catch_unwind(AssertUnwindSafe(|| {
+        start(project, request, models(), replies, &mut |line| {
+            observe(line);
+            if line == at {
+                panic_any("queda simulada");
+            }
+        })
+    }))
+    .unwrap_err();
+    assert_eq!(crashed.downcast_ref::<&str>(), Some(&"queda simulada"));
+    let runs = database_path(project).with_file_name("runs");
+    fs::write(runs.join(format!("{id}.lock")), []).unwrap();
+}
+
+#[test]
+fn a_crash_after_a_resume_does_not_return_the_time_spent() {
+    let dir = project();
+    let path = dir.path();
+    let mut replies = vec![text("plano")];
+    replies.extend(outage(4));
+    let stopped = run(path, replies).0.task;
+    leave(path, &stopped, 125);
+    let repo = Repository::open(&database_path(path)).unwrap();
+    let request = checkpoint::interrupted(&repo, path, &stopped.id).unwrap();
+    // A execução retomada gasta 6 s e cai: sobra menos que os 120 s de uma volta.
+    let replies = vec![write("valor.txt", "1"), done()];
+    crash(path, request, replies, "[TESTING]", &mut |line| {
+        if line == "executor: codex/default" {
+            std::thread::sleep(Duration::from_secs(6));
+        }
+    });
+    let (summary, bodies) = resume(path, &stopped.id, vec![]);
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    let reason = Some("maximum_duration_seconds");
+    assert_eq!(summary.task.error.as_deref(), reason);
+    assert!(bodies.is_empty());
+}
+
+#[test]
+fn a_crash_counts_the_time_until_the_last_sign_of_life() {
+    use orchestrator_runtime::repository::Event;
+
+    let dir = project();
+    let path = dir.path();
+    let request = task(path, "Implemente o valor em valor.txt");
+    let id = request.id.clone();
+    let limit = request.constraints.maximum_duration_seconds;
+    let at = "executor: codex/default";
+    crash(path, request, vec![text("plano")], at, &mut |_| {});
+    // Uma conversa longa: o ponto de retomada é antigo, o sinal de vida não.
+    let mut repo = Repository::open(&database_path(path)).unwrap();
+    let alive = Event::new("loop_progress", json!({"spent_s": limit - 30}));
+    repo.add_event(&id, &alive).unwrap();
+    let (summary, _) = resume(path, &id, vec![]);
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    let reason = Some("maximum_duration_seconds");
+    assert_eq!(summary.task.error.as_deref(), reason);
+}
+
+#[test]
+fn a_paused_task_holds_the_project_until_it_is_cancelled() {
+    let dir = project();
+    let path = dir.path();
+    let mut replies = vec![text("plano")];
+    replies.extend(outage(4));
+    let (stopped, _) = run(path, replies);
+    let mut repo = Repository::open(&database_path(path)).unwrap();
+    let refused = repo.register(&task(path, "Outra tarefa"));
+    assert!(matches!(refused, Err(Error::WorkspaceInterrupted { .. })));
+    let cancelled = checkpoint::cancel(&mut repo, path, &stopped.task.id, "desisti").unwrap();
+    assert_eq!(cancelled.status, TaskState::Cancelled);
+    let runs = database_path(path).with_file_name("runs");
+    assert_eq!(fs::read_dir(runs).unwrap().count(), 0);
+    let replies = vec![
+        text("plano"),
+        write("valor.txt", "1"),
+        done(),
+        verdict(true, &[]),
+    ];
+    assert_eq!(run(path, replies).0.task.status, TaskState::Completed);
+}
+
+#[test]
+fn an_interrupted_writer_continues_from_the_disk_before_any_check() {
+    let dir = project();
+    node_suite(dir.path(), "console.log('suite ran');");
+    let (summary, bodies) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            write("parte.txt", "1"),
+            error(502),
+            error(502),
+            error(502),
+            error(502),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(summary.task.iteration, 1);
+    assert_eq!(count(dir.path(), "test_runs"), 2);
+    assert_eq!(count(dir.path(), "validation_rounds"), 1);
+    assert!(!prompt(&bodies[1]).contains(CONTINUES));
+    let again = prompt(&bodies[6]);
+    assert!(again.contains("parte.txt"), "{again}");
+    assert!(again.contains(CONTINUES), "{again}");
+}
+
+#[test]
+fn a_long_list_of_changed_files_reaches_the_agent_whole() {
+    let dir = project();
+    let path = dir.path();
+    let mut replies = vec![text("plano")];
+    replies.extend(outage(4));
+    let id = run(path, replies).0.task.id;
+    // A tarefa já alterou mais arquivos do que cabem no pedido.
+    let mut saved = Checkpoint::load(path, &id).unwrap().unwrap();
+    let many = (0..250).map(|n| format!("a{n:03}.txt"));
+    saved.changed.extend(many);
+    saved.save(path, &id).unwrap();
+
+    let list = format!(".orchestrator/data/runs/{id}.files.txt");
+    let mut replies = vec![write("zz.txt", "1")];
+    replies.extend(outage(1));
+    replies.extend([
+        calls(&[("read_file", json!({"path": list}))]),
+        done(),
+        verdict(true, &[]),
+    ]);
+    let (_, bodies) = resume(path, &id, replies);
+    let again = prompt(&bodies[3]);
+    assert!(again.contains(CONTINUES), "{again}");
+    assert!(again.contains(&list), "{again}");
+    // Fora do corte do pedido, mas na lista que o agente leu.
+    assert!(!again.contains("zz.txt"), "{again}");
+    let read = bodies[4]["input"].to_string();
+    assert!(read.contains("zz.txt"), "{read}");
+    assert!(!path.join(&list).exists());
+}
+
+#[test]
+fn who_wrote_before_the_outage_cannot_validate() {
+    let by_claude = || {
+        let (status, mut body) = write("valor.txt", "1");
+        body["model"] = json!("claude/default");
+        (status, body)
+    };
+    let reason = Some("independent_validation_unavailable");
+
+    let dir = project();
+    let mut replies = vec![text("plano"), by_claude()];
+    replies.extend(outage(1));
+    replies.extend([done(), verdict(true, &[])]);
+    let (summary, _) = run(dir.path(), replies);
+    assert_eq!(summary.task.error.as_deref(), reason);
+
+    let dir = project();
+    let mut replies = vec![text("plano"), by_claude()];
+    replies.extend(outage(4));
+    let (stopped, _) = run(dir.path(), replies);
+    let replies = vec![done(), verdict(true, &[])];
+    let (summary, _) = resume(dir.path(), &stopped.task.id, replies);
+    assert_eq!(summary.task.error.as_deref(), reason);
+}
+
+#[test]
+fn writers_are_told_not_to_look_for_another_environment() {
+    let dir = project();
+    let (_, bodies) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(false, &["falta o 2"]),
+            write("valor.txt", "2"),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    for index in [1, 4] {
+        let asked = prompt(&bodies[index]);
+        for rule in [
+            "nada de WSL, contêineres ou instalação de ferramentas",
+            "Informe no relato o que não pôde ser executado",
+        ] {
+            assert!(asked.contains(rule), "{asked}");
+        }
     }
 }
 

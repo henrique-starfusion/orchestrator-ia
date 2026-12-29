@@ -68,6 +68,12 @@ pub enum Error {
         reason: &'static str,
         detail: String,
     },
+    /// Os recomeços acabaram: a tarefa para e espera um `resume`.
+    #[error("{detail}")]
+    AiHostUnavailable {
+        role: crate::agent::Role,
+        detail: String,
+    },
     #[error("Banco de dados: {0}")]
     Database(#[from] rusqlite::Error),
     #[error("JSON: {0}")]

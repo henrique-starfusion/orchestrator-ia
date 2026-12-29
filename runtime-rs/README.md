@@ -65,7 +65,7 @@ claude mcp add orchestrator-ia-rs -- <caminho>/orchestrator-runtime-rs mcp --pro
 | `orchestrator_status`, `orchestrator_events` | Andamento, sinal de vida e pergunta pendente |
 | `orchestrator_result` | Relato, arquivos alterados, testes e veredito |
 | `orchestrator_message` | Responde à pergunta de uma tarefa |
-| `orchestrator_resume` | Continua uma tarefa cujo processo foi encerrado no meio |
+| `orchestrator_resume` | Continua uma tarefa cujo processo foi encerrado no meio ou que parou porque o ai-host não respondeu |
 | `orchestrator_cancel` | Cancela |
 | `orchestrator_health` | Confere projeto, endereço, certificado e token |
 
@@ -80,8 +80,16 @@ encerrada. A saída fica em `.orchestrator/data/logs/<id>.log`.
 
 Uma tarefa que caiu aparece com `interrupted: true` em `task status`. `resume <id>`, ou
 `orchestrator_resume`, continua dela: aproveita o plano, os testes de antes da tarefa, o
-último veredito e os arquivos já alterados, e recomeça só a volta interrompida, com o prazo
-renovado. O que mudar no projeto entre a queda e a retomada conta como alteração da tarefa.
+último veredito e os arquivos já alterados, e recomeça só a volta interrompida. O prazo total
+não é renovado: conta o tempo de execução até o último sinal de vida, gravado a cada 30
+segundos, ou até o último ponto de retomada, o que for maior. O que mudar no projeto entre a
+queda e a retomada conta como alteração da tarefa.
+
+Uma tarefa que parou porque o ai-host não respondeu também aparece com `interrupted: true`,
+e ainda com `paused: true`, o erro `ai_host_unavailable` e uma mensagem que explica a parada,
+em `task status`, `task result` e nas ferramentas MCP equivalentes. Quando o ai-host voltar,
+`resume <id>` ou `orchestrator_resume` continua no mesmo papel e na mesma volta. O tempo de
+execução gasto até a parada é descontado do prazo total; o tempo em que ela ficou parada, não.
 
 Durante uma suíte, `task status` e `orchestrator_status` mostram em `active_suite` o
 comando, a pasta, se é uma execução de base e o tempo decorrido em segundos.
@@ -123,17 +131,29 @@ As chamadas e os resultados mantêm seus pares pelo `call_id`.
 
 Depois que o cliente esgota as repetições do turno, erros de transporte e
 respostas 429, 502, 503 ou 504 permitem recomeçar com uma conversa nova.
-Executor e corretor recomeçam na mesma volta se aquela chamada não alterou
-arquivos. Se alterou, o runtime testa e valida o que ficou no disco. O
-validador recomeça com os resultados dos testes já executados. O limite
-compartilhado é de três recomeços por tarefa, inclusive após `resume`, com
-esperas de 15, 30 e 60 segundos sujeitas ao prazo e ao cancelamento. Ao esgotar
-o limite, a tarefa termina `INCOMPLETE` com o motivo `ai_host_unavailable` e
-os arquivos alterados aparecem no resultado. Cada recomeço aparece em
-`task logs`.
+Executor e corretor recomeçam na mesma volta. Se já tinham alterado arquivos, o
+novo pedido diz quais e manda continuar do que está no disco; as suítes e a
+validação só rodam depois que o trabalho termina. Com mais de 200 arquivos, o
+pedido mostra os primeiros e aponta a lista completa, em
+`.orchestrator/data/runs/<id>.files.txt`, apagada quando a tarefa termina. O validador recomeça com os
+resultados dos testes já executados. O limite compartilhado é de três recomeços,
+com esperas de 15, 30 e 60 segundos sujeitas ao prazo e ao cancelamento. Cada
+recomeço aparece em `task logs`.
 
-`run` sai com 0 só quando a tarefa foi concluída, com 3 quando espera uma resposta
-(use `resume`) e com 130 em Ctrl+C. Em primeiro plano, Ctrl+C cancela a tarefa
+Ao esgotar o limite, a tarefa não é encerrada: ela para, guarda o ponto de
+retomada e solta a trava. O `resume` de uma tarefa parada assim, ou a resposta a
+uma pergunta, devolve os três recomeços. O `resume` depois da queda do próprio
+processo não devolve. Se a parada foi no validador, a retomada roda as suítes de
+novo e valida, sem chamar o executor. A tarefa para mesmo que o prazo restante já não
+baste para outra conversa; nesse caso, é o `resume` que a encerra, com
+`maximum_duration_seconds`. Se o processo cair durante a retomada, a próxima continua
+na mesma volta e na mesma etapa. Enquanto a tarefa está parada, o projeto
+recusa outra; `cancel` o libera.
+
+`run` e `resume` saem com 0 só quando a tarefa foi concluída, com 3 quando ela espera
+uma resposta (use `resume --message`), com 4 quando parou porque o ai-host não respondeu
+(use `resume` quando ele voltar), com 130 em Ctrl+C e com 1 nos demais casos. Com
+`--background`, o código só diz se a tarefa começou. Em primeiro plano, Ctrl+C cancela a tarefa
 e limpa o checkpoint e a trava desta execução. Um projeto executa uma tarefa
 por vez. Uma tarefa viva ou à espera de resposta mantém o projeto ocupado. Se a
 tarefa foi interrompida e pode continuar, a próxima é recusada imediatamente e

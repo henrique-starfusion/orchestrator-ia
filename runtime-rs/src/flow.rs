@@ -6,7 +6,7 @@ use crate::{
     agent::{self, Attempt, Job, Role},
     ai_host::AiHost,
     analysis::{self, Analysis},
-    checkpoint::{Checkpoint, Owner},
+    checkpoint::{self, AI_HOST_PAUSED, Checkpoint, Owner},
     documentation::{self, Review},
     git_workspace::Baseline,
     integrity,
@@ -39,7 +39,6 @@ const STRATEGY: &str = "execute_review_repair";
 const MAX_ROUNDS: usize = 120;
 const MAX_RESTARTS: u32 = 3;
 const AI_HOST_RESTARTS: &str = "ai_host_restarts";
-const AI_HOST_INTERRUPTED: &str = "AI-HOST-INTERRUPTED";
 /// Menos que isto não dá para um agente concluir nada.
 const MIN_AGENT_TIME: Duration = Duration::from_secs(60);
 /// O runtime Python usa este sinal para saber que a tarefa tem dono vivo.
@@ -99,6 +98,9 @@ pub struct Summary {
     /// Relato do último executor.
     pub report: String,
     pub warnings: BTreeSet<String>,
+    /// Preenchido quando a tarefa parou à espera do ai-host e `resume` a continua.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused: Option<String>,
 }
 
 pub struct Flow<'a> {
@@ -117,6 +119,9 @@ struct Run {
     task: TaskRecord,
     analysis: Analysis,
     memories: Vec<String>,
+    started: Instant,
+    /// Tempo gasto pelas execuções anteriores, em segundos: conta no prazo total.
+    spent_before: u64,
     deadline: Instant,
     done: Checkpoint,
     /// Continua de um `Checkpoint`: o plano e os testes de antes já existem.
@@ -126,6 +131,10 @@ struct Run {
 impl Run {
     fn left(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    fn spent(&self) -> u64 {
+        self.spent_before + self.started.elapsed().as_secs()
     }
 }
 
@@ -141,9 +150,10 @@ impl Flow<'_> {
     pub fn run(&mut self, mut task: TaskRecord) -> Result<Summary> {
         self.models.check()?;
         let id = task.id.clone();
-        let _owner = Owner::claim(self.project, &id)?;
+        let owner = Owner::claim(self.project, &id)?;
         // Outro processo pode tê-la levado adiante enquanto esperávamos a trava.
-        if let Some(current) = self.repo.get(&id)?
+        let current = self.repo.get(&id)?;
+        if let Some(current) = &current
             && current.status != task.status
         {
             return Err(Error::Usage(format!(
@@ -151,41 +161,82 @@ impl Flow<'_> {
                 current.status
             )));
         }
+        // Do banco: a parada pode ter sido gravada depois que `task` foi lida.
+        let paused = current.filter(|t| checkpoint::paused(t).is_some());
+        let after_pause = paused.is_some();
+        if let Some(current) = paused {
+            task.analysis = current.analysis;
+            task.iteration = current.iteration;
+        }
         let interrupted = task.status.is_active() && task.status != TaskState::WaitingForUser;
         let saved = if interrupted {
-            self.recover(&mut task)?
+            self.recover(&mut task, after_pause)?
         } else {
             None
         };
         let resumed = saved.is_some();
-        let done = saved.unwrap_or_default();
+        let mut done = saved.unwrap_or_default();
+        if interrupted && !after_pause {
+            // O último sinal de vida pode ser mais novo que o ponto de retomada.
+            done.spent_seconds = done.spent_seconds.max(self.last_spent(&id)?);
+        }
         let reason = match task.status {
             TaskState::WaitingForUser => "resume after user input",
+            _ if after_pause => "resume after ai-host outage",
             _ if interrupted => "resume after interruption",
             _ => "start analysis",
         };
+        // Quem retoma uma tarefa parada devolve os recomeços; a queda do processo, não. `admit`
+        // grava isto junto do novo estado.
+        if (after_pause || task.status == TaskState::WaitingForUser)
+            && let Some(Value::Object(analysis)) = &mut task.analysis
+        {
+            analysis.remove(AI_HOST_PAUSED);
+            analysis.remove(AI_HOST_RESTARTS);
+        }
         self.repo.admit(&mut task, TransitionNote::new(reason))?;
-        let _heartbeat = Heartbeat::start(self.database, &task.id);
+        let heartbeat = Heartbeat::start(self.database, &task.id, done.spent_seconds);
         let limit = task.constraints.maximum_duration_seconds.max(0) as u64;
+        let left = limit.saturating_sub(done.spent_seconds);
+        let started = Instant::now();
         let mut run = Run {
             analysis: analysis::analyze(&task.prompt, &root_entries(self.project)),
             task,
             memories: vec![],
-            deadline: Instant::now() + Duration::from_secs(limit),
+            started,
+            spent_before: done.spent_seconds,
+            deadline: started + Duration::from_secs(left),
             done,
             resumed,
         };
-        if let Err(error) = self.stages(&mut run) {
-            self.stop(&mut run, error)?;
+        let paused = match self.stages(&mut run) {
+            Ok(()) => None,
+            Err(Error::AiHostUnavailable { role, detail }) => {
+                match self.pause(&mut run, role, detail) {
+                    Ok(message) => message,
+                    // Cancelada enquanto parava, ou sem como guardar o ponto de retomada.
+                    Err(error) => {
+                        self.stop(&mut run, error)?;
+                        None
+                    }
+                }
+            }
+            Err(error) => {
+                self.stop(&mut run, error)?;
+                None
+            }
+        };
+        if paused.is_none() {
+            Checkpoint::remove(self.project, &id);
         }
-        Checkpoint::remove(self.project, &id);
-        let summary = Summary {
+        let mut summary = Summary {
             task: run.task,
             changed_files: run.done.changed,
             tests: run.done.tests,
             validation: run.done.verdict,
             report: run.done.report,
             warnings: run.done.warnings,
+            paused,
         };
         // Quem pediu pode não ser quem executa: o resultado precisa estar no banco.
         let mut meta = serde_json::to_value(&summary)?;
@@ -196,11 +247,40 @@ impl Flow<'_> {
             meta,
         };
         self.repo.add_artifact(&summary.task.id, &result)?;
+        drop(heartbeat);
+        if summary.paused.is_some() {
+            summary.task = self.repo.require(&id)?;
+            if summary.task.status.is_terminal() {
+                // Cancelada enquanto parava: não há o que retomar.
+                summary.paused = None;
+                Checkpoint::remove(self.project, &id);
+            } else {
+                // Por último: solta a trava, outro processo já pode retomar a tarefa.
+                owner.park();
+            }
+        }
         Ok(summary)
     }
 
+    /// Para sem encerrar: guarda o ponto de retomada e o motivo. Devolve o aviso a quem
+    /// pediu.
+    fn pause(&mut self, run: &mut Run, role: Role, detail: String) -> Result<Option<String>> {
+        check_cancelled(&self.repo, &run.task.id)?;
+        run.done.developed = role == Role::Validator;
+        run.done.warnings.insert(detail.clone());
+        self.checkpoint(run)?;
+        let mark = json!({"role": role.name(), "detail": detail});
+        self.annotate(run, json!({(AI_HOST_PAUSED): mark}))?;
+        let message = checkpoint::paused(&run.task);
+        let data = json!({"summary": message, "error": detail});
+        self.event(run, "task_paused", Some(role), data)?;
+        (self.report)(&detail);
+        Ok(message)
+    }
+
     /// O que a execução interrompida deixou. `None` se ela caiu antes de alterar o projeto.
-    fn recover(&mut self, task: &mut TaskRecord) -> Result<Option<Checkpoint>> {
+    /// `paused`: ela parou à espera do ai-host, com tudo registrado.
+    fn recover(&mut self, task: &mut TaskRecord, paused: bool) -> Result<Option<Checkpoint>> {
         let Some(mut done) = Checkpoint::load(self.project, &task.id)? else {
             if task.iteration == 0 {
                 return Ok(None);
@@ -218,7 +298,7 @@ impl Flow<'_> {
                 .extend(files.filter(|f| !agent::is_runtime_state(f)));
             done.warnings.extend(changes.warnings);
         }
-        if !done.changed.is_empty() {
+        if !paused && !done.changed.is_empty() {
             // O agente que caiu não chegou a dizer quem respondeu.
             done.authors
                 .insert(provider(&self.models.executor).to_owned());
@@ -228,22 +308,43 @@ impl Flow<'_> {
              conta como alteração dela."
                 .into(),
         );
-        // A volta interrompida recomeça; em CORRECTING a anterior já tinha terminado.
-        if !matches!(task.status, TaskState::Correcting) && task.status.is_mid_pipeline() {
-            task.iteration = (task.iteration - 1).max(0);
-        }
+        // A volta interrompida recomeça. Um ponto antigo não diz qual é: em CORRECTING a
+        // anterior já tinha terminado.
+        let finished = done.finished_iterations.unwrap_or_else(|| {
+            if task.status != TaskState::Correcting && task.status.is_mid_pipeline() {
+                (task.iteration - 1).max(0)
+            } else {
+                task.iteration
+            }
+        });
+        task.iteration = finished;
+        done.finished_iterations = Some(finished);
+        // Antes de `admit` mudar o estado: esta retomada também pode cair.
+        done.save(self.project, &task.id)?;
         Ok(Some(done))
     }
 
-    fn checkpoint(&self, run: &Run) -> Result<()> {
+    /// Tempo de execução que a tarefa já tinha gasto no último sinal de vida.
+    fn last_spent(&self, id: &str) -> Result<u64> {
+        let events = self.repo.list_events(id)?;
+        let last = events.iter().rev().find(|e| e.kind == "loop_progress");
+        Ok(last.and_then(|e| e.data["spent_s"].as_u64()).unwrap_or(0))
+    }
+
+    fn checkpoint(&self, run: &mut Run) -> Result<()> {
+        run.done.spent_seconds = run.spent();
         run.done.save(self.project, &run.task.id)
     }
 
     fn stages(&mut self, run: &mut Run) -> Result<()> {
         self.plan(run)?;
         loop {
-            // Metade é para testar e validar.
-            if run.left() < 2 * MIN_AGENT_TIME {
+            let minimum = if run.done.developed {
+                MIN_AGENT_TIME // só falta o validador
+            } else {
+                2 * MIN_AGENT_TIME // metade é para testar e validar
+            };
+            if run.left() < minimum {
                 return self.finish(run, TaskState::Incomplete, "maximum_duration_seconds");
             }
             if run.task.iteration >= run.task.constraints.maximum_iterations {
@@ -422,8 +523,16 @@ impl Flow<'_> {
             // Depois das suítes de antes da tarefa: o que elas geram não é entrega.
             run.done.start = Some(Baseline::capture(self.project));
         }
+        run.done.finished_iterations = Some(run.task.iteration - 1);
         self.checkpoint(run)?;
-        let (report, failure) = self.develop(run, role)?;
+        // Quando a tarefa parou no validador, o trabalho desta volta já está no disco.
+        let report = if run.done.developed {
+            None
+        } else {
+            let (report, failure) = self.develop(run, role)?;
+            run.done.unfinished = failure.map(|e| e.to_string());
+            report
+        };
         self.checkpoint(run)?;
         if let Some(report) = &report {
             match report.status {
@@ -436,7 +545,9 @@ impl Flow<'_> {
                 _ => {}
             }
         }
-        if let Some(error) = failure.as_ref().filter(|_| run.done.changed.is_empty()) {
+        if run.done.changed.is_empty()
+            && let Some(error) = &run.done.unfinished
+        {
             let issue = Issue::blocking("AGENT-FAILED", format!("{}: {error}", role.name()));
             run.done.verdict = Some(Verdict::rejected(issue, "o agente falhou sem alterar nada"));
             run.done.tests.clear();
@@ -459,7 +570,9 @@ impl Flow<'_> {
             "independent validation",
             Some(Role::Validator),
         )?;
-        if self.validate(run, failure.as_ref())? {
+        let usable = self.validate(run)?;
+        run.done.developed = false;
+        if usable {
             self.decide(run)
         } else {
             self.finish(
@@ -476,9 +589,15 @@ impl Flow<'_> {
     fn develop(&mut self, run: &mut Run, role: Role) -> Result<(Option<Report>, Option<Error>)> {
         let model = self.models.executor.clone();
         let format = prompts::report_format();
-        let mut remaining: Option<Vec<String>> = None;
         loop {
             let suites = testing::discover(self.project, &run.done.changed);
+            let changed_list = if run.done.changed.len() > prompts::MAX_FILES {
+                let id = &run.task.id;
+                let path = checkpoint::save_changed_list(self.project, id, &run.done.changed)?;
+                Some(path)
+            } else {
+                None
+            };
             let prompt = prompts::executor(
                 &run.task,
                 &run.analysis,
@@ -493,7 +612,9 @@ impl Flow<'_> {
                         .map_or(&[], |v| &v.blocking_issues),
                     tests: &run.done.tests,
                     changed: &run.done.changed,
-                    remaining: remaining.as_deref(),
+                    changed_list: changed_list.as_deref(),
+                    interrupted: run.done.interrupted,
+                    remaining: run.done.remaining.as_deref(),
                 },
             );
             let attempt = self.agent(run, role, &model, &prompt, Some(&format))?;
@@ -503,13 +624,19 @@ impl Flow<'_> {
             run.done
                 .authors
                 .extend(attempt.models.iter().map(|m| provider(m).to_owned()));
+            if let Err(error) = &attempt.result
+                && transient(error)
+            {
+                // O trabalho pela metade não vai aos testes: a mesma volta continua do disco.
+                run.done.interrupted |= changed;
+                self.checkpoint(run)?;
+                self.restart(run, role, error)?;
+                continue;
+            }
+            run.done.interrupted = false;
+            run.done.remaining = None;
             let text = match attempt.result {
                 Ok(text) => text,
-                Err(error) if !changed && transient(&error) => {
-                    self.checkpoint(run)?;
-                    self.restart(run, role, &error)?;
-                    continue;
-                }
                 Err(error) => return Ok((None, Some(error))),
             };
             let report: Report = match serde_json::from_str(&text) {
@@ -540,7 +667,7 @@ impl Flow<'_> {
                 "plano incompleto, continuando ({}/{})",
                 run.done.continuations, self.policies.max_plan_continuations
             ));
-            remaining = Some(report.remaining);
+            run.done.remaining = Some(report.remaining);
         }
     }
 
@@ -559,16 +686,6 @@ impl Flow<'_> {
             }
             _ => "erro de transporte".into(),
         };
-        if used >= u64::from(MAX_RESTARTS) {
-            return Err(Error::Unanswered {
-                reason: "ai_host_unavailable",
-                detail: format!(
-                    "O ai-host não respondeu após {MAX_RESTARTS} recomeços ({}): {error}",
-                    role.name()
-                ),
-            });
-        }
-        let pause = self.policies.restart_pause.saturating_mul(1 << used);
         let minimum = if role == Role::Validator {
             MIN_AGENT_TIME
         } else {
@@ -581,6 +698,17 @@ impl Flow<'_> {
                 role.name()
             ),
         };
+        // Antes do prazo: sem recomeços a tarefa sempre para, e a retomada aplica o limite.
+        if used >= u64::from(MAX_RESTARTS) {
+            return Err(Error::AiHostUnavailable {
+                role,
+                detail: format!(
+                    "O ai-host não respondeu após {MAX_RESTARTS} recomeços ({}): {error}",
+                    role.name()
+                ),
+            });
+        }
+        let pause = self.policies.restart_pause.saturating_mul(1 << used);
         if run.left() <= pause.saturating_add(minimum) {
             return Err(deadline_error());
         }
@@ -655,7 +783,7 @@ impl Flow<'_> {
 
     /// Regras e depois o modelo. `false` quando tudo dependia do modelo e ele não respondeu:
     /// trabalho que ninguém conferiu não pode sair como aprovado (bug-089).
-    fn validate(&mut self, run: &mut Run, failure: Option<&Error>) -> Result<bool> {
+    fn validate(&mut self, run: &mut Run) -> Result<bool> {
         self.event(run, "validation_started", None, json!({}))?;
         let mut verdict = validation::check(
             &mut run.task.acceptance_criteria,
@@ -663,16 +791,11 @@ impl Flow<'_> {
             &run.done.tests,
             self.project,
         );
-        let mut interrupted = None;
-        if let Some(error) = failure {
+        if let Some(error) = &run.done.unfinished {
             let text = format!(
                 "O agente parou antes de concluir ({error}). Continue do que já está no disco."
             );
-            if transient(error) {
-                interrupted = Some(Issue::blocking(AI_HOST_INTERRUPTED, text));
-            } else {
-                verdict.block(Issue::blocking("AGENT-UNFINISHED", text), 0.2);
-            }
+            verdict.block(Issue::blocking("AGENT-UNFINISHED", text), 0.2);
         }
         let docs = documentation::review(self.project, &run.done.changed);
         if docs.validation != "passed" {
@@ -690,8 +813,6 @@ impl Flow<'_> {
                 .non_blocking_issues
                 .push(Issue::note(&format!("TEST-INTEGRITY-{:02}", i + 1), text));
         }
-        let mut issues = verdict.blocking_issues.clone();
-        issues.extend(interrupted.iter().cloned());
         let prompt = prompts::validator(
             &run.task,
             &Evidence {
@@ -700,7 +821,7 @@ impl Flow<'_> {
                 diff: &diff,
                 tests: &run.done.tests,
                 baseline_tests: &run.done.baseline_tests,
-                issues: &issues,
+                issues: &verdict.blocking_issues,
                 integrity: &findings,
             },
         );
@@ -717,9 +838,6 @@ impl Flow<'_> {
             }
             result => result?,
         };
-        if let Some(issue) = interrupted {
-            verdict.block(issue, 0.2);
-        }
         let judged = match judgement {
             Ok(judgement) => {
                 verdict.judge(judgement, self.policies.minimum_validation_score);
@@ -793,9 +911,6 @@ impl Flow<'_> {
         };
         let mut seen = BTreeSet::new();
         for issue in &verdict.blocking_issues {
-            if issue.id == AI_HOST_INTERRUPTED {
-                continue;
-            }
             // O número da issue é só a posição dela na rodada; o texto é que identifica (bug-052).
             let text = issue.description.to_lowercase();
             let key: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -846,6 +961,7 @@ impl Flow<'_> {
             }
             "correct" => {
                 // Antes da transição: em CORRECTING vale que o veredito já está salvo.
+                run.done.finished_iterations = Some(run.task.iteration);
                 self.checkpoint(run)?;
                 self.event(run, "correction_requested", None, notes)?;
                 self.move_to(run, TaskState::Correcting, reason, Some(Role::Corrector))?;
@@ -1166,7 +1282,9 @@ struct Heartbeat {
 }
 
 impl Heartbeat {
-    fn start(database: &Path, id: &str) -> Self {
+    /// `spent`: segundos gastos pelas execuções anteriores. O total vai em cada sinal, para que
+    /// a queda do processo não devolva o prazo.
+    fn start(database: &Path, id: &str, spent: u64) -> Self {
         let (stop, stopped) = mpsc::channel();
         let (database, id) = (database.to_owned(), id.to_owned());
         let thread = std::thread::spawn(move || {
@@ -1176,8 +1294,9 @@ impl Heartbeat {
             };
             let started = Instant::now();
             loop {
+                let elapsed = started.elapsed().as_secs();
                 let data = json!({
-                    "pid": std::process::id(), "elapsed_s": started.elapsed().as_secs(),
+                    "pid": std::process::id(), "elapsed_s": elapsed, "spent_s": spent + elapsed,
                 });
                 let _ = repo.add_event(&id, &Event::new("loop_progress", data));
                 if stopped.recv_timeout(HEARTBEAT) != Err(mpsc::RecvTimeoutError::Timeout) {

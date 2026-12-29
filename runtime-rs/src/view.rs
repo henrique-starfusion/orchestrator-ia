@@ -3,7 +3,7 @@
 use crate::{
     Result,
     background::log_path,
-    checkpoint::is_interrupted,
+    checkpoint::{self, is_interrupted},
     flow::{Models, RESULT_ARTIFACT},
     repository::{Repository, StoredEvent},
     state::TaskState,
@@ -101,13 +101,14 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
                 .max(0);
             Some((e, elapsed))
         });
+    let paused = checkpoint::paused(&task).filter(|_| interrupted);
     let analysis = task.analysis.unwrap_or_default();
 
     let message = match (terminal, waiting) {
-        _ if interrupted => {
+        _ if interrupted => paused.clone().unwrap_or_else(|| {
             "O processo da tarefa foi encerrado. Continue de onde parou com orchestrator_resume."
                 .to_owned()
-        }
+        }),
         (true, _) => "Terminou. Leia o resultado com orchestrator_result.".to_owned(),
         (_, true) => "Espera uma decisão. Responda com orchestrator_message.".to_owned(),
         _ => match signal_age {
@@ -141,6 +142,10 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
         "log": log_path(project, id),
         "next_poll_after_seconds": if terminal || waiting || interrupted { 0 } else { POLL_SECONDS },
     });
+    if paused.is_some() {
+        out["paused"] = true.into();
+        out["error"] = "ai_host_unavailable".into();
+    }
     if waiting {
         out["question"] = analysis["user_question"].clone();
         out["options"] = analysis["user_options"].clone();
@@ -161,10 +166,13 @@ pub fn events(repo: &Repository, id: &str, since: i64, limit: usize) -> Result<V
 
 pub fn result(repo: &Repository, id: &str) -> Result<Value> {
     let task = repo.require(id)?;
+    let paused = checkpoint::paused(&task);
     let find = || -> Result<_> {
         let list = repo.list_artifacts(id)?;
         Ok(list.into_iter().rfind(|a| {
             a.kind == RESULT_ARTIFACT
+                // O resultado de uma parada deixa de valer quando a tarefa é retomada.
+                && (paused.is_some() || a.meta.get("paused").is_none())
                 && a.meta
                     .get("task_status")
                     .is_none_or(|status| status == task.status.as_str())
@@ -190,6 +198,11 @@ pub fn result(repo: &Repository, id: &str) -> Result<Value> {
                 out[key] = value.clone();
             }
         }
+    }
+    if let Some(message) = paused {
+        out["paused"] = true.into();
+        out["message"] = message.into();
+        out["error"] = "ai_host_unavailable".into();
     }
     Ok(out)
 }

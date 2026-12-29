@@ -457,6 +457,64 @@ fn ctrl_c_cancels_a_foreground_run_and_removes_its_checkpoint() {
     assert_eq!(fs::read_dir(runs).unwrap().count(), 0);
 }
 
+/// Os três recomeços já foram gastos antes de uma queda do processo, que não os devolve: a
+/// primeira falha para a tarefa, sem as esperas reais de 15, 30 e 60 s.
+#[test]
+fn an_outage_pauses_the_task_and_every_interface_says_so() {
+    use orchestrator_runtime::{
+        models::TaskRecord,
+        repository::{Repository, TransitionNote},
+        workspace::database_path,
+    };
+
+    let dir = project();
+    let down = || (504, json!({"error": {"code": "x", "message": "fora"}}));
+    let mut script = vec![text("1. gravar"), down(), down()];
+    script.extend(replies().drain(1..));
+    let host = Server::start(script);
+    let mut resume = command(dir.path(), &host.url);
+
+    let database = database_path(dir.path());
+    let mut task = TaskRecord::new("Grave o valor em valor.txt", &dir.path().to_string_lossy());
+    task.analysis = Some(json!({"ai_host_restarts": 3}));
+    let id = task.id.clone();
+    Repository::open(&database)
+        .unwrap()
+        .admit(&mut task, TransitionNote::new("início"))
+        .unwrap();
+    let runs = database.with_file_name("runs");
+    fs::create_dir_all(&runs).unwrap();
+    fs::write(runs.join(format!("{id}.lock")), []).unwrap();
+
+    let output = resume.args(["resume", &id]).output().unwrap();
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("ai-host não respondeu"), "{shown}");
+    assert!(shown.contains(&format!("resume {id}")), "{shown}");
+
+    let mut client = Client::open(command(dir.path(), &host.url));
+    let asked = json!({"task_id": id});
+    for shown in [
+        query(dir.path(), "status", &id),
+        query(dir.path(), "result", &id),
+        client.ok("orchestrator_status", asked.clone()),
+        client.ok("orchestrator_result", asked.clone()),
+    ] {
+        assert_eq!(shown["paused"], true, "{shown}");
+        assert_eq!(shown["error"], "ai_host_unavailable");
+        let message = shown["message"].as_str().unwrap();
+        assert!(message.contains("ai-host não respondeu"), "{message}");
+        assert!(message.contains("orchestrator_resume"), "{message}");
+    }
+
+    client.ok("orchestrator_resume", asked);
+    assert_delivered(dir.path(), &id);
+    let status = query(dir.path(), "status", &id);
+    assert!(status["error"].is_null(), "{status}");
+    assert!(status.get("paused").is_none(), "{status}");
+    host.finish();
+}
+
 #[test]
 fn an_interrupted_task_can_be_cancelled() {
     let dir = project();

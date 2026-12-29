@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 
 const MAX_DIFF: usize = 40_000;
 const MAX_TEST_OUTPUT: usize = 3_000;
-const MAX_FILES: usize = 200;
+pub(crate) const MAX_FILES: usize = 200;
 
 /// Como o executor encerra. As CLIs terminavam em texto livre e o Python tentava
 /// reconhecer frases como "posso continuar?"; aqui o ai-host garante o formato.
@@ -158,6 +158,10 @@ pub struct Execution<'a> {
     pub issues: &'a [Issue],
     pub tests: &'a [TestRun],
     pub changed: &'a BTreeSet<String>,
+    /// Arquivo com a lista completa, quando `changed` passa de `MAX_FILES`.
+    pub changed_list: Option<&'a str>,
+    /// A conversa anterior caiu depois de alterar arquivos.
+    pub interrupted: bool,
     /// Preenchido quando o agente anterior parou antes de terminar.
     pub remaining: Option<&'a [String]>,
 }
@@ -185,6 +189,19 @@ pub fn executor(
             "Esta tarefa já alterou os arquivos abaixo. Continue deles, sem recomeçar:\n{}\n",
             bullets(e.changed.iter().take(MAX_FILES))
         ));
+    }
+    if let Some(path) = e.changed_list {
+        text.push_str(&format!(
+            "Acima estão só {MAX_FILES} dos {} arquivos alterados. A lista completa está em \
+             `{path}`: leia-a antes de continuar.\n\n",
+            e.changed.len()
+        ));
+    }
+    if e.interrupted {
+        text.push_str(
+            "A conversa anterior caiu no meio do trabalho, depois de alterar os arquivos acima. \
+             Confira o que está no disco e continue a partir dele.\n\n",
+        );
     }
     if let Some(remaining) = e.remaining {
         text.push_str(&format!(
@@ -232,6 +249,11 @@ pub fn executor(
         );
     }
     text.push_str("Nunca enfraqueça, pule ou apague um teste para ele passar.\n\n");
+    text.push_str(
+        "Não procure outro ambiente para executar testes de outro sistema operacional: nada de \
+         WSL, contêineres ou instalação de ferramentas. Informe no relato o que não pôde ser \
+         executado.\n\n",
+    );
     text.push_str(REPORT_RULES);
     text
 }

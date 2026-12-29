@@ -44,7 +44,8 @@ enum Command {
         #[arg(long, value_parser = clap::value_parser!(i64).range(60..))]
         timeout: Option<i64>,
     },
-    /// Continua uma tarefa que espera uma resposta ou cujo processo foi encerrado no meio.
+    /// Continua uma tarefa que espera uma resposta, que parou porque o ai-host não respondeu
+    /// ou cujo processo foi encerrado no meio.
     Resume {
         task_id: String,
         /// A resposta, se a tarefa está em WAITING_FOR_USER.
@@ -193,11 +194,13 @@ fn print_json(value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-/// Só COMPLETED sai com 0; 3 indica que a tarefa espera uma resposta.
-fn exit_code(status: TaskState) -> ExitCode {
-    match status {
+/// Só COMPLETED sai com 0; 3 indica que a tarefa espera uma resposta e 4, que ela parou
+/// porque o ai-host não respondeu.
+fn exit_code(summary: &Summary) -> ExitCode {
+    match summary.task.status {
         TaskState::Completed => ExitCode::SUCCESS,
         TaskState::WaitingForUser => ExitCode::from(3),
+        _ if summary.paused.is_some() => ExitCode::from(4),
         _ => ExitCode::FAILURE,
     }
 }
@@ -256,7 +259,7 @@ fn execute(
     } else {
         print_summary(&summary)?;
     }
-    Ok(exit_code(summary.task.status))
+    Ok(exit_code(&summary))
 }
 
 /// O lado que roda em segundo plano. Quem pediu só enxerga o banco, então um erro antes
@@ -272,7 +275,7 @@ fn work(id: &str, project: &str) -> Result<ExitCode> {
     match done {
         Ok(summary) => {
             print_summary(&summary)?;
-            Ok(exit_code(summary.task.status))
+            Ok(exit_code(&summary))
         }
         Err(error) => {
             let mut repo = Repository::open(&workspace::database_path(&project))?;
@@ -358,6 +361,9 @@ fn print_summary(summary: &Summary) -> Result<()> {
             writeln!(out, "- {}", option.as_str().unwrap_or_default())?;
         }
         writeln!(out, "responda com: resume {} --message \"...\"", task.id)?;
+    }
+    if let Some(message) = &summary.paused {
+        writeln!(out, "\n{message}")?;
     }
     Ok(())
 }

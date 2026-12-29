@@ -35,6 +35,26 @@ pub struct Checkpoint {
     pub authors: BTreeSet<String>,
     pub repeated: HashMap<String, usize>,
     pub continuations: usize,
+    /// Voltas já encerradas: a retomada começa na seguinte. O número no banco não basta, porque
+    /// a própria retomada pode cair antes de repor a volta. `None` em pontos antigos.
+    #[serde(default)]
+    pub finished_iterations: Option<i64>,
+    /// A conversa de quem escreve caiu depois de alterar arquivos.
+    #[serde(default)]
+    pub interrupted: bool,
+    /// O que o agente anterior disse que faltava.
+    #[serde(default)]
+    pub remaining: Option<Vec<String>>,
+    /// A volta já foi escrita; falta testar e validar.
+    #[serde(default)]
+    pub developed: bool,
+    /// Por que quem escreveu não concluiu. Sem isto, a retomada no validador poderia aprovar
+    /// trabalho incompleto.
+    #[serde(default)]
+    pub unfinished: Option<String>,
+    /// Tempo de execução já gasto pela tarefa quando este ponto foi gravado.
+    #[serde(default)]
+    pub spent_seconds: u64,
 }
 
 fn file(project: &Path, id: &str, kind: &str) -> PathBuf {
@@ -67,7 +87,26 @@ impl Checkpoint {
     pub fn remove(project: &Path, id: &str) {
         let _ = fs::remove_file(file(project, id, "json"));
         let _ = fs::remove_file(file(project, id, "json.tmp"));
+        let _ = fs::remove_file(file(project, id, CHANGED_LIST));
     }
+}
+
+const CHANGED_LIST: &str = "files.txt";
+
+/// Grava a lista completa de arquivos alterados, um por linha, para o agente consultar quando
+/// ela não cabe no pedido. Devolve o caminho relativo ao projeto.
+pub(crate) fn save_changed_list(
+    project: &Path,
+    id: &str,
+    changed: &BTreeSet<String>,
+) -> Result<String> {
+    let _owned = OWNED_RUNS.lock().unwrap_or_else(PoisonError::into_inner);
+    let path = file(project, id, CHANGED_LIST);
+    fs::create_dir_all(path.with_file_name(""))?;
+    let lines: String = changed.iter().map(|name| format!("{name}\n")).collect();
+    fs::write(&path, lines)?;
+    let shown = path.strip_prefix(project).unwrap_or(&path);
+    Ok(shown.to_string_lossy().replace('\\', "/"))
 }
 
 /// Prova de que há um processo executando a tarefa.
@@ -106,6 +145,14 @@ impl Owner {
         Err(Error::Usage(format!(
             "a tarefa {id} já está sendo executada por outro processo"
         )))
+    }
+
+    /// Solta a trava e deixa o arquivo dela: é o que marca a tarefa como retomável.
+    pub fn park(self) {
+        OWNED_RUNS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.path);
     }
 }
 
@@ -166,6 +213,24 @@ pub fn is_interrupted(project: &Path, task: &TaskRecord) -> bool {
     task.status.is_active()
         && task.status != TaskState::WaitingForUser
         && lock_state(project, &task.id) == LockState::Released
+}
+
+/// Campo da análise que separa a parada por falta do ai-host da queda do processo.
+pub(crate) const AI_HOST_PAUSED: &str = "ai_host_paused";
+
+/// O aviso a quem consulta, se a tarefa parou porque o ai-host não respondeu.
+pub fn paused(task: &TaskRecord) -> Option<String> {
+    let marked = task
+        .analysis
+        .as_ref()
+        .is_some_and(|a| a[AI_HOST_PAUSED].is_object());
+    (marked && task.status.is_active()).then(|| {
+        format!(
+            "A tarefa parou porque o ai-host não respondeu. Quando ele voltar, continue com \
+             `resume {}` ou orchestrator_resume.",
+            task.id
+        )
+    })
 }
 
 /// Limpa uma tarefa depois de confirmar seu encerramento no banco.

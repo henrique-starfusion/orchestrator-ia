@@ -26,7 +26,9 @@ const INSTRUCTIONS: &str = "Orquestrador de tarefas de código: planeja, desenvo
 valida com um modelo de outro provedor e corrige. Os arquivos são alterados nesta máquina. \
 Chame orchestrator_run, acompanhe com orchestrator_status no intervalo indicado em \
 next_poll_after_seconds e leia orchestrator_result no fim. A tarefa roda em um processo próprio \
-e continua mesmo que esta sessão termine; se ainda assim cair, use orchestrator_resume. Só COMPLETED é sucesso.";
+e continua mesmo que esta sessão termine; se ainda assim cair, use orchestrator_resume. Se ela \
+parar porque o ai-host não respondeu (`paused`), use orchestrator_resume quando ele voltar. \
+Só COMPLETED é sucesso.";
 
 /// Atende até o cliente fechar a entrada. `project` é o padrão e o limite de `workspace`.
 pub fn serve(project: Option<&str>, input: impl BufRead, mut output: impl Write) -> Result<()> {
@@ -203,7 +205,8 @@ fn tools() -> Value {
         tool(
             "orchestrator_resume",
             "Continua uma tarefa cujo processo foi encerrado no meio (`interrupted` em \
-             orchestrator_status), aproveitando o plano e o que já foi alterado.",
+             orchestrator_status) ou que parou porque o ai-host não respondeu (`paused`), \
+             aproveitando o plano e o que já foi alterado.",
             false,
             task(json!({})),
             json!(["task_id"])
