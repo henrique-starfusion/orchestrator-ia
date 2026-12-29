@@ -653,6 +653,9 @@ fn ensure_free(tx: &Connection, task: &TaskRecord) -> Result<Vec<String>> {
                 abandoned.push(id);
                 continue;
             }
+            if lock == LockState::Released {
+                return Err(Error::WorkspaceStopped { id, status });
+            }
         }
         return Err(Error::WorkspaceBusy {
             id,

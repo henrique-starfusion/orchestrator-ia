@@ -50,15 +50,19 @@ pub enum CallError {
 }
 
 impl CallError {
+    pub(crate) fn is_context_overflow(&self) -> bool {
+        matches!(self, Self::Status { code, .. } if code == "context_length_exceeded")
+    }
+
     /// Token, modelo ou pedido recusado: tentar de novo dá o mesmo erro.
     pub fn is_permanent(&self) -> bool {
         match self {
-            Self::Status { status, code, .. } => match status {
-                401 | 403 | 404 => true,
-                // Conversa longa demais: outro agente recomeça com uma curta.
-                400 => code != "context_length_exceeded",
-                _ => false,
-            },
+            Self::Status {
+                status: 401 | 403 | 404,
+                ..
+            } => true,
+            // O agente pode repetir o turno após reduzir a conversa.
+            Self::Status { status: 400, .. } => !self.is_context_overflow(),
             _ => false,
         }
     }

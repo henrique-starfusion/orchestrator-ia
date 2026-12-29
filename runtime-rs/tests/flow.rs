@@ -813,15 +813,18 @@ fn the_task_deadline_stops_the_restart_wait() {
     let path = dir.path();
     let mut request = task(path, "Implemente o valor em valor.txt");
     request.constraints.maximum_duration_seconds = 128;
+    let mut first_report = None;
     let (result, bodies) = start_with_pause(
         path,
         request,
         models(),
         vec![text("plano"), error(504), error(504)],
-        Duration::from_secs(3),
+        Duration::from_millis(500),
         &mut |line| {
+            let started = *first_report.get_or_insert_with(std::time::Instant::now);
             if line.contains("recomeço 1/3") {
-                std::thread::sleep(Duration::from_secs(6));
+                // Consome a folga restante sem contar duas vezes o tempo já gasto.
+                std::thread::sleep(Duration::from_millis(7_750).saturating_sub(started.elapsed()));
             }
         },
     );
@@ -1068,6 +1071,43 @@ fn malformed_model_answers_do_not_lose_the_conversation() {
     let (summary, bodies) = run(dir.path(), replies);
     assert_eq!(summary.task.status, TaskState::Completed);
     assert_eq!(bodies[2], bodies[4]);
+}
+
+#[test]
+fn the_executor_recovers_from_context_overflow_in_the_same_attempt() {
+    let dir = project();
+    fs::write(dir.path().join("large.txt"), "x".repeat(48 * 1024)).unwrap();
+    let read = calls(&[("read_file", json!({"path": "large.txt"}))]);
+    let mut second_read = read.clone();
+    second_read.1["output"][0]["id"] = json!("fc_second_read");
+    second_read.1["output"][0]["call_id"] = json!("call_second_read");
+    let (summary, bodies) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            read,
+            second_read,
+            (
+                400,
+                json!({"error": {"code": "context_length_exceeded", "message": "cheio"}}),
+            ),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(summary.task.iteration, 1);
+    assert_eq!(prompt(&bodies[3]), prompt(&bodies[4]));
+    assert!(bodies[4].to_string().len() < bodies[3].to_string().len());
+    let repo = Repository::open(&database_path(dir.path())).unwrap();
+    let starts = repo
+        .list_events(&summary.task.id)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "agent_started" && event.role.as_deref() == Some("executor"))
+        .count();
+    assert_eq!(starts, 1);
 }
 
 /// Com pouco prazo, quem escreve não pode gastar o de testar e validar.

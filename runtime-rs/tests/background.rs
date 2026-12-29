@@ -413,6 +413,50 @@ fn an_interrupted_task_continues_from_where_it_stopped() {
     assert_eq!(fs::read_dir(runs).unwrap().count(), 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn ctrl_c_cancels_a_foreground_run_and_removes_its_checkpoint() {
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+    use orchestrator_runtime::{
+        repository::Repository, state::TaskState, workspace::database_path,
+    };
+
+    let dir = project();
+    let host = Server::holding(replies().into_iter().take(2).collect(), 1);
+    let mut child = command(dir.path(), &host.url)
+        .args(["run", "--prompt", "Grave o valor"])
+        .spawn()
+        .unwrap();
+    wait_for("executor", || host.is_holding());
+    let database = database_path(dir.path());
+    let runs = database.with_file_name("runs");
+    let id = fs::read_dir(&runs)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            name.strip_suffix(".json").map(str::to_owned)
+        })
+        .next()
+        .expect("executor sem checkpoint");
+    assert!(runs.join(format!("{id}.lock")).exists());
+    kill(Pid::from_raw(child.id() as i32), Signal::SIGINT).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    host.release();
+    assert_eq!(host.finish().len(), 2);
+    assert_eq!(
+        Repository::open(&database)
+            .unwrap()
+            .require(&id)
+            .unwrap()
+            .status,
+        TaskState::Cancelled
+    );
+    assert_eq!(fs::read_dir(runs).unwrap().count(), 0);
+}
+
 #[test]
 fn an_interrupted_task_can_be_cancelled() {
     let dir = project();

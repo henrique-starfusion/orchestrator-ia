@@ -44,6 +44,11 @@ pub enum Error {
          No MCP, use `orchestrator_resume` ou `orchestrator_cancel`."
     )]
     WorkspaceInterrupted { id: String, status: TaskState },
+    #[error(
+        "A tarefa {id} parou em {status} e não dá para retomá-la. \
+         Use `cancel {id}` para liberar o projeto. No MCP, use `orchestrator_cancel`."
+    )]
+    WorkspaceStopped { id: String, status: TaskState },
     #[error("A tarefa não iniciou em segundo plano: {0}")]
     Background(String),
     #[error("Cancelamento pedido.")]

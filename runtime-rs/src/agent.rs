@@ -4,11 +4,12 @@
 use crate::{
     Error, Result,
     ai_host::{AiHost, Answer, CallError, Format, FunctionCall, Reply, Turn},
+    conversation::Conversation,
     git_workspace::Baseline,
     tools::{Access, Toolbox},
 };
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeSet,
     fs,
@@ -180,30 +181,45 @@ fn converse(
     let expired = || Error::AgentDeadline(job.timeout.as_secs());
     let tools = toolbox.definitions();
     let instructions = instructions(job);
-    let mut input: Vec<Value> = vec![json!({"role": "user", "content": job.prompt})];
+    const MAX_CONTEXT_RETRIES: usize = 3;
+    let mut conversation = Conversation::new(job.prompt);
     for round in 1..=job.max_rounds {
         attempt.rounds = round;
-        let turn = Turn {
-            model: job.model,
-            instructions: &instructions,
-            input: &input,
-            tools: &tools,
-            format: job.format.map(|format| Format { format }),
-        };
-        let Answer { reply, model } = host.respond(&turn, deadline).map_err(|e| {
-            if matches!(e, CallError::Deadline) || (!e.is_permanent() && Instant::now() >= deadline)
-            {
-                expired()
-            } else {
-                e.into()
+        conversation.compact();
+        let mut retries = 0;
+        let mut first_overflow = None;
+        let Answer { reply, model } = loop {
+            let turn = Turn {
+                model: job.model,
+                instructions: &instructions,
+                input: conversation.items(),
+                tools: &tools,
+                format: job.format.map(|format| Format { format }),
+            };
+            match host.respond(&turn, deadline) {
+                Ok(answer) => break answer,
+                Err(e)
+                    if matches!(e, CallError::Deadline)
+                        || (!e.is_permanent() && Instant::now() >= deadline) =>
+                {
+                    return Err(expired());
+                }
+                Err(e) if e.is_context_overflow() => {
+                    first_overflow.get_or_insert(e);
+                    if retries == MAX_CONTEXT_RETRIES || !conversation.shrink_after_overflow() {
+                        return Err(first_overflow.take().unwrap().into());
+                    }
+                    retries += 1;
+                }
+                Err(e) => return Err(e.into()),
             }
-        })?;
+        };
         attempt.models.insert(model);
         let (items, calls) = match reply {
             Reply::Text(text) => return Ok(text),
             Reply::Calls { items, calls } => (items, calls),
         };
-        input.extend(items);
+        conversation.start_round(items);
         for call in calls {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -212,11 +228,7 @@ fn converse(
             let result = toolbox.call(&call.name, &call.arguments, left);
             attempt.tool_calls += 1;
             observe(&call, result.is_ok())?;
-            input.push(json!({
-                "type": "function_call_output",
-                "call_id": call.call_id,
-                "output": result.unwrap_or_else(|e| format!("ERRO: {e}")),
-            }));
+            conversation.push_output(&call, result.unwrap_or_else(|e| format!("ERRO: {e}")));
         }
     }
     Err(Error::TooManyRounds(job.max_rounds))

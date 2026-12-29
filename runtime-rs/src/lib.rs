@@ -8,6 +8,7 @@ pub mod ai_host;
 pub mod analysis;
 pub mod background;
 pub mod checkpoint;
+mod conversation;
 pub mod documentation;
 pub mod error;
 mod failures;

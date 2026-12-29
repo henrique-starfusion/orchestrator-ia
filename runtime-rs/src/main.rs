@@ -247,7 +247,7 @@ fn execute(
             _ => ExitCode::SUCCESS,
         });
     }
-    cancel_on_interrupt(&workspace::database_path(&project), &task.id)?;
+    cancel_on_interrupt(&project, &task.id)?;
     let summary = run_flow(&host, repo, &project, task)?;
     if options.json {
         let mut out = serde_json::to_value(&summary)?;
@@ -291,15 +291,22 @@ fn work(id: &str, project: &str) -> Result<ExitCode> {
 }
 
 /// Ctrl+C não pode deixar a tarefa ocupando o projeto nem um comando rodando sozinho.
-fn cancel_on_interrupt(database: &Path, id: &str) -> Result<()> {
-    let (database, id) = (database.to_owned(), id.to_owned());
+fn cancel_on_interrupt(project: &Path, id: &str) -> Result<()> {
+    let (project, id) = (project.to_owned(), id.to_owned());
+    let database = workspace::database_path(&project);
     on_interrupt(move || {
         eprintln!("\ncancelando...");
         process::kill_running();
-        if let Err(error) = Repository::open(&database)
+        match Repository::open(&database)
             .and_then(|mut repo| repo.cancel(&id, "interrompida pelo usuário"))
         {
-            eprintln!("[ERRO] a tarefa {id} não foi marcada como cancelada: {error}");
+            Ok(_) | Err(Error::TaskNotFound(_)) => {
+                let _owned = checkpoint::clean_owned_run_for_exit(&project, &id);
+                std::process::exit(130);
+            }
+            Err(error) => {
+                eprintln!("[ERRO] a tarefa {id} não foi marcada como cancelada: {error}");
+            }
         }
     })
 }

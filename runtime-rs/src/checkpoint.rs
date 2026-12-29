@@ -13,6 +13,7 @@ use std::{
     fs::{self, File, TryLockError},
     io,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, PoisonError},
     thread::sleep,
     time::Duration,
 };
@@ -41,6 +42,9 @@ fn file(project: &Path, id: &str, kind: &str) -> PathBuf {
     runs.join(format!("{id}.{kind}"))
 }
 
+// Serializa gravações e mudanças de dono com a limpeza de saída.
+static OWNED_RUNS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
 impl Checkpoint {
     pub fn load(project: &Path, id: &str) -> Result<Option<Self>> {
         match fs::read(file(project, id, "json")) {
@@ -52,6 +56,7 @@ impl Checkpoint {
 
     /// Troca o arquivo inteiro de uma vez: a queda pode vir no meio da gravação.
     pub fn save(&self, project: &Path, id: &str) -> Result<()> {
+        let _owned = OWNED_RUNS.lock().unwrap_or_else(PoisonError::into_inner);
         let path = file(project, id, "json");
         let partial = file(project, id, "json.tmp");
         fs::create_dir_all(path.with_file_name(""))?;
@@ -74,10 +79,11 @@ pub struct Owner {
 impl Owner {
     pub fn claim(project: &Path, id: &str) -> Result<Self> {
         let path = file(project, id, "lock");
-        fs::create_dir_all(path.with_file_name(""))?;
         // Quem consulta o estado segura a trava por um instante, e o dono anterior pode
         // estar saindo.
         for _ in 0..20 {
+            let mut owned = OWNED_RUNS.lock().unwrap_or_else(PoisonError::into_inner);
+            fs::create_dir_all(path.with_file_name(""))?;
             let lock = File::options()
                 .create(true)
                 .truncate(false)
@@ -85,8 +91,15 @@ impl Owner {
                 .open(&path)?;
             match lock.try_lock() {
                 // Se o dono anterior apagou o arquivo, esta trava já não vale.
-                Ok(()) if path.exists() => return Ok(Self { _lock: lock, path }),
-                Ok(()) | Err(TryLockError::WouldBlock) => sleep(Duration::from_millis(50)),
+                Ok(()) if path.exists() => {
+                    owned.insert(path.clone());
+                    return Ok(Self { _lock: lock, path });
+                }
+                Ok(()) | Err(TryLockError::WouldBlock) => {
+                    drop(lock);
+                    drop(owned);
+                    sleep(Duration::from_millis(50));
+                }
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
         }
@@ -98,9 +111,27 @@ impl Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        let mut owned = OWNED_RUNS.lock().unwrap_or_else(PoisonError::into_inner);
         // Antes de soltar a trava: depois dela o arquivo já pode ser de outro dono.
-        let _ = fs::remove_file(&self.path);
+        if owned.remove(&self.path) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
+}
+
+/// Após confirmar o cancelamento, limpa os arquivos deste processo. Mantenha a guarda
+/// até sair para impedir que o fluxo recrie os arquivos.
+pub fn clean_owned_run_for_exit(
+    project: &Path,
+    id: &str,
+) -> MutexGuard<'static, BTreeSet<PathBuf>> {
+    let mut owned = OWNED_RUNS.lock().unwrap_or_else(PoisonError::into_inner);
+    let lock = file(project, id, "lock");
+    if owned.remove(&lock) {
+        Checkpoint::remove(project, id);
+        let _ = fs::remove_file(lock);
+    }
+    owned
 }
 
 #[derive(PartialEq, Eq)]

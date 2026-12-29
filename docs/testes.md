@@ -109,18 +109,21 @@ Assim como o pytest, o runner **limpa `ORCHESTRATOR_CHILD_AGENT`** antes de
 começar (`tests/Run-AllTests.ps1:5-9`), porque a suíte pode estar rodando sob o
 próprio orquestrador em VALIDATING.
 
-Os 33 arquivos se agrupam assim:
+Os 36 arquivos se agrupam assim:
 
 | Grupo | Arquivos | Cobre |
 |---|---|---|
-| Instalação e ciclo de vida | `Test-Install.ps1`, `Test-Upgrade.ps1`, `Test-Repair.ps1`, `Test-Uninstall.ps1`, `Test-Idempotency.ps1` | Instalar, atualizar, reparar, remover, e rodar duas vezes sem efeito colateral |
+| Instalação e ciclo de vida | `Test-Install.ps1`, `Test-Upgrade.ps1`, `Test-Repair.ps1`, `Test-Uninstall.ps1`, `Test-Idempotency.ps1`, `Test-UpdateForceMerge.ps1` | Instalar, atualizar, reparar, remover e rodar duas vezes sem efeito colateral. `update -Force` e `repair` preservam escolhas do usuário e restauram arquivos gerenciados |
 | Adaptadores | `Test-Adapters.ps1`, `Test-CurrentAdaptersPreserved.ps1`, `Test-MergeAdditive.ps1` | Geração dos adaptadores por vendor e preservação do que o usuário já tinha |
 | Agentes | `Test-AgentDetection.ps1`, `Test-AgentProfiles.ps1`, `Test-AgentUpdates.ps1`, `Test-IdeAgentDetection.ps1`, `Test-DefaultAgent.ps1` | Detecção no PATH, forma dos profiles, atualização dos CLIs |
 | Hooks | `Test-Hooks.ps1`, `Test-GraphifyHookRepair.ps1` | Instalação e reparo dos hooks |
 | Roteamento e despacho | `Test-ModelRouting.ps1`, `Test-DispatchMonitoring.ps1`, `Test-CursorDefaultOrchestration.ps1` | Resolução de rota por classe de tarefa e comportamento padrão no Cursor |
 | Legacy | `Test-LegacyDetection.ps1`, `Test-LegacyBackup.ps1`, `Test-LegacyMigration.ps1`, `Test-LegacyRestore.ps1`, `Test-LegacyCleanupSafe.ps1`, `Test-LegacyCleanupAggressive.ps1`, `Test-LegacyCleanupReportOnly.ps1`, `Test-LegacyCleanupIdempotency.ps1`, `Test-LegacyUnknownPreservation.ps1`, `Test-LegacyUserOwnedPreservation.ps1`, `Test-NoLegacyArtifacts.ps1` | Todo o pipeline de configuração legada: detectar, fazer backup, migrar, remover nos três modos, restaurar, e nunca apagar o que é do usuário |
 | Propagação | `Test-ProjectPropagate.ps1` | Update do pacote chegando aos projetos registrados |
-| Pacote Git | `Test-PackageSyncHistory.ps1` | Clone completo preservado, merge ff-only, caminho shallow e clone novo com profundidade 1 |
+| Pacote Git | `Test-PackageSyncHistory.ps1`, `Test-GitIgnore.ps1` | Clone completo preservado, merge ff-only, caminho shallow, clone novo com profundidade 1 e estado local dos agentes fora do commit |
+| Protocolo | `Test-Protocol.ps1` | Artefatos e fixtures do protocolo |
+| Skills | `Test-SkillPack.ps1` | Instalação de pacotes de skills sem rede |
+| Wiki | `Test-WikiPublishing.ps1` | Conversão de links e publicação sem commit vazio |
 
 `Test-Helpers.ps1` é biblioteca, não teste — está explicitamente excluída da
 descoberta. Fixtures ficam em `tests/fixtures/`.

@@ -171,6 +171,44 @@ fn a_live_owner_keeps_the_project_with_an_old_signal() {
 }
 
 #[test]
+fn a_recent_stopped_task_without_a_checkpoint_requires_cancellation() {
+    use orchestrator_runtime::{checkpoint, repository::Event, workspace::database_path};
+
+    for corrupt_checkpoint in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let mut repo = Repository::open(&project.join("o.db")).unwrap();
+        let lost = abandoned_task(project, &mut repo, TaskState::Executing, 1);
+        repo.add_event(
+            &lost.id,
+            &Event::new("loop_progress", serde_json::json!({})),
+        )
+        .unwrap();
+        let runs = database_path(project).with_file_name("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::write(runs.join(format!("{}.lock", lost.id)), []).unwrap();
+        if corrupt_checkpoint {
+            std::fs::write(runs.join(format!("{}.json", lost.id)), b"{").unwrap();
+        }
+
+        let next = TaskRecord::new("outra tarefa", &lost.project_path);
+        let message = repo.register(&next).unwrap_err().to_string();
+        for expected in [
+            "parou",
+            "não dá para retomá-la",
+            &format!("cancel {}", lost.id),
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+        assert!(!message.contains("espere"), "{message}");
+        assert_eq!(repo.require(&lost.id).unwrap().status, TaskState::Executing);
+        checkpoint::cancel(&mut repo, project, &lost.id, "desisti").unwrap();
+        assert_eq!(std::fs::read_dir(runs).unwrap().count(), 0);
+        repo.register(&next).unwrap();
+    }
+}
+
+#[test]
 fn stale_tasks_without_a_way_to_resume_leave_no_run_files() {
     for lock_left_behind in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -228,6 +266,33 @@ fn refused_admission_keeps_files_for_tasks_rolled_back_with_the_transaction() {
     );
     assert_eq!(repo.require(&lost.id).unwrap().status, TaskState::Executing);
     assert!(Checkpoint::load(project, &lost.id).unwrap().is_some());
+}
+
+#[test]
+fn interrupt_cleanup_only_removes_files_owned_by_this_process() {
+    use orchestrator_runtime::{
+        checkpoint::{Checkpoint, Owner, clean_owned_run_for_exit},
+        workspace::database_path,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    let owner = Owner::claim(project, "owned").unwrap();
+    let runs = database_path(project).with_file_name("runs");
+    let foreign_lock = std::fs::File::create(runs.join("foreign.lock")).unwrap();
+    foreign_lock.try_lock().unwrap();
+    for id in ["owned", "foreign"] {
+        Checkpoint::default().save(project, id).unwrap();
+        std::fs::write(runs.join(format!("{id}.json.tmp")), []).unwrap();
+    }
+
+    drop(clean_owned_run_for_exit(project, "foreign"));
+    drop(clean_owned_run_for_exit(project, "owned"));
+    drop(owner);
+    for suffix in ["lock", "json", "json.tmp"] {
+        assert!(!runs.join(format!("owned.{suffix}")).exists());
+        assert!(runs.join(format!("foreign.{suffix}")).exists());
+    }
 }
 
 #[test]

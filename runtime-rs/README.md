@@ -110,6 +110,17 @@ comando, a pasta, se é uma execução de base e o tempo decorrido em segundos.
 5. **Corrigir**: suíte quebrada ou reprovação volta ao executor e repete 3 e 4, até
    aprovar ou chegar ao limite de voltas.
 
+O histórico enviado ao modelo tem um orçamento de 384 KiB de JSON. Ao
+ultrapassá-lo, o runtime reduz os resultados mais antigos em bloco, com alvo
+de 192 KiB, para reutilizar o prefixo nas rodadas seguintes. As notas identificam
+as chamadas que podem ser refeitas. Se a redução dos resultados for insuficiente,
+argumentos grandes de chamadas antigas também podem ser abreviados. O pedido
+original e a última rodada ficam inteiros na redução normal e podem, por si
+sós, ultrapassar o orçamento. Se o ai-host responder `context_length_exceeded`,
+o runtime reduz novamente a conversa e repete o turno até três vezes dentro
+do prazo restante. Essa redução preserva pelo menos o resultado mais recente.
+As chamadas e os resultados mantêm seus pares pelo `call_id`.
+
 Depois que o cliente esgota as repetições do turno, erros de transporte e
 respostas 429, 502, 503 ou 504 permitem recomeçar com uma conversa nova.
 Executor e corretor recomeçam na mesma volta se aquela chamada não alterou
@@ -122,10 +133,13 @@ os arquivos alterados aparecem no resultado. Cada recomeço aparece em
 `task logs`.
 
 `run` sai com 0 só quando a tarefa foi concluída, com 3 quando espera uma resposta
-(use `resume`) e com 130 em Ctrl+C, que cancela a tarefa. Um projeto executa uma tarefa
+(use `resume`) e com 130 em Ctrl+C. Em primeiro plano, Ctrl+C cancela a tarefa
+e limpa o checkpoint e a trava desta execução. Um projeto executa uma tarefa
 por vez. Uma tarefa viva ou à espera de resposta mantém o projeto ocupado. Se a
 tarefa foi interrompida e pode continuar, a próxima é recusada imediatamente e
-a mensagem indica como usar `resume` ou `cancel`. Após 15 minutos sem sinal, a
+a mensagem indica como usar `resume` ou `cancel`. Se a trava estiver solta e
+a tarefa tiver parado sem possibilidade de retomada, a mensagem orienta usar
+`cancel` para liberar o projeto. Após 15 minutos sem sinal, a
 próxima encerra uma tarefa sem trava (como as do Python) ou com trava solta e sem
 retomada possível, e limpa os arquivos dela em `.orchestrator/data/runs`. Enquanto
 o processo mantiver a trava, o prazo de 15 minutos não libera o projeto.
