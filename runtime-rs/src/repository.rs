@@ -448,6 +448,22 @@ impl Repository {
         Ok(tx.commit()?)
     }
 
+    /// Grava o sinal periódico só enquanto a tarefa executa. A conferência e a gravação são uma
+    /// transação só: um sinal nunca vem depois do fim, de uma pergunta ou de uma parada.
+    pub(crate) fn add_signal(&mut self, task_id: &str, event: &Event) -> Result<()> {
+        let tx = self.write()?;
+        let running = get_task(&tx, task_id)?.is_some_and(|task| {
+            !task.status.is_terminal()
+                && task.status != TaskState::WaitingForUser
+                && checkpoint::paused(&task).is_none()
+        });
+        if running {
+            insert_event(&tx, task_id, event)?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
     pub fn list_events(&self, task_id: &str) -> Result<Vec<StoredEvent>> {
         self.select_events("WHERE task_id = ?1 ORDER BY sequence", [task_id])
     }
@@ -464,24 +480,47 @@ impl Repository {
         )
     }
 
+    /// A posição do último evento, sem ler o conteúdo de nenhum. 0 se não há eventos.
+    pub(crate) fn last_sequence(&self, task_id: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT coalesce(max(sequence), 0) FROM task_events WHERE task_id = ?1",
+            [task_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// O último evento de um tipo, sem ler os demais.
+    pub(crate) fn last_event(&self, task_id: &str, kind: &str) -> Result<Option<StoredEvent>> {
+        let found = self.select_events(
+            "WHERE task_id = ?1 AND type = ?2 ORDER BY id DESC LIMIT 1",
+            [task_id, kind],
+        )?;
+        Ok(found.into_iter().next())
+    }
+
     /// Seleciona os eventos usados pelo status em uma única leitura do banco.
+    /// `id` cresce junto com `sequence` e já vem ordenado no índice de `task_id`: a busca do fim
+    /// para o começo para no primeiro achado, sem ordenar todos os eventos da tarefa.
     pub(crate) fn status_events(&self, task_id: &str) -> Result<Vec<StoredEvent>> {
         self.select_events(
-            "WHERE event_id IN ( \
-                 SELECT event_id FROM (SELECT event_id FROM task_events \
-                     WHERE task_id = ?1 ORDER BY sequence DESC LIMIT 1) \
+            "WHERE id IN ( \
+                 SELECT id FROM (SELECT id FROM task_events \
+                     WHERE task_id = ?1 ORDER BY id DESC LIMIT 1) \
                  UNION ALL \
-                 SELECT event_id FROM (SELECT event_id FROM task_events WHERE task_id = ?1 \
-                     AND type IN ('agent_started', 'agent_completed') ORDER BY sequence DESC LIMIT 1) \
+                 SELECT id FROM (SELECT id FROM task_events WHERE task_id = ?1 \
+                     AND type IN ('agent_started', 'agent_completed') ORDER BY id DESC LIMIT 1) \
                  UNION ALL \
-                 SELECT event_id FROM (SELECT event_id FROM task_events WHERE task_id = ?1 \
-                     AND type IN ('test_started', 'test_completed') ORDER BY sequence DESC LIMIT 1) \
+                 SELECT id FROM (SELECT id FROM task_events WHERE task_id = ?1 \
+                     AND type IN ('test_started', 'test_completed') ORDER BY id DESC LIMIT 1) \
                  UNION ALL \
-                 SELECT event_id FROM (SELECT event_id FROM task_events WHERE task_id = ?1 \
-                     AND type = 'state_changed' ORDER BY sequence DESC LIMIT 1) \
+                 SELECT id FROM (SELECT id FROM task_events WHERE task_id = ?1 \
+                     AND type = 'state_changed' ORDER BY id DESC LIMIT 1) \
                  UNION ALL \
-                 SELECT event_id FROM (SELECT event_id FROM task_events WHERE task_id = ?1 \
-                     AND type <> 'loop_progress' ORDER BY sequence DESC LIMIT 12) \
+                 SELECT id FROM (SELECT id FROM task_events WHERE task_id = ?1 \
+                     AND type = 'loop_progress' ORDER BY id DESC LIMIT 1) \
+                 UNION ALL \
+                 SELECT id FROM (SELECT id FROM task_events WHERE task_id = ?1 \
+                     AND type <> 'loop_progress' ORDER BY id DESC LIMIT 40) \
              ) ORDER BY sequence",
             [task_id],
         )
@@ -906,6 +945,7 @@ fn transition(
         json!({
             "from": from, "to": to, "reason": note.reason, "evidence": note.evidence,
             "error": note.error, "summary": format!("{from} -> {to}"),
+            "iteration": task.iteration,
         }),
     );
     event.agent = note.agent.map(str::to_owned);

@@ -35,6 +35,16 @@ pub struct Toolbox {
     root: PathBuf,
     access: Access,
     written: BTreeSet<String>,
+    effect: Option<Effect>,
+}
+
+/// O que a última chamada fez, para acompanhamento. Um comando que sai com erro também devolve
+/// `Ok` ao modelo, então só o resultado da chamada não diz se ele falhou.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Created,
+    Changed,
+    Command { code: Option<i32>, timed_out: bool },
 }
 
 type ToolResult = Result<String, String>;
@@ -77,7 +87,13 @@ impl Toolbox {
             root: dunce::canonicalize(project)?,
             access,
             written: BTreeSet::new(),
+            effect: None,
         })
+    }
+
+    /// Efeito da última chamada. `None` se ela só leu ou não chegou a executar.
+    pub fn effect(&self) -> Option<Effect> {
+        self.effect
     }
 
     /// Arquivos gravados pelas ferramentas de edição, relativos ao projeto.
@@ -149,6 +165,7 @@ impl Toolbox {
         fn args<'a, T: Deserialize<'a>>(raw: &'a str) -> Result<T, String> {
             serde_json::from_str(raw).map_err(|e| format!("argumentos inválidos: {e}"))
         }
+        self.effect = None;
         let writes = matches!(name, "replace_in_file" | "write_file" | "run_command");
         if writes && self.access != Access::Write {
             return Err(format!("{name} não está disponível para este papel"));
@@ -337,13 +354,19 @@ impl Toolbox {
     }
 
     fn store(&mut self, path: &Path, content: &str) -> ToolResult {
+        let existed = path.exists();
         fs::write(path, content).map_err(|e| e.to_string())?;
+        self.effect = Some(if existed {
+            Effect::Changed
+        } else {
+            Effect::Created
+        });
         let name = self.relative(path);
         self.written.insert(name.clone());
         Ok(format!("gravado: {name}"))
     }
 
-    fn command(&self, a: CommandArgs, left: Duration) -> ToolResult {
+    fn command(&mut self, a: CommandArgs, left: Duration) -> ToolResult {
         let seconds = a
             .timeout_seconds
             .unwrap_or(DEFAULT_COMMAND_SECS)
@@ -370,6 +393,10 @@ impl Toolbox {
             .env("ORCHESTRATOR_CHILD_AGENT", "1");
         let keep = MAX_RESULT as u64 / 2;
         let output = process::run(&mut command, limit, Some(keep)).map_err(|e| e.to_string())?;
+        self.effect = Some(Effect::Command {
+            code: output.code,
+            timed_out: output.timed_out,
+        });
         let outcome = match output.code {
             _ if output.timed_out => format!("encerrado após {} s", limit.as_secs()),
             Some(code) => format!("código de saída {code}"),

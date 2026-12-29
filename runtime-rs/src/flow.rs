@@ -3,8 +3,8 @@
 
 use crate::{
     Error, Result,
-    agent::{self, Attempt, Job, Role},
-    ai_host::AiHost,
+    agent::{self, Activity, Attempt, Job, Role},
+    ai_host::{AiHost, FunctionCall},
     analysis::{self, Analysis},
     checkpoint::{self, AI_HOST_PAUSED, Checkpoint, Owner},
     documentation::{self, Review},
@@ -12,10 +12,12 @@ use crate::{
     integrity,
     models::{TaskConstraints, TaskRecord, now_iso},
     policies::Policies,
+    progress::{Lane, Tracker},
     prompts::{self, Evidence, Execution, Report, ReportStatus},
     repository::{AgentRun, Artifact, Event, Repository, TransitionNote},
     state::TaskState,
     testing::{self, TestRun},
+    tools::Effect,
     validation::{self, Issue, Judgement, Verdict},
 };
 use serde::Serialize;
@@ -41,8 +43,6 @@ const MAX_RESTARTS: u32 = 3;
 const AI_HOST_RESTARTS: &str = "ai_host_restarts";
 /// Menos que isto não dá para um agente concluir nada.
 const MIN_AGENT_TIME: Duration = Duration::from_secs(60);
-/// O runtime Python usa este sinal para saber que a tarefa tem dono vivo.
-const HEARTBEAT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Models {
@@ -126,6 +126,7 @@ struct Run {
     done: Checkpoint,
     /// Continua de um `Checkpoint`: o plano e os testes de antes já existem.
     resumed: bool,
+    tracker: Tracker,
 }
 
 impl Run {
@@ -195,11 +196,20 @@ impl Flow<'_> {
             analysis.remove(AI_HOST_RESTARTS);
         }
         self.repo.admit(&mut task, TransitionNote::new(reason))?;
-        let heartbeat = Heartbeat::start(self.database, &task.id, done.spent_seconds);
+        let tracker = Tracker::new(self.host.token());
+        tracker.enter(task.status.as_str(), task.iteration);
+        let heartbeat = Heartbeat::start(
+            self.database,
+            &task.id,
+            done.spent_seconds,
+            tracker.clone(),
+            self.policies.heartbeat,
+        );
         let limit = task.constraints.maximum_duration_seconds.max(0) as u64;
         let left = limit.saturating_sub(done.spent_seconds);
         let started = Instant::now();
         let mut run = Run {
+            tracker,
             analysis: analysis::analyze(&task.prompt, &root_entries(self.project)),
             task,
             memories: vec![],
@@ -272,7 +282,7 @@ impl Flow<'_> {
         let mark = json!({"role": role.name(), "detail": detail});
         self.annotate(run, json!({(AI_HOST_PAUSED): mark}))?;
         let message = checkpoint::paused(&run.task);
-        let data = json!({"summary": message, "error": detail});
+        let data = json!({"summary": message, "error": run.tracker.safe(&detail)});
         self.event(run, "task_paused", Some(role), data)?;
         (self.report)(&detail);
         Ok(message)
@@ -326,8 +336,7 @@ impl Flow<'_> {
 
     /// Tempo de execução que a tarefa já tinha gasto no último sinal de vida.
     fn last_spent(&self, id: &str) -> Result<u64> {
-        let events = self.repo.list_events(id)?;
-        let last = events.iter().rev().find(|e| e.kind == "loop_progress");
+        let last = self.repo.last_event(id, "loop_progress")?;
         Ok(last.and_then(|e| e.data["spent_s"].as_u64()).unwrap_or(0))
     }
 
@@ -377,7 +386,7 @@ impl Flow<'_> {
                 self.repo.add_episode(&run.task, STRATEGY)
             }
             error => {
-                let message = error.to_string();
+                let message = crate::redact::hide(&error.to_string(), Some(self.host.token()));
                 let note = TransitionNote {
                     error: Some(&message),
                     ..TransitionNote::new("unhandled error")
@@ -443,7 +452,9 @@ impl Flow<'_> {
         self.repo.add_routing(&run.task.id, STRATEGY, &models)?;
 
         self.move_to(run, TaskState::SelectingAgents, "select agents", None)?;
-        self.event(run, "routing_decided", None, models)?;
+        let mut shown = models;
+        crate::redact::value(&mut shown, Some(self.host.token()));
+        self.event(run, "routing_decided", None, shown)?;
         if run.resumed {
             return Ok(());
         }
@@ -467,7 +478,10 @@ impl Flow<'_> {
                     deadline,
                     suite_limit,
                     &stop,
-                    &mut |progress| record_test_progress(&mut test_repo, id, progress, "baseline:"),
+                    &mut |progress| {
+                        let phase = "baseline:";
+                        record_test_progress(&mut test_repo, id, progress, phase, &run.tracker)
+                    },
                 )
             });
             let attempt = self.agent(run, Role::Planner, &model, &prompt, None);
@@ -506,7 +520,9 @@ impl Flow<'_> {
             }
         };
         self.annotate(run, refined)?;
-        self.event(run, "plan_created", None, json!({"plan": run.task.plan}))
+        let mut data = json!({"plan": run.task.plan});
+        crate::redact::value(&mut data, Some(self.host.token()));
+        self.event(run, "plan_created", None, data)
     }
 
     /// Desenvolver ou corrigir, testar e validar, uma vez.
@@ -560,9 +576,10 @@ impl Flow<'_> {
             .done
             .tests
             .iter()
-            .map(|t| json!({"command": t.label(), "status": t.status}))
+            .map(|t| json!({"command": run.tracker.safe(&t.label()), "status": t.status}))
             .collect();
-        self.event(run, "test_completed", None, json!({"results": results}))?;
+        // Só para mostrar: os resultados já estão em `test_runs`.
+        let _ = self.event(run, "test_completed", None, json!({"results": results}));
 
         self.move_to(
             run,
@@ -663,10 +680,13 @@ impl Flow<'_> {
                 return Ok((Some(report), pending.map(Error::AgentUnfinished)));
             }
             run.done.continuations += 1;
-            (self.report)(&format!(
+            let summary = format!(
                 "plano incompleto, continuando ({}/{})",
                 run.done.continuations, self.policies.max_plan_continuations
-            ));
+            );
+            let data = json!({"phase": "continued", "ok": true, "summary": summary});
+            let _ = self.event(run, "agent_progress", Some(role), data);
+            (self.report)(&summary);
             run.done.remaining = Some(report.remaining);
         }
     }
@@ -718,15 +738,23 @@ impl Flow<'_> {
             role.name(),
             used + 1
         );
+        let shown = run.tracker.safe(&summary);
+        let reason = run.tracker.safe(&error.to_string());
         self.event(
             run,
             "agent_repair",
             Some(role),
             json!({
-                "summary": summary, "error": error, "restart": used + 1,
+                "summary": shown, "error": reason, "restart": used + 1,
                 "limit": MAX_RESTARTS, "wait_s": pause.as_secs_f64(),
             }),
         )?;
+        run.tracker.start(
+            Lane::Agent,
+            &format!("{summary}; espera de {} s", pause.as_secs_f64()),
+            Some(role.name()),
+            Some(self.model(role)),
+        );
         (self.report)(&summary);
         let until = Instant::now() + pause;
         loop {
@@ -755,7 +783,7 @@ impl Flow<'_> {
             self.policies.suite_timeout(),
             &AtomicBool::new(false),
             &mut |progress| {
-                record_test_progress(&mut self.repo, &run.task.id, progress, "")?;
+                record_test_progress(&mut self.repo, &run.task.id, progress, "", &run.tracker)?;
                 if let testing::Progress::Finished(result) = progress {
                     self.report_test(result, "");
                 }
@@ -863,7 +891,10 @@ impl Flow<'_> {
         self.repo.save(&mut run.task)?;
         self.repo
             .add_validation(&run.task.id, run.task.iteration, &verdict)?;
-        let data = json!({"status": verdict.status(), "score": verdict.score});
+        let data = json!({
+            "status": verdict.status(), "score": verdict.score,
+            "blocking": verdict.blocking_issues.len(),
+        });
         self.event(run, "validation_completed", Some(Role::Validator), data)?;
         run.done.verdict = Some(verdict);
         Ok(())
@@ -1079,7 +1110,8 @@ impl Flow<'_> {
         let id = run.task.id.as_str();
         let started_at = now_iso();
         (self.report)(&format!("{}: {model}", role.name()));
-        let data = json!({"model": model, "timeout_s": timeout.as_secs()});
+        let shown_model = run.tracker.safe(model);
+        let data = json!({"model": shown_model, "timeout_s": timeout.as_secs()});
         self.event(run, "agent_started", Some(role), data)?;
         let prompt = format!(
             "{prompt}\n\nPrazo: {} min. Sem a resposta final dentro dele, o seu relato se perde.",
@@ -1095,22 +1127,99 @@ impl Flow<'_> {
             format,
         };
         let Self { repo, report, .. } = self;
-        let mut attempt = agent::attempt(self.host, &job, &mut |call, ok| {
-            let target = target(&call.arguments);
-            report(&format!(
-                "  {} {target}{}",
-                call.name,
-                if ok { "" } else { " (erro)" }
-            ));
-            let data = json!({"tool": call.name, "target": target, "ok": ok});
-            let event = Event {
-                role: Some(role.name().into()),
-                agent: Some(provider(model).into()),
-                ..Event::new("agent_progress", data)
-            };
-            repo.add_event(id, &event)?;
+        let tracker = &run.tracker;
+        let begin = |what: &str| tracker.start(Lane::Agent, what, Some(role.name()), Some(model));
+        let progress = |data: Value| Event {
+            role: Some(role.name().into()),
+            agent: Some(provider(&shown_model).into()),
+            ..Event::new("agent_progress", data)
+        };
+        let mut attempt = agent::attempt(self.host, &job, &mut |activity| {
+            // Daqui em diante o nome só vai para eventos.
+            let model = shown_model.as_str();
+            match activity {
+                // O que só serve para mostrar não derruba a tarefa se não puder ser gravado.
+                Activity::Waiting { round } => {
+                    let what = format!("esperando a resposta do modelo (turno {round})");
+                    begin(&what);
+                    let _ = repo.add_event(
+                        id,
+                        &progress(json!({
+                            "phase": "started", "tool": "model", "round": round,
+                            "model": model, "summary": what,
+                        })),
+                    );
+                }
+                Activity::Retry(retry) => {
+                    let wait = retry.wait.as_secs_f64();
+                    let what = format!(
+                        "esperando o modelo: {}; tentativa {}/{} após espera de {wait} s",
+                        retry.reason, retry.attempt, retry.limit
+                    );
+                    begin(&what);
+                    let _ = repo.add_event(
+                        id,
+                        &progress(json!({
+                            "phase": "retry", "tool": "model", "model": model,
+                            "reason": retry.reason, "attempt": retry.attempt,
+                            "limit": retry.limit, "wait_s": wait, "summary": what,
+                        })),
+                    );
+                }
+                Activity::ToolStarted(call) => {
+                    let tool = tracker.safe(&call.name);
+                    let target = tracker.safe(&target(&call.arguments));
+                    let is_command = call.name == "run_command";
+                    let what = if is_command {
+                        format!("rodando {target}")
+                    } else {
+                        format!("{tool} {target}")
+                    };
+                    begin(&what);
+                    if is_command {
+                        let _ = repo.add_event(
+                            id,
+                            &progress(json!({
+                                "phase": "started", "tool": tool, "target": target,
+                                "model": model, "summary": what,
+                            })),
+                        );
+                    }
+                }
+                Activity::ToolFinished {
+                    call,
+                    ok,
+                    took,
+                    effect,
+                } => {
+                    tracker.finish(Lane::Agent);
+                    let tool = tracker.safe(&call.name);
+                    let target = tracker.safe(&target(&call.arguments));
+                    report(&format!(
+                        "  {tool} {target}{}",
+                        if ok { "" } else { " (erro)" }
+                    ));
+                    let mut data = json!({
+                        "phase": "finished", "tool": tool, "target": target, "ok": ok,
+                        "duration_s": took.as_secs_f64(),
+                        "summary": outcome(call, &tool, &target, ok, took, effect),
+                    });
+                    match effect {
+                        Some(Effect::Created) => data["effect"] = "created".into(),
+                        Some(Effect::Changed) => data["effect"] = "changed".into(),
+                        Some(Effect::Command { code, timed_out }) => {
+                            data["effect"] = "command".into();
+                            data["exit_code"] = json!(code);
+                            data["timed_out"] = timed_out.into();
+                        }
+                        None => {}
+                    }
+                    let _ = repo.add_event(id, &progress(data));
+                }
+            }
             check_cancelled(repo, id)
         })?;
+        tracker.finish(Lane::Agent);
         let error = attempt.result.as_ref().err().map(ToString::to_string);
         // Uma rota de reserva do ai-host aparece aqui.
         let answered: Vec<&str> = attempt.models.iter().map(String::as_str).collect();
@@ -1135,8 +1244,14 @@ impl Flow<'_> {
         )?;
         let data = json!({
             "status": if error.is_none() { "completed" } else { "failed" },
-            "model": answered, "rounds": attempt.rounds, "tool_calls": attempt.tool_calls,
-            "changed_files": attempt.changed_files, "error": error,
+            "model": run.tracker.safe(&answered),
+            "rounds": attempt.rounds, "tool_calls": attempt.tool_calls,
+            "changed_files": attempt.changed_files,
+            "error": attempt.result.as_ref().err().map(|e| match e {
+                // A mensagem do servidor pode conter conteúdo do turno; ela fica em agent_runs.
+                Error::AiHost(e) => format!("ai-host: {}", e.reason()),
+                e => run.tracker.safe(&e.to_string()),
+            }),
         });
         self.event(run, "agent_completed", Some(role), data)?;
         if let Some(error) = &error {
@@ -1163,12 +1278,13 @@ impl Flow<'_> {
         role: Option<Role>,
     ) -> Result<()> {
         check_cancelled(&self.repo, &run.task.id)?;
-        let agent = role.map(|r| provider(self.model(r)).to_owned());
+        let agent = role.map(|r| provider(&run.tracker.safe(self.model(r))).to_owned());
         let note = TransitionNote {
             agent: agent.as_deref(),
             ..TransitionNote::new(reason)
         };
         self.repo.transition(&mut run.task, to, note)?;
+        run.tracker.enter(to.as_str(), run.task.iteration);
         (self.report)(&format!("[{to}]"));
         Ok(())
     }
@@ -1199,7 +1315,7 @@ impl Flow<'_> {
     fn event(&mut self, run: &Run, kind: &str, role: Option<Role>, data: Value) -> Result<()> {
         let event = Event {
             role: role.map(|r| r.name().into()),
-            agent: role.map(|r| provider(self.model(r)).into()),
+            agent: role.map(|r| provider(&run.tracker.safe(self.model(r))).into()),
             ..Event::new(kind, data)
         };
         self.repo.add_event(&run.task.id, &event)
@@ -1220,22 +1336,66 @@ fn record_test_progress(
     id: &str,
     progress: testing::Progress<'_>,
     phase: &str,
+    tracker: &Tracker,
 ) -> Result<()> {
-    check_cancelled(repo, id)?;
+    let moment = if phase.is_empty() {
+        ""
+    } else {
+        " (antes da tarefa)"
+    };
     let event = match progress {
-        testing::Progress::Started(suite) => Event::new(
-            "test_started",
-            json!({"command": suite.command.join(" "), "dir": suite.dir, "phase": phase}),
-        ),
+        // Só em memória: o sinal periódico grava o último avanço.
+        testing::Progress::Advanced(advance) => {
+            tracker.advance(Lane::Suite, &advance.text());
+            return Ok(());
+        }
+        testing::Progress::Started(suite) => {
+            check_cancelled(repo, id)?;
+            let command = tracker.safe(&suite.command.join(" "));
+            let dir = tracker.safe(&suite.dir);
+            let place = if dir.is_empty() {
+                String::new()
+            } else {
+                format!(" em {dir}")
+            };
+            let what = format!("suíte {command}{place}{moment}");
+            tracker.start(Lane::Suite, &what, None, None);
+            Event::new(
+                "test_started",
+                json!({
+                    "command": command, "dir": dir, "phase": phase,
+                    "summary": format!("{what}: começou"),
+                }),
+            )
+        }
         testing::Progress::Finished(result) => {
+            tracker.finish(Lane::Suite);
+            check_cancelled(repo, id)?;
             repo.add_test_run(id, result, phase)?;
+            let code = result
+                .exit_code
+                .filter(|code| *code != 0)
+                .map(|code| format!(", código de saída {code}"))
+                .unwrap_or_default();
+            let label = tracker.safe(&result.label());
+            let summary = format!(
+                "suíte {label}{moment}: {} em {:.1} s{code}",
+                result.status, result.duration_s
+            );
             Event::new(
                 "test_completed",
-                json!({"command": result.label(), "status": result.status, "phase": phase}),
+                json!({
+                    "command": label, "status": result.status, "phase": phase,
+                    "dir": tracker.safe(&result.dir), "duration_s": result.duration_s,
+                    "exit_code": result.exit_code, "failure_kind": result.failure_kind,
+                    "summary": summary,
+                }),
             )
         }
     };
-    repo.add_event(id, &event)
+    // O resultado já foi gravado em `add_test_run`. O evento só serve para mostrar.
+    let _ = repo.add_event(id, &event);
+    Ok(())
 }
 
 fn transient(error: &Error) -> bool {
@@ -1260,22 +1420,148 @@ fn root_entries(project: &Path) -> Vec<String> {
     names
 }
 
-/// O caminho, o comando ou a busca de uma chamada, para acompanhamento.
+/// O caminho, o comando ou a busca de uma chamada, inteiro: quem mostra oculta os segredos
+/// antes de cortar.
 fn target(arguments: &str) -> String {
     let value: Value = serde_json::from_str(arguments).unwrap_or_default();
-    let text = ["command", "pattern", "path"]
+    ["command", "pattern", "path"]
         .iter()
         .find_map(|name| value[*name].as_str())
-        .unwrap_or_default();
-    text.lines()
-        .next()
         .unwrap_or_default()
-        .chars()
-        .take(120)
-        .collect()
+        .to_owned()
 }
 
-/// Sinal periódico de que o dono da tarefa está vivo, em conexão própria.
+/// O fim de uma chamada em uma linha. `tool` e `target` já vêm sem segredos.
+fn outcome(
+    call: &FunctionCall,
+    tool: &str,
+    target: &str,
+    ok: bool,
+    took: Duration,
+    effect: Option<Effect>,
+) -> String {
+    let seconds = took.as_secs_f64();
+    if let Some(Effect::Command { code, timed_out }) = effect {
+        let result = match code {
+            _ if timed_out => "prazo esgotado".to_owned(),
+            Some(0) => "concluído".to_owned(),
+            Some(code) => format!("falhou com código de saída {code}"),
+            None => "encerrado por sinal".to_owned(),
+        };
+        return format!("comando {target}: {result} em {seconds:.1} s");
+    }
+    if !ok {
+        return format!("{tool} {target}: falhou em {seconds:.1} s");
+    }
+    let action = match (effect, call.name.as_str()) {
+        (Some(Effect::Created), _) => "criou",
+        (Some(Effect::Changed), _) => "alterou",
+        (_, "read_file") => "leu",
+        (_, "list_files") => "listou",
+        (_, "search") => "procurou",
+        _ => tool,
+    };
+    format!("{action} {target}").trim_end().to_owned()
+}
+
+#[cfg(test)]
+#[test]
+fn suite_events_are_stored_without_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("t.db");
+    let mut repo = Repository::open(&database).unwrap();
+    let task = crate::models::TaskRecord::new("x", &dir.path().to_string_lossy());
+    repo.create(&task).unwrap();
+    let tracker = Tracker::new("segredo");
+    let suite = testing::Suite {
+        command: ["npm", "test", "--token", "inventado123", "segredo"]
+            .map(str::to_owned)
+            .to_vec(),
+        source: "package.json".into(),
+        dir: "api_key=inventado456".into(),
+    };
+    let started = testing::Progress::Started(&suite);
+    record_test_progress(&mut repo, &task.id, started, "", &tracker).unwrap();
+    let status = crate::view::status(&repo, dir.path(), &task.id).unwrap();
+    assert_eq!(
+        status["active_suite"]["command"],
+        "npm test --token *** ***"
+    );
+    assert_eq!(status["active_suite"]["dir"], "api_key=***");
+
+    let result = testing::TestRun {
+        command: suite.command.join(" "),
+        exit_code: Some(0),
+        duration_s: 1.0,
+        stdout: String::new(),
+        stderr: String::new(),
+        status: "passed",
+        discovery_source: suite.source.clone(),
+        dir: suite.dir.clone(),
+        failure_kind: None,
+        failures: None,
+        failures_ambiguous: false,
+        new_failures: Vec::new(),
+        output_digest: None,
+        note: String::new(),
+    };
+    let finished = testing::Progress::Finished(&result);
+    record_test_progress(&mut repo, &task.id, finished, "", &tracker).unwrap();
+    let events = repo.list_events(&task.id).unwrap();
+    assert_eq!(events.len(), 2);
+    let stored = serde_json::to_string(&events).unwrap();
+    let after = crate::view::status(&repo, dir.path(), &task.id).unwrap();
+    for text in [stored, status.to_string(), after.to_string()] {
+        assert!(
+            !text.contains("inventado") && !text.contains("segredo"),
+            "{text}"
+        );
+    }
+    // O resultado, usado na comparação de falhas, guarda o comando como foi executado.
+    let command: String = rusqlite::Connection::open(&database)
+        .unwrap()
+        .query_row("SELECT command FROM test_runs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(command, result.command);
+}
+
+#[cfg(test)]
+#[test]
+fn signals_are_stored_with_the_stage_and_without_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("t.db");
+    let mut repo = Repository::open(&database).unwrap();
+    let task = crate::models::TaskRecord::new("x", &dir.path().to_string_lossy());
+    repo.create(&task).unwrap();
+    let tracker = Tracker::new("segredo");
+    tracker.enter("VALIDATING", 1);
+    let every = Duration::from_millis(20);
+    let heartbeat = Heartbeat::start(&database, &task.id, 0, tracker.clone(), every);
+    let wait_for = |ready: &dyn Fn(&[crate::repository::StoredEvent]) -> bool| {
+        let started = Instant::now();
+        while !ready(&repo.list_events(&task.id).unwrap()) {
+            assert!(started.elapsed() < Duration::from_secs(20), "sem sinal");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // Nenhum agente nem suíte: a etapa continua identificada em cada sinal.
+    wait_for(&|events| events.len() >= 3);
+    let model = Some("codex/segredo");
+    tracker.start(Lane::Agent, "esperando", Some("executor"), model);
+    wait_for(&|events| events.last().is_some_and(|e| e.data["step"].is_object()));
+    drop(heartbeat);
+
+    let events = repo.list_events(&task.id).unwrap();
+    for event in &events {
+        assert_eq!(event.data["stage"], "VALIDATING");
+        assert!(event.data["stage_seconds"].is_u64(), "{}", event.data);
+    }
+    assert_eq!(events.last().unwrap().data["step"]["model"], "codex/***");
+    let stored = serde_json::to_string(&events).unwrap();
+    assert!(!stored.contains("segredo"), "{stored}");
+}
+
+/// Sinal periódico de que o dono da tarefa está vivo e do que ele faz, em conexão própria.
 struct Heartbeat {
     stop: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
@@ -1284,7 +1570,7 @@ struct Heartbeat {
 impl Heartbeat {
     /// `spent`: segundos gastos pelas execuções anteriores. O total vai em cada sinal, para que
     /// a queda do processo não devolva o prazo.
-    fn start(database: &Path, id: &str, spent: u64) -> Self {
+    fn start(database: &Path, id: &str, spent: u64, tracker: Tracker, every: Duration) -> Self {
         let (stop, stopped) = mpsc::channel();
         let (database, id) = (database.to_owned(), id.to_owned());
         let thread = std::thread::spawn(move || {
@@ -1295,11 +1581,12 @@ impl Heartbeat {
             let started = Instant::now();
             loop {
                 let elapsed = started.elapsed().as_secs();
-                let data = json!({
-                    "pid": std::process::id(), "elapsed_s": elapsed, "spent_s": spent + elapsed,
-                });
-                let _ = repo.add_event(&id, &Event::new("loop_progress", data));
-                if stopped.recv_timeout(HEARTBEAT) != Err(mpsc::RecvTimeoutError::Timeout) {
+                let mut data = tracker.snapshot();
+                data["pid"] = std::process::id().into();
+                data["elapsed_s"] = elapsed.into();
+                data["spent_s"] = (spent + elapsed).into();
+                let _ = repo.add_signal(&id, &Event::new("loop_progress", data));
+                if stopped.recv_timeout(every) != Err(mpsc::RecvTimeoutError::Timeout) {
                     return;
                 }
             }

@@ -172,7 +172,7 @@ fn tools() -> Value {
         ),
         tool(
             "orchestrator_status",
-            "Estado de uma tarefa, agente ativo, últimos passos e há quanto tempo ela deu sinal \
+            "Estado de uma tarefa, passo em andamento e há quanto tempo ele roda (`current_step` e `current_suite_step`), últimos passos e há quanto tempo ela deu sinal \
              de vida. Traz a pergunta quando a tarefa espera uma decisão.",
             true,
             task(json!({})),
@@ -180,7 +180,7 @@ fn tools() -> Value {
         ),
         tool(
             "orchestrator_events",
-            "Os passos de uma tarefa, a partir de uma posição.",
+            "Os passos de uma tarefa, a partir de uma posição, com o passo em andamento e o horário do último sinal.",
             true,
             task(json!({
                 "since_sequence": {"type": "integer", "description": "next_sequence da chamada anterior."},

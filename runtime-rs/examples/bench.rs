@@ -39,7 +39,7 @@ fn main() {
     let mut repo = Repository::open(&project.path().join("bench.db")).unwrap();
     let task = TaskRecord::new("benchmark", &project.path().to_string_lossy());
     repo.create(&task).unwrap();
-    for index in 0..10_000 {
+    for index in 0..20_000 {
         let kind = match index % 20 {
             0 => "agent_started",
             1 => "agent_completed",
@@ -50,11 +50,11 @@ fn main() {
         event.timestamp = "2020-01-01T00:00:00+00:00".into();
         repo.add_event(&task.id, &event).unwrap();
     }
-    measure("status (10 mil eventos)", || {
+    measure("status (20 mil eventos)", || {
         view::status(&repo, project.path(), &task.id).unwrap()
     });
-    measure("events (50 de 10 mil eventos)", || {
-        view::events(&repo, &task.id, 9_900, 50).unwrap()
+    measure("events (50 de 20 mil eventos)", || {
+        view::events(&repo, &task.id, 19_900, 50).unwrap()
     });
 
     let search = tempfile::tempdir().unwrap();

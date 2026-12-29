@@ -32,10 +32,7 @@ pub fn start(
     task: &TaskRecord,
 ) -> Result<(TaskRecord, Option<&'static str>)> {
     keep_stdio_private();
-    let last_event = |repo: &Repository| -> Result<Option<i64>> {
-        Ok(repo.list_events(&task.id)?.last().map(|e| e.sequence))
-    };
-    let before = last_event(repo)?;
+    let before = repo.last_sequence(&task.id)?;
     let mut launch = Command::new(env::current_exe()?);
     launch.args(["launch", &task.id, "--project"]).arg(project);
     let output = process::run(&mut launch, START_LIMIT, None)?;
@@ -50,7 +47,7 @@ pub fn start(
     let started = Instant::now();
     loop {
         // Pelo evento, e não pelo estado: uma tarefa retomada volta logo ao que estava.
-        if last_event(repo)? != before {
+        if !repo.event_page(&task.id, before, 1)?.is_empty() {
             return Ok((repo.require(&task.id)?, warning));
         }
         if started.elapsed() > START_LIMIT {

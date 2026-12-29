@@ -42,8 +42,85 @@ pub fn run_until(
     keep_last: Option<u64>,
     stop: &AtomicBool,
 ) -> io::Result<Output> {
-    let mut out = tempfile::tempfile()?;
-    let mut err = tempfile::tempfile()?;
+    run_watched(command, limit, keep_last, stop, None)
+}
+
+/// Recebe as linhas novas da saída, já completas.
+pub type Watch<'a> = dyn FnMut(&str) + 'a;
+
+const FIRST_WATCH: Duration = Duration::from_millis(200);
+const WATCH_EVERY: Duration = Duration::from_secs(1);
+const MAX_WATCHED: u64 = 4 * 1024 * 1024;
+const MAX_PARTIAL: usize = 64 * 1024;
+
+/// Lê a saída enquanto o filho a escreve. Abre o arquivo de novo, porque um handle clonado
+/// divide a posição com o filho, e movê-la corromperia a saída.
+struct Tail {
+    file: File,
+    /// Linha ainda sem fim: pode conter metade de um token, então não é mostrada.
+    partial: Vec<u8>,
+    /// No meio de uma linha grande demais, descartada até o fim dela.
+    skipping: bool,
+    _path: tempfile::TempPath,
+}
+
+impl Tail {
+    fn read(&mut self) -> Option<String> {
+        let mut chunk = Vec::new();
+        Read::by_ref(&mut self.file)
+            .take(MAX_WATCHED)
+            .read_to_end(&mut chunk)
+            .ok()?;
+        let is_end = |b: &u8| matches!(*b, b'\n' | b'\r');
+        let Some(end) = chunk.iter().rposition(is_end) else {
+            if self.partial.len() + chunk.len() > MAX_PARTIAL {
+                self.partial.clear();
+                self.skipping = true;
+            } else if !self.skipping {
+                self.partial.extend(chunk);
+            }
+            return None;
+        };
+        let rest = chunk.split_off(end + 1);
+        let mut lines = std::mem::replace(&mut self.partial, rest);
+        if std::mem::take(&mut self.skipping) {
+            let first = chunk.iter().position(is_end).unwrap_or(end);
+            chunk.drain(..=first);
+        }
+        lines.extend(chunk);
+        Some(String::from_utf8_lossy(&lines).into_owned())
+    }
+}
+
+fn output_file(watched: bool) -> io::Result<(File, Option<Tail>)> {
+    if !watched {
+        return Ok((tempfile::tempfile()?, None));
+    }
+    let named = tempfile::NamedTempFile::new()?;
+    let reader = named.reopen()?;
+    let (file, path) = named.into_parts();
+    let tail = Tail {
+        file: reader,
+        partial: Vec::new(),
+        skipping: false,
+        _path: path,
+    };
+    Ok((file, Some(tail)))
+}
+
+/// Como `run_until`, e mostra a saída a `watch` no máximo uma vez por segundo. O que volta em
+/// `Output` é o mesmo com ou sem ele.
+pub fn run_watched(
+    command: &mut Command,
+    limit: Duration,
+    keep_last: Option<u64>,
+    stop: &AtomicBool,
+    mut watch: Option<&mut Watch<'_>>,
+) -> io::Result<Output> {
+    let (mut out, out_tail) = output_file(watch.is_some())?;
+    let (mut err, err_tail) = output_file(watch.is_some())?;
+    let mut tails = [out_tail, err_tail];
+    let mut next_watch = FIRST_WATCH;
     command
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
@@ -60,6 +137,16 @@ pub fn run_until(
         if elapsed >= limit || stop.load(Ordering::Relaxed) {
             kill_tree(&mut child);
             break (None, elapsed >= limit);
+        }
+        if let Some(watch) = watch.as_mut()
+            && elapsed >= next_watch
+        {
+            next_watch = elapsed + WATCH_EVERY;
+            for tail in tails.iter_mut().flatten() {
+                if let Some(lines) = tail.read() {
+                    watch(&lines);
+                }
+            }
         }
         // Proporcional ao que já passou: a espera nunca custa mais que 5% do comando.
         let pause = (elapsed / 20).clamp(Duration::from_millis(1), Duration::from_millis(100));

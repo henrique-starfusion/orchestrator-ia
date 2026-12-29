@@ -11,7 +11,7 @@ use orchestrator_runtime::{
     repository::{Repository, TransitionNote},
     request::{self, NewTask},
     state::TaskState,
-    text, view, workspace,
+    text, view, watch, workspace,
 };
 use serde::Serialize;
 use std::{
@@ -135,6 +135,27 @@ enum TaskCommand {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Acompanha ao vivo até a tarefa terminar ou parar. Ctrl+C encerra só o acompanhamento.
+    Watch {
+        task_id: String,
+        #[arg(long)]
+        project: Option<String>,
+        /// Desde o início da tarefa. O padrão é desde o começo da etapa atual.
+        #[arg(long)]
+        all: bool,
+        /// Inclui todos os sinais de vida.
+        #[arg(long)]
+        verbose: bool,
+        /// Uma linha JSON por evento. Os avisos vão para a saída de erro.
+        #[arg(long)]
+        json: bool,
+        /// Segundos entre as leituras.
+        #[arg(long, default_value = "1", value_parser = seconds)]
+        interval: Duration,
+        /// Desiste de acompanhar depois destes segundos, sem cancelar a tarefa. 0 é sem limite.
+        #[arg(long, value_parser = seconds)]
+        timeout: Option<Duration>,
+    },
     Logs {
         task_id: String,
         #[arg(long)]
@@ -168,6 +189,11 @@ enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+fn seconds(text: &str) -> std::result::Result<Duration, String> {
+    let value: f64 = text.parse().map_err(|_| "não é um número".to_owned())?;
+    Duration::try_from_secs_f64(value).map_err(|e| e.to_string())
 }
 
 fn main() -> ExitCode {
@@ -208,17 +234,47 @@ fn exit_code(summary: &Summary) -> ExitCode {
 /// Roda o fluxo de uma tarefa neste processo, até ela terminar ou fazer uma pergunta.
 fn run_flow(host: &AiHost, repo: Repository, project: &Path, task: TaskRecord) -> Result<Summary> {
     let database = workspace::database_path(project);
-    eprintln!("tarefa {}", task.id);
-    Flow {
-        repo,
-        database: &database,
-        host,
-        project,
-        policies: Policies::load(project)?,
-        models: Models::of(&task.constraints),
-        report: &mut |line| eprintln!("{line}"),
+    let policies = Policies::load(project)?;
+    let id = task.id.clone();
+    let since = watch::position(&repo, &id);
+    show(io::stderr(), &format!("tarefa {id}"), Some(host));
+    // Quem mostra os passos é o leitor dos eventos, o mesmo de `task watch`.
+    watch::mirror(&database, &id, since, host, || {
+        Flow {
+            repo,
+            database: &database,
+            host,
+            project,
+            policies,
+            models: Models::of(&task.constraints),
+            report: &mut |_: &str| {},
+        }
+        .run(task)
+    })
+}
+
+/// Uma linha com horário e sem segredos. Se a saída fechou, a tarefa segue sem ela.
+fn show(mut out: impl Write, text: &str, host: Option<&AiHost>) {
+    let _ = writeln!(out, "{}", watch::stamp(text, host));
+}
+
+/// O fim da tarefa no log, sem o relato e as observações do modelo: eles ficam em `task result`.
+fn log_summary(summary: &Summary, host: &AiHost) {
+    let task = &summary.task;
+    let line = |text: String| show(io::stdout(), &text, Some(host));
+    line(format!("tarefa {} {}", task.id, task.status));
+    if let Some(score) = task.last_score {
+        line(format!("nota: {score:.2} em {} volta(s)", task.iteration));
     }
-    .run(task)
+    for file in &summary.changed_files {
+        line(format!("alterado: {file}"));
+    }
+    for test in &summary.tests {
+        line(format!("teste: {} -> {}", test.command, test.status));
+    }
+    if let Some(message) = &summary.paused {
+        line(message.clone());
+    }
 }
 
 /// `prepare` devolve a tarefa e se ela é nova.
@@ -271,13 +327,16 @@ fn work(id: &str, project: &str) -> Result<ExitCode> {
     // Aqui ninguém digita Ctrl+C: quem encerra é o sistema ou o fim da sessão, e isso não é
     // desistir da tarefa. Ela fica interrompida, para `resume`.
     on_interrupt(process::kill_running)?;
-    let done = AiHost::from_env().and_then(|host| run_flow(&host, repo, &project, task));
+    let done = AiHost::from_env().and_then(|host| {
+        let summary = run_flow(&host, repo, &project, task)?;
+        log_summary(&summary, &host);
+        Ok(summary)
+    });
     match done {
-        Ok(summary) => {
-            print_summary(&summary)?;
-            Ok(exit_code(&summary))
-        }
+        Ok(summary) => Ok(exit_code(&summary)),
         Err(error) => {
+            let host = AiHost::from_env().ok();
+            show(io::stderr(), &format!("[ERRO] {error}"), host.as_ref());
             let mut repo = Repository::open(&workspace::database_path(&project))?;
             let mut task = repo.require(id)?;
             if task.status == TaskState::Received {
@@ -288,7 +347,7 @@ fn work(id: &str, project: &str) -> Result<ExitCode> {
                 };
                 repo.transition(&mut task, TaskState::Failed, note)?;
             }
-            Err(error)
+            Ok(ExitCode::FAILURE)
         }
     }
 }
@@ -443,14 +502,36 @@ fn run(cli: Cli) -> Result<ExitCode> {
             writeln!(io::stdout(), "{} {}", task.id, task.status)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Task(command) => query(command).map(|()| ExitCode::SUCCESS),
+        Command::Task(command) => query(command),
         Command::Agent(command) => run_agent(command).map(|()| ExitCode::SUCCESS),
     }
 }
 
-fn query(command: TaskCommand) -> Result<()> {
+fn query(command: TaskCommand) -> Result<ExitCode> {
     let missing = |id: &str| Error::TaskNotFound(id.to_owned());
-    match command {
+    let shown = match command {
+        TaskCommand::Watch {
+            task_id,
+            project,
+            all,
+            verbose,
+            json,
+            interval,
+            timeout,
+        } => {
+            let path = workspace::resolve_project(project.as_deref())?;
+            let repo = open(project.as_deref())?.ok_or_else(|| missing(&task_id))?;
+            on_interrupt(|| {})?;
+            let options = watch::Options {
+                all,
+                verbose,
+                json,
+                interval: interval.max(Duration::from_millis(50)),
+                timeout: timeout.filter(|limit| !limit.is_zero()),
+            };
+            let end = watch::follow(&repo, &path, &task_id, &options)?;
+            return Ok(ExitCode::from(end.code()));
+        }
         TaskCommand::List {
             project,
             json,
@@ -461,7 +542,7 @@ fn query(command: TaskCommand) -> Result<()> {
                 None => vec![],
             };
             if json {
-                return print_json(&tasks);
+                return print_json(&tasks).map(|()| ExitCode::SUCCESS);
             }
             let mut out = io::stdout().lock();
             for t in tasks {
@@ -494,7 +575,8 @@ fn query(command: TaskCommand) -> Result<()> {
             repo.require(&task_id)?;
             print_json(&repo.list_artifacts(&task_id)?)
         }
-    }
+    };
+    shown.map(|()| ExitCode::SUCCESS)
 }
 
 fn run_agent(command: AgentCommand) -> Result<()> {

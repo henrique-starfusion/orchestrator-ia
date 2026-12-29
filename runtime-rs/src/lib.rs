@@ -21,7 +21,9 @@ pub mod mcp;
 pub mod models;
 pub mod policies;
 pub mod process;
+pub mod progress;
 mod prompts;
+pub mod redact;
 pub mod repository;
 pub mod request;
 pub mod state;
@@ -30,6 +32,7 @@ pub mod text;
 pub mod tools;
 pub mod validation;
 pub mod view;
+pub mod watch;
 pub mod workspace;
 
 pub use error::{Error, Result};

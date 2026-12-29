@@ -21,6 +21,7 @@ from unittest import mock
 from orchestrator_runtime.cli import _task_preview
 from orchestrator_runtime.errors import InvalidTransitionError
 from orchestrator_runtime.events import EventType
+from orchestrator_runtime.watch import format_event_line
 from orchestrator_runtime.memory.database import create_session_factory
 from orchestrator_runtime.planning.analyzer import CriteriaBuilder, TaskAnalyzer
 from orchestrator_runtime.planning.chain import chain_stages
@@ -249,6 +250,8 @@ def check_run(tmp: Path) -> None:
     assert repo.search_memories("valor.txt")[0]["kind"] == "episode"
     known = {e.value for e in EventType}
     assert {e["type"] for e in repo.list_events(task.id)} <= known
+    lines = [format_event_line(e) for e in repo.list_events(task.id)]
+    assert any("esperando a resposta do modelo" in line for line in lines), lines
     print("ok  validação, arquivos, memória e eventos dessa tarefa")
 
 
@@ -380,7 +383,8 @@ def check_chain(tmp: Path) -> None:
 
 def main() -> None:
     subprocess.run(["cargo", "build", "-q", "--bins", "--examples"], cwd=CRATE, check=True)
-    with tempfile.TemporaryDirectory() as raw:
+    # No Windows o SQLite do Python ainda segura o banco na hora de apagar a pasta.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as raw:
         check_states()
         check_text()
         check_analysis()

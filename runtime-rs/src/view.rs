@@ -5,6 +5,8 @@ use crate::{
     background::log_path,
     checkpoint::{self, is_interrupted},
     flow::{Models, RESULT_ARTIFACT},
+    models::TaskRecord,
+    redact,
     repository::{Repository, StoredEvent},
     state::TaskState,
 };
@@ -16,11 +18,12 @@ use std::{path::Path, thread::sleep, time::Duration};
 const HEARTBEAT_EVENT: &str = "loop_progress";
 const POLL_SECONDS: u32 = 30;
 
-fn summary(event: &StoredEvent) -> String {
+pub(crate) fn summary(event: &StoredEvent) -> String {
     let data = &event.data;
     let field = |name: &str| data[name].as_str().filter(|s| !s.is_empty());
     match event.kind.as_str() {
-        "agent_progress" => format!(
+        // Eventos de versões anteriores não têm resumo.
+        "agent_progress" if field("summary").is_none() => format!(
             "{} {}{}",
             field("tool").unwrap_or_default(),
             field("target").unwrap_or_default(),
@@ -53,8 +56,77 @@ fn suite_summary(data: &Value) -> String {
 fn compact(event: &StoredEvent) -> Value {
     json!({
         "sequence": event.sequence, "timestamp": event.timestamp, "type": event.kind,
-        "role": event.role, "agent": event.agent, "summary": summary(event),
+        "role": event.role, "agent": event.agent,
+        "summary": redact::hide(&summary(event), None),
     })
+}
+
+fn seconds_since(timestamp: &str) -> Option<i64> {
+    let then = DateTime::parse_from_rfc3339(timestamp).ok()?;
+    Some(Utc::now().signed_duration_since(then).num_seconds().max(0))
+}
+
+/// O passo do agente e o da suíte em andamento, ou nulo. Tarefa parada não tem nenhum.
+fn steps(task: &TaskRecord, events: &[StoredEvent], interrupted: bool) -> (Value, Value) {
+    let running = !task.status.is_terminal()
+        && task.status != TaskState::WaitingForUser
+        && !interrupted
+        && !task.cancel_requested
+        && checkpoint::paused(task).is_none();
+    if !running {
+        return (Value::Null, Value::Null);
+    }
+    // O que veio antes da última transição é de outra etapa ou de um processo que caiu.
+    let since = events
+        .iter()
+        .rfind(|e| e.kind == "state_changed")
+        .map_or(0, |e| e.sequence);
+    let last = |kinds: &[&str]| {
+        events
+            .iter()
+            .rfind(|e| e.sequence > since && kinds.contains(&e.kind.as_str()))
+    };
+    let signal = last(&[HEARTBEAT_EVENT]);
+    let step = |event: &StoredEvent, advance: Value| {
+        json!({
+            "what": redact::hide(&summary(event), None),
+            "role": event.role, "model": event.data["model"],
+            "started_at": event.timestamp, "seconds": seconds_since(&event.timestamp),
+            "advance": advance,
+        })
+    };
+
+    let agent = last(&[
+        "agent_started",
+        "agent_progress",
+        "agent_repair",
+        "agent_completed",
+    ]);
+    let newer = signal.filter(|s| agent.is_none_or(|e| s.sequence > e.sequence));
+    let current = if let Some(signal) = newer {
+        let mut found = signal.data["step"].clone();
+        if let Some(started) = found["started_at"].as_str().map(str::to_owned) {
+            found["seconds"] = json!(seconds_since(&started));
+        }
+        found
+    } else {
+        agent
+            .filter(|e| {
+                e.kind == "agent_repair"
+                    || matches!(e.data["phase"].as_str(), Some("started" | "retry"))
+            })
+            .map_or(Value::Null, |e| step(e, Value::Null))
+    };
+
+    let suite = last(&["test_started", "test_completed"])
+        .filter(|e| e.kind == "test_started" && e.data["command"].is_string())
+        .map_or(Value::Null, |e| {
+            let advance = signal
+                .filter(|s| s.sequence > e.sequence)
+                .map_or(Value::Null, |s| s.data["suite_step"]["advance"].clone());
+            step(e, advance)
+        });
+    (current, suite)
 }
 
 fn is_progress(event: &StoredEvent) -> bool {
@@ -75,7 +147,11 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
         .iter()
         .rfind(|e| matches!(e.kind.as_str(), "agent_started" | "agent_completed"))
         .filter(|e| e.kind == "agent_started" && !terminal && !waiting);
-    let progress: Vec<_> = events.iter().filter(|e| is_progress(e)).collect();
+    // O começo de um passo aparece em `current_step`; aqui ficam os concluídos.
+    let progress: Vec<_> = events
+        .iter()
+        .filter(|e| is_progress(e) && e.data["phase"] != "started")
+        .collect();
     let progress = &progress[progress.len().saturating_sub(12)..];
     let interrupted = is_interrupted(project, &task);
     let last_transition = events.iter().rfind(|e| e.kind == "state_changed");
@@ -102,6 +178,7 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
             Some((e, elapsed))
         });
     let paused = checkpoint::paused(&task).filter(|_| interrupted);
+    let (step, suite_step) = steps(&task, &events, interrupted);
     let analysis = task.analysis.unwrap_or_default();
 
     let message = match (terminal, waiting) {
@@ -116,8 +193,14 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
                 "Sem sinal de vida há {age} s; o normal são 30 s. O processo pode ter caído."
             ),
             _ => active_suite.map_or_else(
-                || "Em andamento.".to_owned(),
-                |(event, elapsed)| format!("{}, há {elapsed} s.", suite_summary(&event.data)),
+                || match (step["what"].as_str(), step["seconds"].as_i64()) {
+                    (Some(what), Some(seconds)) => format!("Em andamento: {what}, há {seconds} s."),
+                    _ => "Em andamento.".to_owned(),
+                },
+                |(event, elapsed)| {
+                    let suite = redact::hide(&suite_summary(&event.data), None);
+                    format!("{suite}, há {elapsed} s.")
+                },
             ),
         },
     };
@@ -130,11 +213,15 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
         "active_role": active.and_then(|e| e.role.as_deref()),
         "active_model": active.map(|e| &e.data["model"]),
         "active_suite": active_suite.map(|(event, elapsed)| json!({
-            "command": event.data["command"],
-            "dir": event.data["dir"],
+            // Eventos de versões anteriores foram gravados sem ocultar.
+            "command": event.data["command"].as_str().map(|text| redact::hide(text, None)),
+            "dir": event.data["dir"].as_str().map(|text| redact::hide(text, None)),
             "before_task": event.data["phase"] == "baseline:",
             "elapsed_seconds": elapsed,
         })),
+        "current_step": step,
+        "current_suite_step": suite_step,
+        "last_signal_at": events.last().map(|e| &e.timestamp),
         "seconds_since_last_signal": signal_age,
         "progress": progress.iter().map(|e| compact(e)).collect::<Vec<_>>(),
         "last_score": task.last_score, "error": task.error,
@@ -154,11 +241,17 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
 }
 
 pub fn events(repo: &Repository, id: &str, since: i64, limit: usize) -> Result<Value> {
-    repo.require(id)?;
+    let task = repo.require(id)?;
     // O sinal de vida ocupa uma posição na página, mesmo quando fica fora da saída.
     let page = repo.event_page(id, since, limit)?;
+    let recent = repo.status_events(id)?;
+    let interrupted = is_interrupted(Path::new(&task.project_path), &task);
+    let (step, suite_step) = steps(&task, &recent, interrupted);
     Ok(json!({
         "task_id": id,
+        "current_step": step,
+        "current_suite_step": suite_step,
+        "last_signal_at": recent.last().map(|e| &e.timestamp),
         "next_sequence": page.last().map_or(since, |e| e.sequence),
         "events": page.iter().filter(|e| is_progress(e)).map(compact).collect::<Vec<_>>(),
     }))

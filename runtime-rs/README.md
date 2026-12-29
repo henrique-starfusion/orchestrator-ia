@@ -34,6 +34,7 @@ orchestrator-runtime-rs resume <id> --message "..."   # responde a uma pergunta 
 orchestrator-runtime-rs cancel <id>
 orchestrator-runtime-rs agent run --role executor --model claude/default --prompt "..."
 orchestrator-runtime-rs task list|status|result|logs|artifacts <id>  # somente leitura
+orchestrator-runtime-rs task watch <id>               # acompanha ao vivo até terminar ou parar
 orchestrator-runtime-rs health                        # projeto e ai-host, sem usar um modelo
 orchestrator-runtime-rs mcp                           # servidor MCP por stdio
 ```
@@ -93,6 +94,43 @@ execução gasto até a parada é descontado do prazo total; o tempo em que ela 
 
 Durante uma suíte, `task status` e `orchestrator_status` mostram em `active_suite` o
 comando, a pasta, se é uma execução de base e o tempo decorrido em segundos.
+
+## Acompanhamento ao vivo
+
+`task watch <id>`, `run` e `resume` em primeiro plano (na saída de erro) e o log da tarefa em
+segundo plano mostram as mesmas linhas, com horário: etapa e volta, papel e modelo, arquivos
+lidos, criados ou alterados, início e fim de cada comando e suíte, espera pelo modelo e cada
+repetição, com motivo, tentativa e tempo de espera. Quando um passo demora, uma linha a cada
+30 segundos diz o que está em andamento, há quanto tempo e o avanço da suíte: testes que
+passaram e falharam (`cargo test`, `pytest -q`, `node:test`) ou a última linha da saída. Sem
+agente nem suíte em andamento, a linha traz a etapa, a volta e há quanto tempo ela começou.
+Uma falha ao ler ou mostrar o acompanhamento não impede a tarefa.
+
+`task watch` começa na etapa atual. Opções:
+
+| Opção | Efeito |
+|---|---|
+| `--all` | Desde o início da tarefa |
+| `--verbose` | Inclui todos os sinais de vida |
+| `--json` | Uma linha JSON por evento; os avisos vão para a saída de erro |
+| `--interval N` | Segundos entre as leituras, 1 por padrão |
+| `--timeout N` | Para de acompanhar depois de N segundos, sem cancelar a tarefa; 0 é sem limite |
+
+Ele sai com 0 se a tarefa foi concluída, 1 em outro estado final ou se o processo dela morreu
+(e então indica `resume`), 2 se `--timeout` esgotou, 3 se ela espera uma resposta e 4 se parou
+por falta do ai-host. Ctrl+C sai com 130, e a tarefa continua.
+
+`task status`, `orchestrator_status` e `orchestrator_events` trazem `current_step` (passo do
+agente), `current_suite_step` (suíte, que na fase de base roda junto com o planejador) e
+`last_signal_at`. Os passos são nulos em uma tarefa parada.
+
+O avanço fica em memória, e só o sinal de 30 segundos o grava: a quantidade de saída de uma
+suíte não muda o número de eventos.
+
+O token do ai-host, cabeçalhos `Authorization`, `Bearer`, credenciais em URL e valores de
+variáveis e opções com token, password, secret ou key no nome aparecem como `***`. Um segredo
+codificado ou em outro formato ainda passaria. O conteúdo dos arquivos e as respostas do modelo
+não são mostrados; o relato fica em `task result`.
 
 ## O fluxo de `run`
 
@@ -205,7 +243,8 @@ orquestrador do projeto, que as migrações dele o convertem.
 | Segundo plano, `task status`, `task result`, `health` | pronto |
 | Servidor MCP | executar e acompanhar: pronto; análise, delegação e busca na memória faltam |
 | Retomada de tarefa interrompida | pronto |
-| Fila, concorrência, `watch` | falta |
+| Acompanhamento ao vivo: `task watch` | pronto |
+| Fila, concorrência | falta |
 | Troca em `bin/orchestrator.js` e distribuição do binário | falta |
 
 ## Verificação

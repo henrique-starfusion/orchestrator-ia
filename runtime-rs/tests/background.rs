@@ -6,7 +6,7 @@ use common::{Reply, Server, calls, text};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, ChildStdout, Command, Output, Stdio},
     thread::sleep,
@@ -492,6 +492,12 @@ fn an_outage_pauses_the_task_and_every_interface_says_so() {
     assert!(shown.contains("ai-host não respondeu"), "{shown}");
     assert!(shown.contains(&format!("resume {id}")), "{shown}");
 
+    let followed = String::from_utf8_lossy(&output.stderr);
+    assert!(followed.contains("HTTP 504"), "{followed}");
+    assert!(followed.contains("tentativa 2/2"), "{followed}");
+    let output = watch(dir.path(), &host.url, &id, &[]).output().unwrap();
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+
     let mut client = Client::open(command(dir.path(), &host.url));
     let asked = json!({"task_id": id});
     for shown in [
@@ -513,6 +519,286 @@ fn an_outage_pauses_the_task_and_every_interface_says_so() {
     assert!(status["error"].is_null(), "{status}");
     assert!(status.get("paused").is_none(), "{status}");
     host.finish();
+}
+
+fn watch(project: &Path, url: &str, id: &str, extra: &[&str]) -> Command {
+    let mut watch = command(project, url);
+    watch
+        .args(["task", "watch", id, "--interval", "0.05"])
+        .args(extra);
+    watch
+}
+
+#[test]
+fn watch_shows_each_step_until_the_task_ends() {
+    let dir = project();
+    let mut script = replies();
+    let failing = json!({"command": "echo segredo; exit 3"});
+    script.insert(1, calls(&[("run_command", failing)]));
+    let host = Server::holding(script, 2);
+    let output = command(dir.path(), &host.url)
+        .args(["run", "--background", "--json", "--prompt", "Grave o valor"])
+        .output()
+        .unwrap();
+    let task = json_of(&output);
+    let id = task["task_id"].as_str().unwrap();
+    wait_for("executor", || host.is_holding());
+
+    // Com o modelo retido: o que já aconteceu na etapa e a espera em andamento.
+    let mut live = watch(dir.path(), &host.url, id, &[])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(live.stdout.take().unwrap());
+    let mut shown = String::new();
+    let waiting = |shown: &str| {
+        let last = shown.lines().last().unwrap_or_default();
+        shown.contains("código de saída 3") && last.contains("esperando a resposta do modelo")
+    };
+    while !waiting(&shown) {
+        assert!(lines.read_line(&mut shown).unwrap() > 0, "{shown}");
+    }
+    assert!(shown.contains("etapa EXECUTING"), "{shown}");
+    assert!(shown.contains("rodando echo ***"), "{shown}");
+    assert!(!shown.contains("etapa PLANNING"), "{shown}");
+    let status = query(dir.path(), "status", id);
+    let step = &status["current_step"];
+    assert_eq!(step["role"], "executor", "{status}");
+    assert!(step["what"].as_str().unwrap().contains("modelo"));
+    assert!(step["seconds"].is_number() && status["last_signal_at"].is_string());
+    let gave_up = watch(dir.path(), &host.url, id, &["--timeout", "0.2"]).output();
+    assert_eq!(gave_up.unwrap().status.code(), Some(2));
+    // Zero é sem limite: segue até a tarefa terminar.
+    let mut unlimited = watch(dir.path(), &host.url, id, &["--timeout", "0"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    sleep(Duration::from_millis(500));
+    assert_eq!(unlimited.try_wait().unwrap(), None);
+
+    host.release();
+    lines.read_to_string(&mut shown).unwrap();
+    assert_eq!(live.wait().unwrap().code(), Some(0), "{shown}");
+    assert!(shown.contains("criou valor.txt"), "{shown}");
+    assert!(shown.contains("terminou: COMPLETED"), "{shown}");
+    assert_eq!(unlimited.wait().unwrap().code(), Some(0));
+    println!("{shown}");
+    host.finish();
+
+    let output = watch(
+        dir.path(),
+        "http://127.0.0.1:9/v1",
+        id,
+        &["--all", "--json"],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let all = String::from_utf8(output.stdout).unwrap();
+    let events: Vec<Value> = all
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| e["data"]["to"] == "PLANNING"));
+
+    let log = orchestrator_runtime::background::log_path(dir.path(), id);
+    let end = format!("tarefa {id} COMPLETED");
+    wait_for("fim do log", || {
+        fs::read_to_string(&log).unwrap().contains(&end)
+    });
+    let log = fs::read_to_string(log).unwrap();
+    for line in log.lines() {
+        let bytes = line.as_bytes();
+        assert!(
+            bytes.len() > 8 && bytes[2] == b':' && bytes[5] == b':',
+            "{line}"
+        );
+    }
+    let logs = query(dir.path(), "logs", id).to_string();
+    for text in [&shown, &all, &log, &logs] {
+        assert!(!text.contains("segredo"), "{text}");
+        // A resposta do modelo fica só em `task result`.
+        assert!(!text.contains("gravei"), "{text}");
+    }
+}
+
+#[test]
+fn a_foreground_run_keeps_stdout_as_json_and_watch_stops_at_the_question() {
+    let dir = project();
+    let question = json!({
+        "status": "needs_decision", "summary": "há duas formas", "remaining": [],
+        "question": "Qual formato?", "options": ["txt", "json"],
+    });
+    let host = Server::start(vec![text("plano"), text(&question.to_string())]);
+    let output = command(dir.path(), &host.url)
+        .args(["run", "--json", "--prompt", "Grave o valor"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let summary = json_of(&output);
+    let followed = String::from_utf8_lossy(&output.stderr);
+    assert!(followed.contains("etapa EXECUTING"), "{followed}");
+    assert!(followed.contains("esperando a resposta"), "{followed}");
+    let id = summary["task"]["id"].as_str().unwrap();
+    let output = watch(dir.path(), &host.url, id, &[]).output().unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(query(dir.path(), "status", id)["current_step"].is_null());
+    host.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_ends_only_the_watch() {
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+
+    let dir = project();
+    let host = Server::holding(replies(), 0);
+    let output = command(dir.path(), &host.url)
+        .args(["run", "--background", "--json", "--prompt", "Grave o valor"])
+        .output()
+        .unwrap();
+    let task = json_of(&output);
+    let id = task["task_id"].as_str().unwrap();
+    let mut live = watch(dir.path(), &host.url, id, &[])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut lines = BufReader::new(live.stdout.take().unwrap());
+    lines.read_line(&mut line).unwrap();
+    kill(Pid::from_raw(live.id() as i32), Signal::SIGINT).unwrap();
+    assert_eq!(live.wait().unwrap().code(), Some(130));
+    host.release();
+    assert_delivered(dir.path(), id);
+    host.finish();
+}
+
+#[test]
+fn a_closed_error_output_does_not_stop_the_task() {
+    let dir = project();
+    let host = Server::start(replies());
+    let mut child = command(dir.path(), &host.url)
+        .args(["run", "--json", "--prompt", "Grave o valor"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(json_of(&output)["task"]["status"], "COMPLETED");
+    host.finish();
+}
+
+/// Um evento antigo ilegível só atrapalha quem lê todos.
+#[test]
+fn background_start_reads_only_the_recent_events() {
+    use orchestrator_runtime::{
+        models::TaskRecord,
+        repository::{Event, Repository, TransitionNote},
+        workspace::database_path,
+    };
+
+    let dir = project();
+    let host = Server::start(replies());
+    let mut resume = command(dir.path(), &host.url);
+    let database = database_path(dir.path());
+    let mut task = TaskRecord::new("Grave o valor em valor.txt", &dir.path().to_string_lossy());
+    let id = task.id.clone();
+    let mut repo = Repository::open(&database).unwrap();
+    repo.admit(&mut task, TransitionNote::new("início"))
+        .unwrap();
+    for _ in 0..80 {
+        let event = Event::new("agent_progress", json!({"tool": "read_file"}));
+        repo.add_event(&id, &event).unwrap();
+    }
+    drop(repo);
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE task_events SET data_json = '{' WHERE sequence = (SELECT min(sequence) \
+             FROM task_events WHERE task_id = ?1 AND type = 'agent_progress')",
+            [&id],
+        )
+        .unwrap();
+    let runs = database.with_file_name("runs");
+    fs::create_dir_all(&runs).unwrap();
+    fs::write(runs.join(format!("{id}.lock")), []).unwrap();
+
+    let output = resume
+        .args(["resume", &id, "--background"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_delivered(dir.path(), &id);
+    host.finish();
+}
+
+#[test]
+fn an_unreadable_recent_event_does_not_stop_a_foreground_run() {
+    use orchestrator_runtime::{
+        models::TaskRecord,
+        repository::{Event, Repository, TransitionNote},
+        workspace::database_path,
+    };
+
+    let dir = project();
+    let host = Server::start(replies());
+    let mut resume = command(dir.path(), &host.url);
+    let database = database_path(dir.path());
+    let mut task = TaskRecord::new("Grave o valor em valor.txt", &dir.path().to_string_lossy());
+    let id = task.id.clone();
+    let mut repo = Repository::open(&database).unwrap();
+    repo.admit(&mut task, TransitionNote::new("início"))
+        .unwrap();
+    let event = Event::new("agent_progress", json!({"tool": "read_file"}));
+    repo.add_event(&id, &event).unwrap();
+    drop(repo);
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE task_events SET data_json = '{' WHERE task_id = ?1 AND type = 'agent_progress'",
+            [&id],
+        )
+        .unwrap();
+    let runs = database.with_file_name("runs");
+    fs::create_dir_all(&runs).unwrap();
+    fs::write(runs.join(format!("{id}.lock")), []).unwrap();
+
+    let output = resume.args(["resume", &id, "--json"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(json_of(&output)["task"]["status"], "COMPLETED");
+    let followed = String::from_utf8_lossy(&output.stderr);
+    assert!(followed.contains("etapa EXECUTING"), "{followed}");
+    host.finish();
+}
+
+#[test]
+fn watch_says_when_the_process_died() {
+    let dir = project();
+    let host = Server::holding(replies(), 0);
+    let output = command(dir.path(), &host.url)
+        .args(["run", "--background", "--json", "--prompt", "Grave o valor"])
+        .output()
+        .unwrap();
+    let task = json_of(&output);
+    let id = task["task_id"].as_str().unwrap();
+    wait_for("planejador", || host.is_holding());
+    kill_worker(dir.path(), id);
+    wait_for("interrompida", || {
+        query(dir.path(), "status", id)["interrupted"] == true
+    });
+    let before = query(dir.path(), "logs", id);
+    let output = watch(dir.path(), &host.url, id, &[]).output().unwrap();
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{shown}");
+    assert!(shown.contains("morreu"), "{shown}");
+    assert!(shown.contains(&format!("resume {id}")), "{shown}");
+    assert_eq!(query(dir.path(), "logs", id), before);
+    assert!(query(dir.path(), "status", id)["current_step"].is_null());
 }
 
 #[test]

@@ -77,6 +77,16 @@ impl CallError {
         )
     }
 
+    /// A causa, sem a mensagem do servidor: ela pode conter conteúdo do turno.
+    pub(crate) fn reason(&self) -> String {
+        match self {
+            Self::Status { status, .. } => format!("HTTP {status}"),
+            Self::Transport(_) => "erro de transporte".into(),
+            Self::Contract(_) => "resposta fora do contrato".into(),
+            Self::Deadline => "prazo esgotado".into(),
+        }
+    }
+
     /// Repetir um turno só custa cota do modelo: nenhuma função foi executada ainda.
     fn attempts(&self) -> u32 {
         match self {
@@ -99,6 +109,16 @@ pub struct FunctionCall {
     pub call_id: String,
     pub name: String,
     pub arguments: String,
+}
+
+/// Uma repetição prestes a acontecer, para quem acompanha.
+#[derive(Clone, Debug)]
+pub struct Retry {
+    pub reason: String,
+    /// A tentativa que vem depois da espera.
+    pub attempt: u32,
+    pub limit: u32,
+    pub wait: Duration,
 }
 
 /// Resposta e o modelo que de fato respondeu: o ai-host pode ter usado outra rota.
@@ -299,11 +319,18 @@ impl AiHost {
         self
     }
 
-    /// Um turno do modelo, repetido com espera quando o ai-host está ocupado.
+    /// Para ocultá-lo do acompanhamento.
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Um turno do modelo, repetido com espera quando o ai-host está ocupado. `on_retry` é
+    /// avisado antes de cada espera.
     pub fn respond(
         &self,
         turn: &Turn<'_>,
         deadline: Instant,
+        on_retry: &mut dyn FnMut(&Retry),
     ) -> std::result::Result<Answer, CallError> {
         // Direto das referências: copiar a conversa a cada turno pesaria nas longas.
         let body = serde_json::to_string(turn).map_err(|e| CallError::Contract(e.to_string()))?;
@@ -331,6 +358,12 @@ impl AiHost {
             if pause >= deadline.saturating_duration_since(Instant::now()) {
                 return Err(CallError::Deadline);
             }
+            on_retry(&Retry {
+                reason: error.reason(),
+                attempt: attempt + 1,
+                limit: error.attempts(),
+                wait: pause,
+            });
             sleep(pause);
             attempt += 1;
         }

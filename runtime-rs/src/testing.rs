@@ -4,8 +4,9 @@
 use crate::{
     Result, ai_host, failures,
     json::{self, Name},
-    process,
+    process, redact,
 };
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -13,7 +14,10 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -318,7 +322,103 @@ fn is_executable(path: &Path) -> bool {
 #[derive(Clone, Copy)]
 pub enum Progress<'a> {
     Started(&'a Suite),
+    /// No máximo uma vez por segundo e por saída. O erro devolvido aqui é ignorado.
+    Advanced(&'a Advance),
     Finished(&'a TestRun),
+}
+
+/// Quanto uma suíte em execução já andou. Só para mostrar: o resultado vem da saída completa.
+#[derive(Debug, Default)]
+pub struct Advance {
+    pub passed: usize,
+    pub failed: usize,
+    /// Pode conter segredos: oculte antes de mostrar.
+    pub last_line: String,
+    pytest: bool,
+    /// O `node:test` repete as falhas no fim.
+    repeating: bool,
+}
+
+static NODE_RESULT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([✔✖]) .*\(\d[\d.]*ms\)$").unwrap());
+static PYTEST_DOTS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([.FEsxX]+)(?:\s+\[\s*\d+%\])?$").unwrap());
+
+impl Advance {
+    fn new(command: &[String]) -> Self {
+        Self {
+            pytest: command.iter().any(|arg| arg == "pytest"),
+            ..Self::default()
+        }
+    }
+
+    fn read(&mut self, lines: &str) {
+        for line in lines.split(['\n', '\r']) {
+            let line = redact::plain(line);
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with("✖ failing tests") {
+                self.repeating = true;
+            } else if line.starts_with("test ") && line.ends_with(" ... ok") {
+                self.passed += 1;
+            } else if line.starts_with("test ") && line.ends_with(" ... FAILED") {
+                self.failed += 1;
+            } else if self.pytest
+                && let Some(found) = PYTEST_DOTS.captures(line)
+            {
+                self.passed += found[1].matches('.').count();
+                self.failed += found[1].matches(['F', 'E']).count();
+            } else if !self.repeating
+                && let Some(found) = NODE_RESULT.captures(line)
+            {
+                if &found[1] == "✔" {
+                    self.passed += 1;
+                } else {
+                    self.failed += 1;
+                }
+            }
+            self.last_line = line.to_owned();
+        }
+    }
+
+    /// A contagem, quando a saída permite, ou a última linha.
+    pub fn text(&self) -> String {
+        if self.passed + self.failed > 0 {
+            format!("passaram {}, falharam {}", self.passed, self.failed)
+        } else {
+            self.last_line.clone()
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn counts_tests_while_the_suite_runs() {
+    for (command, output, expected) in [
+        (
+            "cargo test",
+            "running 3 tests\ntest a::b ... ok\ntest c ... \u{1b}[31mFAILED\u{1b}[0m\ntest d ... ignored\n",
+            "passaram 1, falharam 1",
+        ),
+        (
+            "pytest -q",
+            "..F.s [ 50%]\n.E    [100%]\n",
+            "passaram 4, falharam 2",
+        ),
+        (
+            "npm test",
+            "✔ um (1.5ms)\n✖ dois (2ms)\n✖ failing tests:\n✖ dois (2ms)\n",
+            "passaram 1, falharam 1",
+        ),
+        ("npm test", "...\r\ncompilando\r\n\r\n", "compilando"),
+    ] {
+        let command: Vec<String> = command.split(' ').map(str::to_owned).collect();
+        let mut advance = Advance::new(&command);
+        advance.read(output);
+        assert_eq!(advance.text(), expected, "{command:?}");
+    }
 }
 
 /// Roda as suítes em ordem e compara cada resultado com a execução de base.
@@ -347,7 +447,18 @@ pub fn run(
         observe(Progress::Started(&suite))?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let limit = suite_limit.min(remaining);
-        let mut run = run_suite(project, &suite, package.as_ref(), limit, stop);
+        let mut advance = Advance::new(&suite.command);
+        let mut run = run_suite(
+            project,
+            &suite,
+            package.as_ref(),
+            limit,
+            stop,
+            &mut |lines: &str| {
+                advance.read(lines);
+                let _ = observe(Progress::Advanced(&advance));
+            },
+        );
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -532,6 +643,7 @@ fn run_suite(
     package: Option<&Value>,
     limit: Duration,
     stop: &AtomicBool,
+    watch: &mut process::Watch<'_>,
 ) -> TestRun {
     let dir = project.join(&suite.dir);
     let tool = &suite.command[0];
@@ -569,11 +681,12 @@ fn run_suite(
             stderr: vec![],
         })
     } else {
-        process::run_until(
+        process::run_watched(
             &mut command,
             limit.saturating_sub(started.elapsed()),
             Some(COMPARE_OUTPUT + 1),
             stop,
+            Some(watch),
         )
     };
     let mut run = TestRun {

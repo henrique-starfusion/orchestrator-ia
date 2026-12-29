@@ -12,6 +12,9 @@ pub struct Policies {
     pub minimum_validation_score: f64,
     pub maximum_duration_seconds: i64,
     pub restart_pause: Duration,
+    /// Intervalo do sinal de vida, que também diz o passo em andamento. O runtime Python o usa
+    /// para saber que a tarefa tem dono vivo.
+    pub heartbeat: Duration,
     /// Planejador, executor, corretor, validador e testes, em segundos.
     timeouts: [(&'static str, u64); 5],
 }
@@ -25,6 +28,7 @@ impl Default for Policies {
             minimum_validation_score: 0.9,
             maximum_duration_seconds: 3600,
             restart_pause: Duration::from_secs(15),
+            heartbeat: Duration::from_secs(30),
             timeouts: [
                 ("planner", 900),
                 ("executor", 2400),

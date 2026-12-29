@@ -138,6 +138,151 @@ fn states(project: &Path, id: &str) -> Vec<String> {
         .collect()
 }
 
+/// Dez minutos de suíte na escala de 1 para 200: 3 s de suíte e um sinal a cada 150 ms.
+#[test]
+fn a_long_noisy_suite_records_few_events_and_no_secrets() {
+    let dir = project();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"scripts": {"test": "node suite.js"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("suite.js"),
+        "const start = Date.now(); let n = 0; const t = setInterval(() => { for (let i = 0; i < 100; i++) \
+         console.log('API_TOKEN=inventado123 segredo linha ' + n++); \
+         if (Date.now() - start >= 3000) clearInterval(t); }, 50);",
+    )
+    .unwrap();
+    let server = Server::start(vec![
+        text("plano"),
+        write("valor.txt", "certo"),
+        done(),
+        verdict(true, &[]),
+    ]);
+    let host = AiHost::new(&server.url, "segredo", None, Duration::from_secs(10)).unwrap();
+    let mut policies = Policies::load(dir.path()).unwrap();
+    policies.heartbeat = Duration::from_millis(150);
+    let database = database_path(dir.path());
+    let summary = Flow {
+        repo: Repository::open(&database).unwrap(),
+        database: &database,
+        host: &host,
+        project: dir.path(),
+        policies,
+        models: models(),
+        report: &mut |_: &str| {},
+    }
+    .run(task(dir.path(), "Implemente o valor em valor.txt"))
+    .unwrap();
+    server.finish();
+    assert_eq!(summary.task.status, TaskState::Completed);
+
+    let repo = Repository::open(&database).unwrap();
+    let events = repo.list_events(&summary.task.id).unwrap();
+    let first = events
+        .iter()
+        .rposition(|e| e.kind == "test_started" && e.data["command"].is_string())
+        .unwrap();
+    let last = events
+        .iter()
+        .rposition(|e| e.kind == "test_completed" && e.data["command"].is_string())
+        .unwrap();
+    let suite = &events[first..=last];
+    let seconds = suite.last().unwrap().data["duration_s"].as_f64().unwrap();
+    println!(
+        "suíte de {seconds:.1} s, milhares de linhas: {} eventos",
+        suite.len()
+    );
+    assert!(seconds >= 2.5, "{seconds}");
+    assert!(
+        suite.len() as f64 <= seconds / 0.15 + 4.0,
+        "{}",
+        suite.len()
+    );
+    assert!(suite.iter().any(|e| {
+        let advance = e.data["suite_step"]["advance"].as_str().unwrap_or_default();
+        advance.starts_with("API_TOKEN=*** *** linha")
+    }));
+    // Nenhum sinal de vida depois do fim.
+    assert_ne!(events.last().unwrap().kind, "loop_progress");
+    let all = serde_json::to_string(&events).unwrap();
+    assert!(!all.contains("inventado") && !all.contains("segredo"));
+}
+
+#[test]
+fn a_progress_event_that_cannot_be_recorded_does_not_stop_the_task() {
+    let dir = project();
+    node_suite(dir.path(), "console.log('ok');");
+    let database = database_path(dir.path());
+    drop(Repository::open(&database).unwrap());
+    // Só os eventos de acompanhamento falham. O resultado da suíte continua obrigatório.
+    Connection::open(&database)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER sem_acompanhamento BEFORE INSERT ON task_events \
+             WHEN NEW.type = 'agent_progress' OR (NEW.type IN ('test_started', 'test_completed') \
+             AND json_extract(NEW.data_json, '$.command') IS NOT NULL) \
+             BEGIN SELECT RAISE(ABORT, 'evento recusado'); END;",
+        )
+        .unwrap();
+    let (summary, _) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            write("valor.txt", "certo"),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(count(dir.path(), "test_runs"), 2);
+    let events = Repository::open(&database)
+        .unwrap()
+        .list_events(&summary.task.id)
+        .unwrap();
+    assert!(events.iter().all(|e| {
+        e.kind != "agent_progress"
+            && !(e.kind.starts_with("test_") && e.data["command"].is_string())
+    }));
+}
+
+#[test]
+fn watching_the_output_does_not_change_it() {
+    use orchestrator_runtime::process;
+    use std::sync::atomic::AtomicBool;
+
+    let script = "let n = 0; const t = setInterval(() => { for (let i = 0; i < 200; i++) \
+        console.log('linha ' + n++); if (n >= 5000) clearInterval(t); }, 60);";
+    let expected: String = (0..5000).map(|n| format!("linha {n}\n")).collect();
+    let limit = Duration::from_secs(60);
+    let stop = AtomicBool::new(false);
+    let node = || {
+        let mut node = Command::new("node");
+        node.args(["-e", script]);
+        node
+    };
+    let mut seen = String::new();
+    let mut calls = 0;
+    let watched = process::run_watched(
+        &mut node(),
+        limit,
+        None,
+        &stop,
+        Some(&mut |lines: &str| {
+            calls += 1;
+            seen.push_str(lines);
+        }),
+    )
+    .unwrap();
+    let plain = process::run_until(&mut node(), limit, None, &stop).unwrap();
+    assert!(calls > 0);
+    assert!(expected.starts_with(&seen) && seen.ends_with('\n'));
+    assert_eq!(watched.stdout, expected.as_bytes());
+    assert_eq!(watched.stdout, plain.stdout);
+    assert_eq!(watched.code, plain.code);
+}
+
 fn count(project: &Path, table: &str) -> i64 {
     Connection::open(database_path(project))
         .unwrap()
@@ -857,7 +1002,8 @@ fn the_last_failure_pauses_even_below_the_time_reserve() {
     let dir = project();
     let path = dir.path();
     let mut request = task(path, "Implemente o valor em valor.txt");
-    request.constraints.maximum_duration_seconds = 130;
+    // 40 s de folga sobre a reserva: com a máquina ocupada, 10 s acabavam antes da última conversa.
+    request.constraints.maximum_duration_seconds = 160;
     let mut replies = vec![text("plano")];
     replies.extend(outage(4));
     let mut first_report = None;
@@ -868,7 +1014,7 @@ fn the_last_failure_pauses_even_below_the_time_reserve() {
             conversations += 1;
             if conversations == 4 {
                 // A última conversa cai com menos que os 120 s de uma volta.
-                std::thread::sleep(Duration::from_millis(10_500).saturating_sub(started.elapsed()));
+                std::thread::sleep(Duration::from_millis(40_500).saturating_sub(started.elapsed()));
             }
         }
     });
@@ -877,7 +1023,7 @@ fn the_last_failure_pauses_even_below_the_time_reserve() {
     assert!(stopped.paused.is_some());
     let id = stopped.task.id;
     let saved = Checkpoint::load(path, &id).unwrap().unwrap();
-    assert!((10..130).contains(&saved.spent_seconds));
+    assert!((40..160).contains(&saved.spent_seconds));
 
     // O limite vale na retomada.
     let (summary, bodies) = resume(path, &id, vec![]);

@@ -3,10 +3,10 @@
 
 use crate::{
     Error, Result,
-    ai_host::{AiHost, Answer, CallError, Format, FunctionCall, Reply, Turn},
+    ai_host::{AiHost, Answer, CallError, Format, FunctionCall, Reply, Retry, Turn},
     conversation::Conversation,
     git_workspace::Baseline,
-    tools::{Access, Toolbox},
+    tools::{Access, Effect, Toolbox},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -105,8 +105,31 @@ pub struct Outcome {
 /// Recebe cada chamada e se ela deu certo. Um erro devolvido aqui encerra o agente.
 pub type Observer<'a> = dyn FnMut(&FunctionCall, bool) -> Result<()> + 'a;
 
+/// Cada passo de um agente, no momento em que acontece.
+pub enum Activity<'a> {
+    /// O pedido foi ao modelo, que ainda não respondeu.
+    Waiting {
+        round: usize,
+    },
+    /// O turno vai ser repetido.
+    Retry(&'a Retry),
+    ToolStarted(&'a FunctionCall),
+    ToolFinished {
+        call: &'a FunctionCall,
+        ok: bool,
+        took: Duration,
+        effect: Option<Effect>,
+    },
+}
+
+/// Como `Observer`, para todos os passos. O erro devolvido em `Retry` é ignorado.
+pub type Watcher<'a> = dyn FnMut(Activity<'_>) -> Result<()> + 'a;
+
 pub fn run(host: &AiHost, job: &Job<'_>, observe: &mut Observer<'_>) -> Result<Outcome> {
-    let attempt = attempt(host, job, observe)?;
+    let attempt = attempt(host, job, &mut |activity| match activity {
+        Activity::ToolFinished { call, ok, .. } => observe(call, ok),
+        _ => Ok(()),
+    })?;
     Ok(Outcome {
         text: attempt.result?,
         rounds: attempt.rounds,
@@ -118,7 +141,7 @@ pub fn run(host: &AiHost, job: &Job<'_>, observe: &mut Observer<'_>) -> Result<O
 
 /// Só falha se nem deu para começar. O erro do agente vem em `Attempt::result`,
 /// junto do que ele já tinha alterado.
-pub fn attempt(host: &AiHost, job: &Job<'_>, observe: &mut Observer<'_>) -> Result<Attempt> {
+pub fn attempt(host: &AiHost, job: &Job<'_>, observe: &mut Watcher<'_>) -> Result<Attempt> {
     let mut toolbox = Toolbox::new(job.project, job.role.access())?;
     // Quem só lê não tem o que comparar: o que mudasse no intervalo seria de outra pessoa.
     let baseline = (job.role.access() == Access::Write).then(|| Baseline::capture(job.project));
@@ -175,7 +198,7 @@ fn converse(
     job: &Job<'_>,
     toolbox: &mut Toolbox,
     attempt: &mut Attempt,
-    observe: &mut Observer<'_>,
+    observe: &mut Watcher<'_>,
 ) -> Result<String> {
     let deadline = Instant::now() + job.timeout;
     let expired = || Error::AgentDeadline(job.timeout.as_secs());
@@ -196,7 +219,11 @@ fn converse(
                 tools: &tools,
                 format: job.format.map(|format| Format { format }),
             };
-            match host.respond(&turn, deadline) {
+            observe(Activity::Waiting { round })?;
+            let answer = host.respond(&turn, deadline, &mut |retry| {
+                let _ = observe(Activity::Retry(retry));
+            });
+            match answer {
                 Ok(answer) => break answer,
                 Err(e)
                     if matches!(e, CallError::Deadline)
@@ -210,6 +237,12 @@ fn converse(
                         return Err(first_overflow.take().unwrap().into());
                     }
                     retries += 1;
+                    let _ = observe(Activity::Retry(&Retry {
+                        reason: "a conversa passou do contexto do modelo e foi reduzida".into(),
+                        attempt: retries as u32 + 1,
+                        limit: MAX_CONTEXT_RETRIES as u32 + 1,
+                        wait: Duration::ZERO,
+                    }));
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -225,9 +258,16 @@ fn converse(
             if left.is_zero() {
                 return Err(expired());
             }
+            observe(Activity::ToolStarted(&call))?;
+            let started = Instant::now();
             let result = toolbox.call(&call.name, &call.arguments, left);
             attempt.tool_calls += 1;
-            observe(&call, result.is_ok())?;
+            observe(Activity::ToolFinished {
+                call: &call,
+                ok: result.is_ok(),
+                took: started.elapsed(),
+                effect: toolbox.effect(),
+            })?;
             conversation.push_output(&call, result.unwrap_or_else(|e| format!("ERRO: {e}")));
         }
     }
