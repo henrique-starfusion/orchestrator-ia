@@ -98,6 +98,69 @@ impl Baseline {
         text
     }
 
+    /// Entre os caminhos detectados, quais não existiam no início do agente.
+    pub(crate) fn created(&self, files: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut created = BTreeSet::new();
+        for (prefix, snapshot) in &self.repos {
+            let outside = "../".repeat(snapshot.inside.matches('/').count());
+            let candidates: Vec<_> = files
+                .iter()
+                .filter_map(|file| {
+                    let repo = self
+                        .repos
+                        .iter()
+                        .filter(|(p, _)| file.starts_with(p))
+                        .max_by_key(|(p, _)| p.len());
+                    if repo.is_none_or(|(p, _)| p != prefix) {
+                        return None;
+                    }
+                    let relative = file.strip_prefix(prefix.as_str())?;
+                    let path = if !outside.is_empty() && relative.starts_with(&outside) {
+                        relative.strip_prefix(&outside)?.to_owned()
+                    } else {
+                        format!("{}{relative}", snapshot.inside)
+                    };
+                    match snapshot.hashes.get(&path) {
+                        Some(hash) if hash != "missing" => None,
+                        Some(_) => {
+                            created.insert(file.clone());
+                            None
+                        }
+                        None => Some((file, path)),
+                    }
+                })
+                .collect();
+            for batch in candidates.chunks(100) {
+                let listing = if let Some(head) = &snapshot.head {
+                    let mut args = vec![
+                        "--literal-pathspecs",
+                        "ls-tree",
+                        "-r",
+                        "-z",
+                        "--name-only",
+                        head,
+                        "--",
+                    ];
+                    args.extend(batch.iter().map(|(_, path)| path.as_str()));
+                    let Some(listing) = git(&snapshot.root, &args) else {
+                        continue;
+                    };
+                    listing
+                } else {
+                    String::new()
+                };
+                let existing: BTreeSet<_> = split_nul(&listing).collect();
+                created.extend(
+                    batch
+                        .iter()
+                        .filter(|(_, path)| !existing.contains(path.as_str()))
+                        .map(|(file, _)| (*file).clone()),
+                );
+            }
+        }
+        created
+    }
+
     pub fn changes(&self) -> Changes {
         let mut all = Changes::default();
         let found = parallel(&self.repos, |(_, snapshot)| snapshot.changes());

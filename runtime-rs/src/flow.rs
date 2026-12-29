@@ -41,6 +41,7 @@ const STRATEGY: &str = "execute_review_repair";
 const MAX_ROUNDS: usize = 120;
 const MAX_RESTARTS: u32 = 3;
 const AI_HOST_RESTARTS: &str = "ai_host_restarts";
+const SPENT_BEFORE_ANSWER: &str = "spent_seconds";
 /// Menos que isto não dá para um agente concluir nada.
 const MIN_AGENT_TIME: Duration = Duration::from_secs(60);
 
@@ -151,7 +152,7 @@ impl Flow<'_> {
     pub fn run(&mut self, mut task: TaskRecord) -> Result<Summary> {
         self.models.check()?;
         let id = task.id.clone();
-        let owner = Owner::claim(self.project, &id)?;
+        let mut owner = Owner::claim(self.project, &id)?;
         // Outro processo pode tê-la levado adiante enquanto esperávamos a trava.
         let current = self.repo.get(&id)?;
         if let Some(current) = &current
@@ -177,10 +178,16 @@ impl Flow<'_> {
         };
         let resumed = saved.is_some();
         let mut done = saved.unwrap_or_default();
-        if interrupted && !after_pause {
-            // O último sinal de vida pode ser mais novo que o ponto de retomada.
+        if (interrupted && !after_pause) || task.status == TaskState::WaitingForUser {
+            // O último sinal pode ser mais novo que o ponto salvo, ou vir de uma versão antiga.
             done.spent_seconds = done.spent_seconds.max(self.last_spent(&id)?);
         }
+        done.spent_seconds = done.spent_seconds.max(
+            task.analysis
+                .as_ref()
+                .and_then(|a| a[SPENT_BEFORE_ANSWER].as_u64())
+                .unwrap_or(0),
+        );
         let reason = match task.status {
             TaskState::WaitingForUser => "resume after user input",
             _ if after_pause => "resume after ai-host outage",
@@ -219,11 +226,23 @@ impl Flow<'_> {
             done,
             resumed,
         };
+        let mut announcement = Ok(());
         let paused = match self.stages(&mut run) {
             Ok(()) => None,
             Err(Error::AiHostUnavailable { role, detail }) => {
-                match self.pause(&mut run, role, detail) {
-                    Ok(message) => message,
+                match self.pause(&mut run, role, &detail) {
+                    Ok(message) => {
+                        if message.is_some() {
+                            owner.park();
+                            let data =
+                                json!({"summary": message, "error": run.tracker.safe(&detail)});
+                            announcement = self.event(&run, "task_paused", Some(role), data);
+                            if announcement.is_ok() {
+                                (self.report)(&detail);
+                            }
+                        }
+                        message
+                    }
                     // Cancelada enquanto parava, ou sem como guardar o ponto de retomada.
                     Err(error) => {
                         self.stop(&mut run, error)?;
@@ -249,43 +268,43 @@ impl Flow<'_> {
             paused,
         };
         // Quem pediu pode não ser quem executa: o resultado precisa estar no banco.
-        let mut meta = serde_json::to_value(&summary)?;
-        meta["task_status"] = summary.task.status.as_str().into();
-        let result = Artifact {
-            kind: RESULT_ARTIFACT.into(),
-            path: String::new(),
-            meta,
-        };
-        self.repo.add_artifact(&summary.task.id, &result)?;
+        let publication = announcement.and_then(|()| {
+            let mut meta = serde_json::to_value(&summary)?;
+            meta["task_status"] = summary.task.status.as_str().into();
+            let result = Artifact {
+                kind: RESULT_ARTIFACT.into(),
+                path: String::new(),
+                meta,
+            };
+            self.repo.add_artifact(&summary.task.id, &result)
+        });
         drop(heartbeat);
         if summary.paused.is_some() {
-            summary.task = self.repo.require(&id)?;
+            match self.repo.require(&id) {
+                Ok(task) => summary.task = task,
+                Err(error) => return publication.and(Err(error)),
+            }
             if summary.task.status.is_terminal() {
                 // Cancelada enquanto parava: não há o que retomar.
                 summary.paused = None;
                 Checkpoint::remove(self.project, &id);
-            } else {
-                // Por último: solta a trava, outro processo já pode retomar a tarefa.
-                owner.park();
+                drop(checkpoint::clean_owned_run_for_exit(self.project, &id));
             }
         }
+        publication?;
         Ok(summary)
     }
 
     /// Para sem encerrar: guarda o ponto de retomada e o motivo. Devolve o aviso a quem
     /// pediu.
-    fn pause(&mut self, run: &mut Run, role: Role, detail: String) -> Result<Option<String>> {
+    fn pause(&mut self, run: &mut Run, role: Role, detail: &str) -> Result<Option<String>> {
         check_cancelled(&self.repo, &run.task.id)?;
         run.done.developed = role == Role::Validator;
-        run.done.warnings.insert(detail.clone());
+        run.done.warnings.insert(detail.to_owned());
         self.checkpoint(run)?;
         let mark = json!({"role": role.name(), "detail": detail});
         self.annotate(run, json!({(AI_HOST_PAUSED): mark}))?;
-        let message = checkpoint::paused(&run.task);
-        let data = json!({"summary": message, "error": run.tracker.safe(&detail)});
-        self.event(run, "task_paused", Some(role), data)?;
-        (self.report)(&detail);
-        Ok(message)
+        Ok(checkpoint::paused(&run.task))
     }
 
     /// O que a execução interrompida deixou. `None` se ela caiu antes de alterar o projeto.
@@ -425,7 +444,12 @@ impl Flow<'_> {
             .flatten()
         {
             let kept = key.starts_with("user_") || key.starts_with("plan_");
-            if kept || matches!(key.as_str(), "requires_input_count" | AI_HOST_RESTARTS) {
+            if kept
+                || matches!(
+                    key.as_str(),
+                    "requires_input_count" | AI_HOST_RESTARTS | SPENT_BEFORE_ANSWER
+                )
+            {
                 analysis[key] = value.clone();
             }
         }
@@ -1083,7 +1107,7 @@ impl Flow<'_> {
             run,
             json!({
                 "requires_input_count": 1, "user_question": question,
-                "user_options": report.options,
+                "user_options": report.options, (SPENT_BEFORE_ANSWER): run.spent(),
             }),
         )?;
         self.move_to(
@@ -1185,8 +1209,8 @@ impl Flow<'_> {
                     } else {
                         format!("{tool} {target}")
                     };
-                    begin(&what);
                     if is_command {
+                        begin(&what);
                         let _ = repo.add_event(
                             id,
                             &progress(json!({
@@ -1194,6 +1218,8 @@ impl Flow<'_> {
                                 "model": model, "summary": what,
                             })),
                         );
+                    } else {
+                        tracker.start_unannounced(&what, Some(role.name()), Some(model));
                     }
                 }
                 Activity::ToolFinished {
@@ -1201,6 +1227,7 @@ impl Flow<'_> {
                     ok,
                     took,
                     effect,
+                    files,
                 } => {
                     tracker.finish(Lane::Agent);
                     let tool = tracker.safe(&call.name);
@@ -1221,6 +1248,21 @@ impl Flow<'_> {
                             data["effect"] = "command".into();
                             data["exit_code"] = json!(code);
                             data["timed_out"] = timed_out.into();
+                            let mut summary = outcome(call, &tool, &target, ok, took, effect);
+                            let total = files.len();
+                            let entries: Vec<_> = files.into_iter().take(200).enumerate().map(|(index, (path, created))| {
+                                let path = crate::redact::hide(&path, Some(self.host.token()));
+                                if index < 10 {
+                                    let verb = if created { "criou" } else { "alterou" };
+                                    summary.push_str(&format!("; {verb} {path}"));
+                                }
+                                json!({"path": path, "effect": if created { "created" } else { "changed" }})
+                            }).collect();
+                            if total > 10 {
+                                summary.push_str(&format!("; mais {} arquivo(s)", total - 10));
+                            }
+                            data["summary"] = summary.into();
+                            data["files"] = entries.into();
                         }
                         None => {}
                     }
@@ -1256,7 +1298,9 @@ impl Flow<'_> {
             "status": if error.is_none() { "completed" } else { "failed" },
             "model": run.tracker.safe(&answered),
             "rounds": attempt.rounds, "tool_calls": attempt.tool_calls,
-            "changed_files": attempt.changed_files,
+            "changed_files": attempt.changed_files.iter()
+                .map(|path| crate::redact::hide(path, Some(self.host.token())))
+                .collect::<Vec<_>>(),
             "error": attempt.result.as_ref().err().map(|e| match e {
                 // A mensagem do servidor pode conter conteúdo do turno; ela fica em agent_runs.
                 Error::AiHost(e) => format!("ai-host: {}", e.reason()),
@@ -1571,6 +1615,54 @@ fn signals_are_stored_with_the_stage_and_without_secrets() {
     assert!(!stored.contains("segredo"), "{stored}");
 }
 
+#[cfg(test)]
+#[test]
+fn a_slow_read_appears_in_status_before_the_periodic_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("t.db");
+    let mut repo = Repository::open(&database).unwrap();
+    let task = crate::models::TaskRecord::new("x", &dir.path().to_string_lossy());
+    repo.create(&task).unwrap();
+    let tracker = Tracker::new("");
+    tracker.enter("EXECUTING", 1);
+    let heartbeat = Heartbeat::start(
+        &database,
+        &task.id,
+        0,
+        tracker.clone(),
+        Duration::from_secs(3600),
+    );
+    let start = Instant::now();
+    while repo.list_events(&task.id).unwrap().is_empty() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "sinal inicial ausente"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    tracker.start_unannounced("read_file rapido.txt", Some("executor"), None);
+    tracker.finish(Lane::Agent);
+    tracker.start_unannounced("read_file lento.txt", Some("executor"), None);
+    let start = Instant::now();
+    loop {
+        let status = crate::view::status(&repo, dir.path(), &task.id).unwrap();
+        if status["current_step"]["what"] == "read_file lento.txt" {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "passo lento não anunciado: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(heartbeat);
+    let events = repo.list_events(&task.id).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].data["step"]["what"], "read_file lento.txt");
+    let mcp = crate::view::events(&repo, &task.id, 0, 50).unwrap();
+    assert_eq!(mcp["current_step"]["what"], "read_file lento.txt");
+}
+
 /// Sinal periódico de que o dono da tarefa está vivo e do que ele faz, em conexão própria.
 struct Heartbeat {
     stop: Option<mpsc::Sender<()>>,
@@ -1589,14 +1681,24 @@ impl Heartbeat {
                 return;
             };
             let started = Instant::now();
+            let mut next = started;
             loop {
-                let elapsed = started.elapsed().as_secs();
-                let mut data = tracker.snapshot();
-                data["pid"] = std::process::id().into();
-                data["elapsed_s"] = elapsed.into();
-                data["spent_s"] = (spent + elapsed).into();
-                let _ = repo.add_signal(&id, &Event::new("loop_progress", data));
-                if stopped.recv_timeout(every) != Err(mpsc::RecvTimeoutError::Timeout) {
+                let now = Instant::now();
+                let periodic = now >= next;
+                if let Some(mut data) = tracker.signal_snapshot(periodic) {
+                    let elapsed = started.elapsed().as_secs();
+                    data["pid"] = std::process::id().into();
+                    data["elapsed_s"] = elapsed.into();
+                    data["spent_s"] = (spent + elapsed).into();
+                    let _ = repo.add_signal(&id, &Event::new("loop_progress", data));
+                }
+                if periodic {
+                    next = Instant::now() + every;
+                }
+                let delay = next
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(200));
+                if stopped.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout) {
                     return;
                 }
             }

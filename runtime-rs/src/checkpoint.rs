@@ -113,6 +113,7 @@ pub(crate) fn save_changed_list(
 pub struct Owner {
     _lock: File,
     path: PathBuf,
+    parked: bool,
 }
 
 impl Owner {
@@ -132,7 +133,11 @@ impl Owner {
                 // Se o dono anterior apagou o arquivo, esta trava já não vale.
                 Ok(()) if path.exists() => {
                     owned.insert(path.clone());
-                    return Ok(Self { _lock: lock, path });
+                    return Ok(Self {
+                        _lock: lock,
+                        path,
+                        parked: false,
+                    });
                 }
                 Ok(()) | Err(TryLockError::WouldBlock) => {
                     drop(lock);
@@ -147,12 +152,9 @@ impl Owner {
         )))
     }
 
-    /// Solta a trava e deixa o arquivo dela: é o que marca a tarefa como retomável.
-    pub fn park(self) {
-        OWNED_RUNS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.path);
+    /// Ao soltar a trava, deixa seu arquivo para permitir a retomada.
+    pub fn park(&mut self) {
+        self.parked = true;
     }
 }
 
@@ -160,7 +162,7 @@ impl Drop for Owner {
     fn drop(&mut self) {
         let mut owned = OWNED_RUNS.lock().unwrap_or_else(PoisonError::into_inner);
         // Antes de soltar a trava: depois dela o arquivo já pode ser de outro dono.
-        if owned.remove(&self.path) {
+        if owned.remove(&self.path) && !self.parked {
             let _ = fs::remove_file(&self.path);
         }
     }

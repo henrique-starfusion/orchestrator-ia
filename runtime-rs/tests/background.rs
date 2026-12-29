@@ -530,6 +530,136 @@ fn watch(project: &Path, url: &str, id: &str, extra: &[&str]) -> Command {
 }
 
 #[test]
+fn a_foreground_run_exits_with_four_after_an_ai_host_outage() {
+    let unavailable = || (504, json!({"error": {"message": "indisponível"}}));
+    let mut script = vec![text("plano")];
+    script.extend((0..8).map(|_| unavailable()));
+    let dir = project();
+    let host = Server::start(script);
+    let output = command(dir.path(), &host.url)
+        .args(["run", "--json", "--prompt", "Grave o valor"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let summary = json_of(&output);
+    let id = summary["task"]["id"].as_str().unwrap();
+    assert!(
+        summary["paused"]
+            .as_str()
+            .unwrap()
+            .contains("ai-host não respondeu")
+    );
+    assert_eq!(query(dir.path(), "status", id)["paused"], true);
+    let output = watch(dir.path(), &host.url, id, &["--all"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let shown = String::from_utf8(output.stdout).unwrap();
+    for (attempt, wait) in [(1, 15), (2, 30), (3, 60)] {
+        let line = shown
+            .lines()
+            .find(|line| line.contains(&format!("recomeço {attempt}/3")))
+            .expect("linha do recomeço");
+        assert_eq!(line.matches("HTTP 504").count(), 1, "{line}");
+        assert!(line.contains(&format!("espera de {wait} s")), "{line}");
+    }
+    host.finish();
+}
+
+#[test]
+fn the_model_plan_is_private_in_events_and_watch() {
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+
+    let dir = project();
+    let marker = "PLANNER_PRIVATE_TEXT_7F24";
+    let mut script = replies();
+    script[0] = text(marker);
+    let host = Server::start(script);
+    let output = command(dir.path(), &host.url)
+        .args(["run", "--json", "--prompt", "Grave o valor em valor.txt"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let result = json_of(&output);
+    let id = result["task"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{result}"));
+    let repo = Repository::open(&database_path(dir.path())).unwrap();
+    let task = repo.require(id).unwrap();
+    assert_eq!(task.analysis.unwrap()["plan_text"], marker);
+    let events = repo.list_events(id).unwrap();
+    assert!(events.iter().any(|event| event.kind == "plan_created"));
+    assert!(!serde_json::to_string(&events).unwrap().contains(marker));
+    let output = watch(dir.path(), &host.url, id, &["--json", "--all"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let watched = String::from_utf8(output.stdout).unwrap();
+    assert!(watched.contains("plan_created"), "{watched}");
+    assert!(!watched.contains(marker));
+    host.finish();
+}
+
+#[test]
+fn watch_lists_command_created_and_changed_files_without_duplicates() {
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+
+    let dir = project();
+    git(dir.path(), &["init"]);
+    fs::write(dir.path().join("tracked.txt"), "antes").unwrap();
+    git(dir.path(), &["add", "tracked.txt"]);
+    git(dir.path(), &["commit", "-m", "base"]);
+    let mut script = replies();
+    script.insert(2, calls(&[("run_command", json!({"command": "echo depois > tracked.txt; echo novo > novo.txt; echo novo > api_key=inventado123.txt; echo atualizado > valor.txt"}))]));
+    script.insert(
+        3,
+        calls(&[("run_command", json!({"command": "echo sem mudanca"}))]),
+    );
+    let host = Server::start(script);
+    let output = command(dir.path(), &host.url)
+        .args(["run", "--json", "--prompt", "Grave o valor em valor.txt"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let result = json_of(&output);
+    let id = result["task"]["id"].as_str().unwrap();
+    let repo = Repository::open(&database_path(dir.path())).unwrap();
+    let events = repo.list_events(id).unwrap();
+    let commands: Vec<_> = events
+        .iter()
+        .filter(|event| event.data["tool"] == "run_command" && event.data["phase"] == "finished")
+        .collect();
+    assert_eq!(commands.len(), 2);
+    let files = commands[0].data["files"]
+        .as_array()
+        .expect("arquivos detectados pelo comando");
+    assert_eq!(files.len(), 3, "{files:?}");
+    for file in [
+        json!({"path": "tracked.txt", "effect": "changed"}),
+        json!({"path": "novo.txt", "effect": "created"}),
+        json!({"path": "api_key=***", "effect": "created"}),
+    ] {
+        assert!(files.contains(&file), "{files:?}");
+    }
+    assert_eq!(commands[1].data["files"], json!([]));
+    let output = watch(dir.path(), &host.url, id, &["--all"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let shown = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        shown.contains("criou novo.txt") && shown.contains("alterou tracked.txt"),
+        "{shown}"
+    );
+    assert_eq!(shown.matches("criou valor.txt").count(), 1, "{shown}");
+    assert!(
+        !shown.contains("alterou valor.txt") && !shown.contains("inventado123"),
+        "{shown}"
+    );
+    host.finish();
+}
+
+#[test]
 fn watch_shows_each_step_until_the_task_ends() {
     let dir = project();
     let mut script = replies();

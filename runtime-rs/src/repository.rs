@@ -464,6 +464,35 @@ impl Repository {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn assert_signal_blocked_in_non_running_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = Self::open(&dir.path().join("tasks.db")).unwrap();
+        let event = Event::new("loop_progress", json!({}));
+        for (state, paused) in TaskState::ALL
+            .iter()
+            .copied()
+            .filter(|s| s.is_terminal() || *s == TaskState::WaitingForUser)
+            .map(|s| (s, false))
+            .chain([(TaskState::Executing, true), (TaskState::Executing, false)])
+        {
+            let mut task = TaskRecord::new("x", &dir.path().to_string_lossy());
+            task.status = state;
+            if paused {
+                task.analysis = Some(json!({"ai_host_paused": {}}));
+            }
+            repo.create(&task).unwrap();
+            let before = repo.list_events(&task.id).unwrap().len();
+            repo.add_signal(&task.id, &event).unwrap();
+            let after = repo.list_events(&task.id).unwrap();
+            assert_eq!(
+                after.len() - before,
+                usize::from(state == TaskState::Executing && !paused),
+                "{state}, parada={paused}"
+            );
+        }
+    }
+
     pub fn list_events(&self, task_id: &str) -> Result<Vec<StoredEvent>> {
         self.select_events("WHERE task_id = ?1 ORDER BY sequence", [task_id])
     }
@@ -951,6 +980,12 @@ fn transition(
     event.agent = note.agent.map(str::to_owned);
     insert_event(conn, &task.id, &event)?;
     Ok(next)
+}
+
+#[cfg(test)]
+#[test]
+fn add_signal_only_records_while_running() {
+    Repository::assert_signal_blocked_in_non_running_states();
 }
 
 fn cancel_task(conn: &Connection, id: &str, reason: &str) -> Result<TaskRecord> {

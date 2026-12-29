@@ -119,6 +119,7 @@ pub enum Activity<'a> {
         ok: bool,
         took: Duration,
         effect: Option<Effect>,
+        files: Vec<(String, bool)>,
     },
 }
 
@@ -153,7 +154,14 @@ pub fn attempt(host: &AiHost, job: &Job<'_>, observe: &mut Watcher<'_>) -> Resul
         warnings: vec![],
         models: BTreeSet::new(),
     };
-    attempt.result = converse(host, job, &mut toolbox, &mut attempt, observe);
+    attempt.result = converse(
+        host,
+        job,
+        &mut toolbox,
+        baseline.as_ref(),
+        &mut attempt,
+        observe,
+    );
     let changes = baseline.map(|b| b.changes()).unwrap_or_default();
     attempt.changed_files = changes.files;
     attempt
@@ -197,6 +205,7 @@ fn converse(
     host: &AiHost,
     job: &Job<'_>,
     toolbox: &mut Toolbox,
+    baseline: Option<&Baseline>,
     attempt: &mut Attempt,
     observe: &mut Watcher<'_>,
 ) -> Result<String> {
@@ -206,6 +215,7 @@ fn converse(
     let instructions = instructions(job);
     const MAX_CONTEXT_RETRIES: usize = 3;
     let mut conversation = Conversation::new(job.prompt);
+    let mut reported = BTreeSet::new();
     for round in 1..=job.max_rounds {
         attempt.rounds = round;
         conversation.compact();
@@ -261,12 +271,32 @@ fn converse(
             observe(Activity::ToolStarted(&call))?;
             let started = Instant::now();
             let result = toolbox.call(&call.name, &call.arguments, left);
+            let took = started.elapsed();
+            let effect = toolbox.effect();
+            let mut files = Vec::new();
+            if matches!(effect, Some(Effect::Command { .. }))
+                && let Some(baseline) = baseline
+            {
+                let mut changed = baseline.changes().files;
+                changed.retain(|path| {
+                    !is_runtime_state(path)
+                        && !toolbox.written().contains(path)
+                        && !reported.contains(path)
+                });
+                let created = baseline.created(&changed);
+                reported.extend(changed.iter().cloned());
+                files.extend(changed.into_iter().map(|path| {
+                    let is_new = created.contains(&path);
+                    (path, is_new)
+                }));
+            }
             attempt.tool_calls += 1;
             observe(Activity::ToolFinished {
                 call: &call,
                 ok: result.is_ok(),
-                took: started.elapsed(),
-                effect: toolbox.effect(),
+                took,
+                effect,
+                files,
             })?;
             conversation.push_output(&call, result.unwrap_or_else(|e| format!("ERRO: {e}")));
         }

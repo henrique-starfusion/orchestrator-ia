@@ -9,23 +9,15 @@ use std::sync::LazyLock;
 const NAME: &str = r"[\w.-]*(?:token|password|passwd|secret|key)[\w.-]*";
 /// Entre aspas, com espaços, ou até o próximo separador.
 const VALUE: &str = r#"(?:"(?:\x5c.|[^"\x5c])*"?|'[^']*'?|[^\s"'&;|]+)"#;
-/// O valor de uma opção separada por espaço não começa com `-`: isso já é outra opção.
-const OPTION_VALUE: &str = r#"(?:"(?:\x5c.|[^"\x5c])*"?|'[^']*'?|[^\s"'&;|-][^\s"'&;|]*)"#;
 
 static ANSI: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\x5c)|\x1b[@-_]").unwrap()
 });
 
 /// O segredo vai do fim do primeiro grupo ao fim do trecho, menos o sufixo indicado.
-static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
+static RULES: LazyLock<Vec<(Regex, &str, bool)>> = LazyLock::new(|| {
     let assigned = ["(?i)(", NAME, r#"[\x5c"']*\s*[:=]+>?\s*\x5c?)"#, VALUE].concat();
-    let option = [
-        r#"(?i)((?:^|[\s"'])--?"#,
-        NAME,
-        r#"["']?,?\s+)"#,
-        OPTION_VALUE,
-    ]
-    .concat();
+    let option = [r#"(?i)((?:^|[\s"'])--?"#, NAME, r#"["']?,?\s+)"#, VALUE].concat();
     // Em `TOKEN: Bearer abc` o valor tem duas palavras: cada regra oculta uma.
     [
         (r#"(?i)([a-z][a-z0-9+.-]*://)[^\s/"'<>]+@"#.to_owned(), "@"),
@@ -38,7 +30,8 @@ static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
         (option, ""),
     ]
     .into_iter()
-    .map(|(pattern, suffix)| (Regex::new(&pattern).unwrap(), suffix))
+    .enumerate()
+    .map(|(index, (pattern, suffix))| (Regex::new(&pattern).unwrap(), suffix, index == 4))
     .collect()
 });
 
@@ -66,11 +59,21 @@ pub fn hide(text: &str, token: Option<&str>) -> String {
                 .map(|(at, _)| (at, at + token.len())),
         );
     }
-    for (rule, suffix) in RULES.iter() {
-        secrets.extend(rule.captures_iter(&text).filter_map(|found| {
-            let end = found.get(0)?.end() - suffix.len();
-            Some((found.get(1)?.end(), end))
-        }));
+    for (rule, suffix, overlap) in RULES.iter() {
+        if *overlap {
+            let mut at = 0;
+            while let Some(found) = rule.captures_at(&text, at) {
+                let start = found[1].len() + found.get(1).unwrap().start();
+                secrets.push((start, found.get(0).unwrap().end()));
+                // O espaço anterior ao valor também pode iniciar outra opção sensível.
+                at = start - 1;
+            }
+        } else {
+            secrets.extend(rule.captures_iter(&text).filter_map(|found| {
+                let end = found.get(0)?.end() - suffix.len();
+                Some((found.get(1)?.end(), end))
+            }));
+        }
     }
     secrets.sort_unstable();
     let mut shown = String::new();
@@ -154,6 +157,19 @@ mod tests {
         hidden("app --no-key --secret inventado123");
         hidden("Entrar -Password inventado123");
         hidden(r#"["--token", "inventado123"]"#);
+    }
+
+    #[test]
+    fn option_values_can_start_with_a_hyphen() {
+        for input in [
+            "app --password -inventado123",
+            "app --password --inventado123",
+            "Entrar -Password -inventado123",
+            "app --no-key --secret inventado123",
+            "app --no-key --secret -inventado123",
+        ] {
+            hidden(input);
+        }
     }
 
     #[test]

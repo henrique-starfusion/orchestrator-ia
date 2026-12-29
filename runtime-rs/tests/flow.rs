@@ -138,6 +138,105 @@ fn states(project: &Path, id: &str) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn agent_completed_redacts_changed_paths_in_the_database() {
+    let dir = project();
+    let (summary, _) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            calls(&[
+                (
+                    "write_file",
+                    json!({"path": "api_key=inventado123.txt", "content": "a"}),
+                ),
+                ("write_file", json!({"path": "segredo.txt", "content": "b"})),
+            ]),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert!(summary.changed_files.contains("segredo.txt"));
+    let repo = Repository::open(&database_path(dir.path())).unwrap();
+    let events = repo.list_events(&summary.task.id).unwrap();
+    let paths = events
+        .iter()
+        .find_map(|event| {
+            (event.kind == "agent_completed")
+                .then(|| event.data["changed_files"].as_array())
+                .flatten()
+                .filter(|files| !files.is_empty())
+        })
+        .expect("evento de conclusão com arquivos");
+    assert!(paths.contains(&json!("api_key=***")), "{paths:?}");
+    assert!(paths.contains(&json!("***.txt")), "{paths:?}");
+    let stored = serde_json::to_string(&events).unwrap();
+    assert!(
+        !stored.contains("inventado123") && !stored.contains("segredo.txt"),
+        "{stored}"
+    );
+}
+
+#[test]
+fn fifty_fast_reads_do_not_add_start_events() {
+    let dir = project();
+    let mut script = vec![text("plano")];
+    for index in 0..50 {
+        let mut reply = calls(&[("read_file", json!({"path": "README.md"}))]);
+        let call = &mut reply.1["output"][0];
+        call["id"] = json!(format!("fc_read_{index}"));
+        call["call_id"] = json!(format!("call_read_{index}"));
+        script.push(reply);
+    }
+    script.push(report(
+        "premise_wrong",
+        "nenhuma alteração necessária",
+        json!({}),
+    ));
+    let (summary, requests) = run(dir.path(), script);
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(requests.len(), 52);
+    let repo = Repository::open(&database_path(dir.path())).unwrap();
+    let events = repo.list_events(&summary.task.id).unwrap();
+    let executor: Vec<_> = events
+        .iter()
+        .filter(|e| e.role.as_deref() == Some("executor"))
+        .collect();
+    let reads = executor
+        .iter()
+        .filter(|e| e.data["tool"] == "read_file")
+        .count();
+    let normal = executor
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind.as_str(),
+                "agent_started" | "agent_progress" | "agent_completed"
+            )
+        })
+        .count();
+    let signals: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "loop_progress")
+        .collect();
+    let read_signals = signals
+        .iter()
+        .filter(|e| {
+            e.data["step"]["what"]
+                .as_str()
+                .is_some_and(|step| step.starts_with("read_file "))
+        })
+        .count();
+    println!(
+        "50 leituras: {} eventos no total, {normal} eventos do agente executor, {} sinais ({read_signals} durante leitura)",
+        events.len(),
+        signals.len()
+    );
+    assert_eq!(reads, 50);
+    assert_eq!(normal, 103);
+}
+
 /// Dez minutos de suíte na escala de 1 para 200: 3 s de suíte e um sinal a cada 150 ms.
 #[test]
 fn a_long_noisy_suite_records_few_events_and_no_secrets() {
@@ -787,6 +886,99 @@ fn an_interrupted_write_does_not_count_as_a_repeated_issue() {
 }
 
 #[test]
+fn answering_a_question_counts_execution_but_not_the_wait_for_input() {
+    let dir = project();
+    let path = dir.path();
+    let request = task(path, "Implemente o valor em valor.txt");
+    let (waiting, _) = start(
+        path,
+        request,
+        models(),
+        vec![
+            text("plano"),
+            report("needs_decision", "", json!({"question": "Qual valor?"})),
+        ],
+        &mut |line| {
+            if line.starts_with("executor: ") {
+                std::thread::sleep(Duration::from_millis(1200));
+            }
+        },
+    );
+    let waiting = waiting.unwrap();
+    assert_eq!(waiting.task.status, TaskState::WaitingForUser);
+    let spent = waiting.task.analysis.as_ref().unwrap()["spent_seconds"]
+        .as_u64()
+        .unwrap();
+    assert!(spent >= 1);
+    let id = &waiting.task.id;
+    let mut repo = Repository::open(&database_path(path)).unwrap();
+    let before = repo.list_events(id).unwrap().last().unwrap().sequence;
+    std::thread::sleep(Duration::from_millis(1200));
+    let answered = orchestrator_runtime::request::answer(&mut repo, id, "três").unwrap();
+    let (result, _) = start(
+        path,
+        answered,
+        models(),
+        vec![
+            text("plano"),
+            write("valor.txt", "certo"),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    let delivered = result.unwrap();
+    assert_eq!(delivered.task.status, TaskState::Completed);
+    assert_eq!(delivered.task.analysis.unwrap()["spent_seconds"], spent);
+    let signal = repo
+        .list_events(id)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.sequence > before && event.kind == "loop_progress")
+        .expect("primeiro sinal após a resposta");
+    let elapsed = signal.data["elapsed_s"].as_u64().unwrap();
+    assert_eq!(signal.data["spent_s"], spent + elapsed);
+}
+
+#[test]
+fn answering_a_question_preserves_the_remaining_deadline() {
+    let dir = project();
+    let path = dir.path();
+    let mut request = task(path, "Implemente o valor em valor.txt");
+    request.constraints.maximum_duration_seconds = 150;
+    let (waiting, _) = start(
+        path,
+        request,
+        models(),
+        vec![
+            text("plano"),
+            report("needs_decision", "", json!({"question": "Qual valor?"})),
+        ],
+        &mut |_| {},
+    );
+    let waiting = waiting.unwrap();
+    assert_eq!(waiting.task.status, TaskState::WaitingForUser);
+    let database = database_path(path);
+    let mut repo = Repository::open(&database).unwrap();
+    // Simula um primeiro trecho longo sem esperar dois minutos no teste.
+    repo.add_event(
+        &waiting.task.id,
+        &orchestrator_runtime::repository::Event::new("loop_progress", json!({"spent_s": 120})),
+    )
+    .unwrap();
+    let answered =
+        orchestrator_runtime::request::answer(&mut repo, &waiting.task.id, "três").unwrap();
+    let (result, calls) = start(path, answered, models(), vec![text("plano")], &mut |_| {});
+    let ended = result.unwrap();
+    assert_eq!(ended.task.status, TaskState::Incomplete);
+    assert_eq!(
+        ended.task.error.as_deref(),
+        Some("maximum_duration_seconds")
+    );
+    assert_eq!(calls.len(), 1, "não deveria chamar o executor");
+}
+
+#[test]
 fn a_user_answer_returns_the_restart_budget() {
     let dir = project();
     let path = dir.path();
@@ -869,6 +1061,56 @@ fn the_restart_budget_survives_an_interruption() {
     assert_eq!(events.len(), 3);
     for (index, event) in events.iter().enumerate() {
         assert_eq!(event.data["restart"], index + 1);
+    }
+}
+
+#[test]
+fn a_recorded_pause_survives_a_failure_to_publish_it() {
+    for (table, when) in [
+        ("artifacts", ""),
+        ("task_events", "WHEN NEW.type = 'task_paused'"),
+    ] {
+        for resume in [true, false] {
+            let dir = project();
+            let path = dir.path();
+            let database = database_path(path);
+            let mut repo = Repository::open(&database).unwrap();
+            let conn = Connection::open(&database).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER fail_publish BEFORE INSERT ON {table} {when}
+                 BEGIN SELECT RAISE(ABORT, 'falha simulada ao publicar'); END;"
+            ))
+            .unwrap();
+            let request = task(path, "Implemente o valor em valor.txt");
+            let id = request.id.clone();
+            let mut script = vec![text("plano")];
+            script.extend(outage(4));
+            let (result, _) = start(path, request, models(), script, &mut |_| {});
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("falha simulada ao publicar"), "{error}");
+            conn.execute_batch("DROP TRIGGER fail_publish;").unwrap();
+            let stopped = checkpoint::interrupted(&repo, path, &id).unwrap();
+            assert!(checkpoint::paused(&stopped).is_some());
+            if resume {
+                let (result, _) = start(
+                    path,
+                    stopped,
+                    models(),
+                    vec![write("valor.txt", "certo"), done(), verdict(true, &[])],
+                    &mut |_| {},
+                );
+                assert_eq!(result.unwrap().task.status, TaskState::Completed);
+            } else {
+                let cancelled = checkpoint::cancel(&mut repo, path, &id, "teste").unwrap();
+                assert_eq!(cancelled.status, TaskState::Cancelled);
+            }
+            assert_eq!(
+                fs::read_dir(database.with_file_name("runs"))
+                    .unwrap()
+                    .count(),
+                0
+            );
+        }
     }
 }
 

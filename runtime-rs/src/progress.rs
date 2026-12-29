@@ -1,5 +1,5 @@
-//! O que a tarefa está fazendo agora. Fica em memória: só o sinal periódico o grava, então o
-//! avanço de um passo não faz o banco crescer.
+//! O que a tarefa está fazendo agora. Fica em memória até o sinal periódico ou até um
+//! passo sem evento de início completar um segundo.
 
 use crate::{models::now_iso, redact};
 use serde_json::{Value, json};
@@ -25,6 +25,7 @@ struct Active {
     started_at: String,
     since: Instant,
     advance: Option<String>,
+    announced: bool,
 }
 
 impl Active {
@@ -88,6 +89,21 @@ impl Tracker {
     }
 
     pub fn start(&self, lane: Lane, what: &str, role: Option<&str>, model: Option<&str>) {
+        self.start_step(lane, what, role, model, true);
+    }
+
+    pub(crate) fn start_unannounced(&self, what: &str, role: Option<&str>, model: Option<&str>) {
+        self.start_step(Lane::Agent, what, role, model, false);
+    }
+
+    fn start_step(
+        &self,
+        lane: Lane,
+        what: &str,
+        role: Option<&str>,
+        model: Option<&str>,
+        announced: bool,
+    ) {
         let active = Active {
             what: self.safe(what),
             role: role.map(str::to_owned),
@@ -95,6 +111,7 @@ impl Tracker {
             started_at: now_iso(),
             since: Instant::now(),
             advance: None,
+            announced,
         };
         *self.lock().lane(lane) = Some(active);
     }
@@ -110,14 +127,30 @@ impl Tracker {
         *self.lock().lane(lane) = None;
     }
 
+    #[cfg(test)]
     pub fn snapshot(&self) -> Value {
-        let state = self.lock();
-        json!({
+        self.signal_snapshot(true).unwrap()
+    }
+
+    pub(crate) fn signal_snapshot(&self, periodic: bool) -> Option<Value> {
+        let mut state = self.lock();
+        if !periodic
+            && !state
+                .agent
+                .as_ref()
+                .is_some_and(|step| !step.announced && step.since.elapsed().as_secs() >= 1)
+        {
+            return None;
+        }
+        if let Some(step) = &mut state.agent {
+            step.announced = true;
+        }
+        Some(json!({
             "stage": state.stage, "iteration": state.iteration,
             "stage_seconds": state.entered.map_or(0, |since| since.elapsed().as_secs()),
             "step": state.agent.as_ref().map(Active::to_json),
             "suite_step": state.suite.as_ref().map(Active::to_json),
-        })
+        }))
     }
 }
 

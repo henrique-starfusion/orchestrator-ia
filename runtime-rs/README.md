@@ -183,9 +183,22 @@ resultados dos testes já executados. O limite compartilhado é de três recome�
 com esperas de 15, 30 e 60 segundos sujeitas ao prazo e ao cancelamento. Cada
 recomeço aparece em `task logs`.
 
+Leituras, buscas e escritas em andamento aparecem no acompanhamento após cerca
+de um segundo, sem um evento de início para cada chamada rápida. Em projetos
+com Git, o fim de `run_command` distingue arquivos criados de alterados
+(incluindo remoções), sem repetir caminhos já mostrados por uma ferramenta de
+escrita. O evento lista até 200 caminhos e a linha de acompanhamento mostra
+até 10, com a contagem dos demais. A detecção compara o estado do projeto e
+pode incluir edições concorrentes. O acompanhamento oculta segredos em
+caminhos e em valores de opções sensíveis, mesmo se começarem com hífen.
+
 Ao esgotar o limite, a tarefa não é encerrada: ela para, guarda o ponto de
 retomada e solta a trava. O `resume` de uma tarefa parada assim, ou a resposta a
-uma pergunta, devolve os três recomeços. O `resume` depois da queda do próprio
+uma pergunta, devolve os três recomeços. Responder não reinicia o prazo total:
+conta o tempo gasto antes da pergunta, mas não o tempo de espera pela resposta.
+Depois de registrado o ponto de retomada e a parada, a tarefa pode ser retomada
+ou cancelada mesmo se a publicação do evento ou do resultado falhar.
+O `resume` depois da queda do próprio
 processo não devolve. Se a parada foi no validador, a retomada roda as suítes de
 novo e valida, sem chamar o executor. A tarefa para mesmo que o prazo restante já não
 baste para outra conversa; nesse caso, é o `resume` que a encerra, com
