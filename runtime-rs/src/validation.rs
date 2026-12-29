@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, path::Path};
 
+/// Começo do problema de uma suíte cortada pelo prazo, que não tem falha para corrigir.
+pub(crate) const SUITE_CUT: &str = "Suíte não concluída: ";
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Issue {
     pub id: String,
@@ -112,7 +115,7 @@ pub fn check(
             match run.failure_kind {
                 Some("not_compared") => format!("{}: {}", run.label(), run.note),
                 Some("not_finished") => format!(
-                    "Suíte não concluída: {} (agent_timeout_by_role.tester em policies.json)",
+                    "{SUITE_CUT}{} (agent_timeout_by_role.tester em policies.json)",
                     run.label()
                 ),
                 Some("introduced") if !run.new_failures.is_empty() => {

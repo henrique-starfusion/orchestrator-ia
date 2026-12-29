@@ -32,7 +32,7 @@ fn write(path: &str, content: &str) -> Reply {
 
 fn report(status: &str, summary: &str, extra: Value) -> Reply {
     let mut body = json!({
-        "status": status, "summary": summary, "remaining": [], "question": "", "options": [],
+        "status": status, "summary": summary, "remaining": [], "unverified": [], "question": "", "options": [],
     });
     for (key, value) in extra.as_object().unwrap() {
         body[key] = value.clone();
@@ -1549,6 +1549,112 @@ fn an_unfinished_plan_continues_without_spending_an_iteration() {
     assert_eq!(summary.task.iteration, 1);
     assert!(summary.changed_files.iter().eq(["a.txt", "b.txt"]));
     assert!(prompt(&bodies[3]).contains("Falta:\n- criar b.txt"));
+}
+
+#[test]
+fn a_pending_suite_does_not_continue_the_plan() {
+    let dir = project();
+    let (summary, bodies) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            write("a.txt", "1"),
+            report(
+                "incomplete",
+                "pronto",
+                json!({"unverified": ["npm test ainda precisa terminar"]}),
+            ),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(bodies.len(), 4);
+    assert!(summary.report.contains("npm test ainda precisa terminar"));
+}
+
+#[test]
+fn a_continuation_that_changes_nothing_goes_to_the_checks() {
+    let dir = project();
+    let pending = || {
+        report(
+            "incomplete",
+            "quase",
+            json!({"remaining": ["npm test ainda precisa terminar"]}),
+        )
+    };
+    let (summary, bodies) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            write("a.txt", "1"),
+            pending(),
+            pending(),
+            verdict(true, &[]),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    // Uma continuação só; o que o agente diz faltar ainda reprova a primeira volta.
+    assert_eq!(summary.task.iteration, 2);
+    assert_eq!(bodies.len(), 7);
+}
+
+#[test]
+fn continuing_a_plan_leaves_time_for_the_checks() {
+    let dir = project();
+    let path = dir.path();
+    let mut request = task(path, "Implemente o valor em valor.txt");
+    // Menos que os 1800 s de testar e validar.
+    request.constraints.maximum_duration_seconds = 1500;
+    request.constraints.maximum_iterations = 1;
+    let replies = vec![
+        text("plano"),
+        write("a.txt", "1"),
+        report(
+            "incomplete",
+            "metade",
+            json!({"remaining": ["criar b.txt"]}),
+        ),
+        verdict(true, &[]),
+    ];
+    let (result, bodies) = start(path, request, models(), replies, &mut |_| {});
+    assert_eq!(result.unwrap().task.status, TaskState::Incomplete);
+    assert_eq!(bodies.len(), 4);
+}
+
+#[test]
+fn a_suite_cut_by_the_deadline_is_not_a_correction() {
+    let dir = project();
+    let path = dir.path();
+    // Trava só na primeira vez depois da alteração.
+    node_suite(
+        path,
+        "const fs = require('node:fs'); if (fs.existsSync('valor.txt') && !fs.existsSync('.orchestrator/cut')) { fs.writeFileSync('.orchestrator/cut', ''); setTimeout(() => {}, 20000); }",
+    );
+    let config = path.join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("policies.json"),
+        r#"{"agent_timeout_by_role":{"tester":3}}"#,
+    )
+    .unwrap();
+    let (summary, bodies) = run(
+        path,
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(false, &["falta validar a entrada"]),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    let asked = prompt(&bodies[4]);
+    assert!(asked.contains("falta validar a entrada"), "{asked}");
+    assert!(asked.contains("Cortadas pelo prazo"), "{asked}");
+    assert!(!asked.contains("Suíte não concluída"), "{asked}");
 }
 
 #[test]

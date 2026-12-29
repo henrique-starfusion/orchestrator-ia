@@ -606,6 +606,7 @@ impl Flow<'_> {
     fn develop(&mut self, run: &mut Run, role: Role) -> Result<(Option<Report>, Option<Error>)> {
         let model = self.models.executor.clone();
         let format = prompts::report_format();
+        let mut continued = false;
         loop {
             let suites = testing::discover(self.project, &run.done.changed);
             let changed_list = if run.done.changed.len() > prompts::MAX_FILES {
@@ -665,12 +666,20 @@ impl Flow<'_> {
                 }
             };
             run.done.report = report.summary.clone();
-            let again = report.status == ReportStatus::Incomplete
+            if !report.unverified.is_empty() {
+                let list = report.unverified.join("; ");
+                run.done.report += &format!("\n\nNão executado: {list}");
+            }
+            let incomplete = report.is_incomplete();
+            // Continuar não pode consumir o prazo de testar e validar, nem insistir com quem
+            // já não altera nada.
+            let again = incomplete
+                && !(continued && !changed)
                 && run.done.continuations < self.policies.max_plan_continuations
-                && run.left() >= 2 * MIN_AGENT_TIME;
+                && run.left() >= self.policies.checks() + 2 * MIN_AGENT_TIME;
             if !again {
                 let pending = match report.status {
-                    ReportStatus::Incomplete => Some(report.remaining.join("; ")),
+                    ReportStatus::Incomplete if incomplete => Some(report.remaining.join("; ")),
                     // Com arquivos já alterados não dá para pausar sem perder o rastro deles.
                     ReportStatus::NeedsDecision if !run.done.changed.is_empty() => {
                         Some(format!("espera uma decisão: {}", report.question))
@@ -688,6 +697,7 @@ impl Flow<'_> {
             let _ = self.event(run, "agent_progress", Some(role), data);
             (self.report)(&summary);
             run.done.remaining = Some(report.remaining);
+            continued = true;
         }
     }
 

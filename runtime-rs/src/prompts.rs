@@ -5,7 +5,7 @@ use crate::{
     integrity::Finding,
     models::{AcceptanceCriterion, TaskRecord},
     testing::{Suite, TestRun},
-    validation::Issue,
+    validation::{Issue, SUITE_CUT},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +23,9 @@ pub struct Report {
     pub summary: String,
     #[serde(default)]
     pub remaining: Vec<String>,
+    /// O que ficou sem executar, como as suítes que o orquestrador roda. Não é pendência.
+    #[serde(default)]
+    pub unverified: Vec<String>,
     #[serde(default)]
     pub question: String,
     #[serde(default)]
@@ -44,11 +47,14 @@ pub fn report_format() -> Value {
         "type": "json_schema", "name": "relatorio", "strict": true,
         "schema": {
             "type": "object", "additionalProperties": false,
-            "required": ["status", "summary", "remaining", "question", "options"],
+            "required": [
+                "status", "summary", "remaining", "unverified", "question", "options",
+            ],
             "properties": {
                 "status": {"enum": ["done", "incomplete", "needs_decision", "premise_wrong"]},
                 "summary": {"type": "string"},
                 "remaining": texts,
+                "unverified": texts,
                 "question": {"type": "string"},
                 "options": texts,
             },
@@ -58,13 +64,23 @@ pub fn report_format() -> Value {
 
 const REPORT_RULES: &str = "Trabalhe até cumprir todos os critérios, sem parar para perguntar se \
 deve continuar. Encerre com um destes status:
-- done: tudo feito e conferido. Em summary, diga o que mudou e como verificou.
-- incomplete: algo ficou pendente. Liste em remaining.
+- done: nada mais a escrever. Em summary, diga o que mudou e como verificou. O que não deu para \
+executar, como uma suíte que o orquestrador ainda vai rodar, vai em unverified e não impede done.
+- incomplete: ainda falta escrever ou corrigir algo. Liste em remaining, sem incluir testes por \
+rodar.
 - needs_decision: só se uma decisão que não é sua impede o trabalho. Não altere arquivos; \
 escreva question e options.
 - premise_wrong: o pedido parte de algo falso, como um defeito que não existe ou uma entrega \
 que já está pronta. Não altere arquivos; explique em summary com arquivo e linha.
 Use texto e listas vazios nos campos que não se aplicam.";
+
+impl Report {
+    /// Falta trabalho de quem escreve. Só com testes por rodar, o próximo passo é rodá-los.
+    pub fn is_incomplete(&self) -> bool {
+        self.status == ReportStatus::Incomplete
+            && !(self.remaining.is_empty() && !self.unverified.is_empty())
+    }
+}
 
 fn bullets<T: AsRef<str>>(items: impl IntoIterator<Item = T>) -> String {
     items
@@ -213,12 +229,29 @@ pub fn executor(
             }
         ));
     }
-    if !e.issues.is_empty() {
-        let lines = e
-            .issues
-            .iter()
-            .map(|i| format!("{}: {}", i.id, i.description));
-        text.push_str(&format!("Corrija estes problemas:\n{}\n", bullets(lines)));
+    // Uma suíte cortada pelo prazo não é defeito que o agente possa corrigir.
+    let mut issues = e
+        .issues
+        .iter()
+        .filter(|i| !i.description.starts_with(SUITE_CUT))
+        .map(|i| format!("{}: {}", i.id, i.description))
+        .peekable();
+    if issues.peek().is_some() {
+        text.push_str(&format!("Corrija estes problemas:\n{}\n", bullets(issues)));
+    }
+    let cut: Vec<String> = e
+        .tests
+        .iter()
+        .filter(|t| t.failure_kind == Some("not_finished"))
+        .map(TestRun::label)
+        .collect();
+    if !cut.is_empty() {
+        text.push_str(&format!(
+            "Cortadas pelo prazo, sem resultado:\n{}O orquestrador as roda de novo depois de \
+             você, então terminá-las não é pendência sua. Só altere algo por causa delas se o que \
+             esta tarefa mudou as deixou lentas ou travadas.\n\n",
+            bullets(cut)
+        ));
     }
     for run in e.tests.iter().filter(|t| t.is_blocking()) {
         text.push_str(&format!(
