@@ -3,6 +3,7 @@
 
 use crate::{
     Error, Result,
+    checkpoint::{self, LockState},
     documentation::Review,
     json::dumps,
     models::{TaskRecord, now_iso},
@@ -19,8 +20,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
-/// O dono de uma tarefa grava um sinal a cada 30 s. Quinze minutos sem nada, o mesmo prazo
-/// do Python (`stale_execution_grace_s`), é processo morto.
+/// Prazo sem sinal para encerrar tarefas sem dono vivo nem retomada disponível.
+/// É o mesmo prazo do Python (`stale_execution_grace_s`).
 const STALE_AFTER: chrono::TimeDelta = chrono::TimeDelta::seconds(900);
 
 /// Uma escrita é de uma linha só: esperar a vez é sempre melhor que falhar (0.4.74).
@@ -215,21 +216,28 @@ impl Repository {
     /// Grava uma task nova, para outro processo executar. Recusa se o projeto está ocupado.
     pub fn register(&mut self, task: &TaskRecord) -> Result<()> {
         let tx = self.write()?;
-        ensure_free(&tx, task)?;
+        let abandoned = ensure_free(&tx, task)?;
         insert_new(&tx, task)?;
-        Ok(tx.commit()?)
+        tx.commit()?;
+        for id in abandoned {
+            checkpoint::discard(Path::new(&task.project_path), &id);
+        }
+        Ok(())
     }
 
     /// Ocupa o projeto e leva a task a ANALYZING, criando-a se for nova. A conferência
     /// e a ocupação são uma transação só, então duas execuções nunca entram juntas.
     pub fn admit(&mut self, task: &mut TaskRecord, note: TransitionNote<'_>) -> Result<()> {
         let tx = self.write()?;
-        ensure_free(&tx, task)?;
+        let abandoned = ensure_free(&tx, task)?;
         if get_task(&tx, &task.id)?.is_none() {
             insert_new(&tx, task)?;
         }
         let next = transition(&tx, task, TaskState::Analyzing, note)?;
         tx.commit()?;
+        for id in abandoned {
+            checkpoint::discard(Path::new(&task.project_path), &id);
+        }
         *task = next;
         Ok(())
     }
@@ -249,6 +257,13 @@ impl Repository {
             }
             Err(error) => Err(error),
         }
+    }
+
+    pub(crate) fn end_abandoned(&mut self, id: &str, reason: &str) -> Result<TaskRecord> {
+        let tx = self.write()?;
+        let task = end_abandoned(&tx, id, reason)?;
+        tx.commit()?;
+        Ok(task)
     }
 
     pub fn add_agent_run(&mut self, task_id: &str, run: &AgentRun<'_>) -> Result<()> {
@@ -614,33 +629,30 @@ fn get_task(conn: &Connection, id: &str) -> Result<Option<TaskRecord>> {
         .optional()?)
 }
 
-/// Uma tarefa por projeto. Encerra a que perdeu o dono em vez de esperar por ela.
-fn ensure_free(tx: &Connection, task: &TaskRecord) -> Result<()> {
+/// Preserva tarefas vivas ou retomáveis. Retorna as órfãs encerradas para limpeza após o commit.
+fn ensure_free(tx: &Connection, task: &TaskRecord) -> Result<Vec<String>> {
+    let project = Path::new(&task.project_path);
     let active = tx
-        .prepare("SELECT id, status FROM tasks WHERE project_path = ?1 AND id <> ?2")?
+        .prepare("SELECT id, status, coalesce(iteration, 0) FROM tasks WHERE project_path = ?1 AND id <> ?2")?
         .query_map([&task.project_path, &task.id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter()
-        .filter_map(|(id, status)| Some((id, status.parse::<TaskState>().ok()?)))
-        .filter(|(_, status)| status.is_active());
-    for (id, status) in active {
-        // Sem isto, uma queda de energia deixaria o projeto ocupado para sempre.
-        if status != TaskState::WaitingForUser && is_stale(tx, &id)? {
-            let reason = "processo dono morreu; sem sinal de vida há 15 min";
-            if status.check_transition(TaskState::Cancelled).is_ok() {
-                cancel_task(tx, &id, reason)?;
-            } else {
-                let mut lost = get_task(tx, &id)?.ok_or_else(|| Error::TaskNotFound(id.clone()))?;
-                let note = TransitionNote {
-                    agent: Some("runtime"),
-                    error: Some(reason),
-                    ..TransitionNote::new(reason)
-                };
-                transition(tx, &mut lost, TaskState::Failed, note)?;
+        .filter_map(|(id, status, iteration)| Some((id, status.parse::<TaskState>().ok()?, iteration)))
+        .filter(|(_, status, _)| status.is_active());
+    let mut abandoned = Vec::new();
+    for (id, status, iteration) in active {
+        if status != TaskState::WaitingForUser {
+            let lock = checkpoint::lock_state(project, &id);
+            if lock == LockState::Released && checkpoint::can_recover(project, &id, iteration) {
+                return Err(Error::WorkspaceInterrupted { id, status });
             }
-            continue;
+            if lock != LockState::Held && is_stale(tx, &id)? {
+                end_abandoned(tx, &id, "processo dono morreu; sem sinal de vida há 15 min")?;
+                abandoned.push(id);
+                continue;
+            }
         }
         return Err(Error::WorkspaceBusy {
             id,
@@ -652,7 +664,23 @@ fn ensure_free(tx: &Connection, task: &TaskRecord) -> Result<()> {
             },
         });
     }
-    Ok(())
+    Ok(abandoned)
+}
+
+fn end_abandoned(conn: &Connection, id: &str, reason: &str) -> Result<TaskRecord> {
+    let mut task = get_task(conn, id)?.ok_or_else(|| Error::TaskNotFound(id.to_owned()))?;
+    if task.status.is_terminal() {
+        return Ok(task);
+    }
+    if task.status.check_transition(TaskState::Cancelled).is_ok() {
+        return cancel_task(conn, id, reason);
+    }
+    let note = TransitionNote {
+        agent: Some("runtime"),
+        error: Some(reason),
+        ..TransitionNote::new(reason)
+    };
+    transition(conn, &mut task, TaskState::Failed, note)
 }
 
 fn insert_new(conn: &Connection, task: &TaskRecord) -> Result<()> {

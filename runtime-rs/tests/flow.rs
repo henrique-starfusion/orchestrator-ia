@@ -72,12 +72,30 @@ fn start(
     replies: Vec<Reply>,
     observe: &mut dyn FnMut(&str),
 ) -> (Result<Summary>, Vec<Value>) {
+    start_with_pause(
+        project,
+        task,
+        models,
+        replies,
+        Duration::from_millis(1),
+        observe,
+    )
+}
+
+fn start_with_pause(
+    project: &Path,
+    task: TaskRecord,
+    models: Models,
+    replies: Vec<Reply>,
+    restart_pause: Duration,
+    observe: &mut dyn FnMut(&str),
+) -> (Result<Summary>, Vec<Value>) {
     let server = Server::start(replies);
     let host = AiHost::new(&server.url, "segredo", None, Duration::from_secs(10))
         .unwrap()
         .with_retry_unit(Duration::from_millis(1));
     let mut policies = Policies::load(project).unwrap();
-    policies.restart_pause = Duration::from_millis(1);
+    policies.restart_pause = restart_pause;
     let database = database_path(project);
     let result = Flow {
         repo: Repository::open(&database).unwrap(),
@@ -643,6 +661,184 @@ fn the_restart_budget_survives_a_user_answer() {
     assert_eq!(summary.task.status, TaskState::Incomplete);
     assert_eq!(summary.task.error.as_deref(), Some("ai_host_unavailable"));
     assert_eq!(summary.task.analysis.unwrap()["ai_host_restarts"], 3);
+}
+
+fn repairs(project: &Path, id: &str) -> Vec<orchestrator_runtime::repository::StoredEvent> {
+    Repository::open(&database_path(project))
+        .unwrap()
+        .list_events(id)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "agent_repair")
+        .collect()
+}
+
+#[test]
+fn the_restart_budget_survives_an_interruption() {
+    use orchestrator_runtime::checkpoint;
+    use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+
+    let dir = project();
+    let path = dir.path();
+    let request = task(path, "Implemente o valor em valor.txt");
+    let id = request.id.clone();
+    let mut replies = vec![text("plano")];
+    replies.extend((0..4).map(|_| error(504)));
+    let interrupted = catch_unwind(AssertUnwindSafe(|| {
+        start(path, request, models(), replies, &mut |line| {
+            if line.contains("recomeço 2/3") {
+                panic_any("queda simulada");
+            }
+        })
+    }))
+    .unwrap_err();
+    assert_eq!(interrupted.downcast_ref::<&str>(), Some(&"queda simulada"));
+
+    let database = database_path(path);
+    // A queda deixa o arquivo de trava. O desenrolar do pânico o remove.
+    fs::write(
+        database.with_file_name("runs").join(format!("{id}.lock")),
+        [],
+    )
+    .unwrap();
+    let repo = Repository::open(&database).unwrap();
+    let request = checkpoint::interrupted(&repo, path, &id).unwrap();
+    assert_eq!(request.analysis.as_ref().unwrap()["ai_host_restarts"], 2);
+    let (result, bodies) = start(
+        path,
+        request,
+        models(),
+        (0..4).map(|_| error(504)).collect(),
+        &mut |_| {},
+    );
+    let summary = result.unwrap();
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    assert_eq!(summary.task.error.as_deref(), Some("ai_host_unavailable"));
+    assert_eq!(summary.task.analysis.unwrap()["ai_host_restarts"], 3);
+    assert!(bodies.iter().all(|body| body["model"] == "codex/default"));
+    let events = repairs(path, &id);
+    assert_eq!(events.len(), 3);
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event.data["restart"], index + 1);
+    }
+}
+
+#[test]
+fn rate_limits_and_gateway_errors_restart_the_executor() {
+    for (status, attempts) in [(429, 6), (502, 4), (503, 6)] {
+        let dir = project();
+        let mut replies = vec![
+            text("plano"),
+            calls(&[("read_file", json!({"path": "README.md"}))]),
+        ];
+        replies.extend((0..attempts).map(|_| error(status)));
+        replies.extend([write("valor.txt", "1"), done(), verdict(true, &[])]);
+        let (summary, bodies) = run(dir.path(), replies);
+        assert_eq!(summary.task.status, TaskState::Completed, "HTTP {status}");
+        assert_eq!(summary.task.iteration, 1);
+        assert_eq!(bodies[2]["input"].as_array().unwrap().len(), 3);
+        assert_eq!(bodies[2 + attempts]["input"].as_array().unwrap().len(), 1);
+        let events = repairs(dir.path(), &summary.task.id);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].role.as_deref(), Some("executor"));
+        assert_eq!(events[0].data["error"], format!("HTTP {status}"));
+    }
+}
+
+#[test]
+fn the_validator_can_approve_after_a_restart_without_repeating_tests() {
+    let dir = project();
+    node_suite(dir.path(), "console.log('suite ran');");
+    let (summary, bodies) = run(
+        dir.path(),
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            error(504),
+            error(504),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(summary.task.iteration, 1);
+    assert!(summary.validation.unwrap().approved);
+    assert_eq!(count(dir.path(), "test_runs"), 2);
+    assert_eq!(count(dir.path(), "validation_rounds"), 1);
+    assert_eq!(bodies[5]["input"].as_array().unwrap().len(), 1);
+    let events = repairs(dir.path(), &summary.task.id);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].role.as_deref(), Some("validator"));
+}
+
+#[test]
+fn cancellation_stops_the_restart_wait() {
+    let dir = project();
+    let path = dir.path();
+    let request = task(path, "Implemente o valor em valor.txt");
+    let id = request.id.clone();
+    let database = database_path(path);
+    let mut started = None;
+    let (result, bodies) = std::thread::scope(|scope| {
+        start_with_pause(
+            path,
+            request,
+            models(),
+            vec![text("plano"), error(504), error(504)],
+            Duration::from_secs(30),
+            &mut |line| {
+                if line.contains("recomeço 1/3") {
+                    started = Some(std::time::Instant::now());
+                    scope.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(300));
+                        Repository::open(&database)
+                            .unwrap()
+                            .cancel(&id, "desisti na espera")
+                            .unwrap();
+                    });
+                }
+            },
+        )
+    });
+    let summary = result.unwrap();
+    assert_eq!(summary.task.status, TaskState::Cancelled);
+    assert_eq!(summary.task.error.as_deref(), Some("desisti na espera"));
+    assert!(started.unwrap().elapsed() < Duration::from_secs(10));
+    assert_eq!(bodies.len(), 3);
+}
+
+#[test]
+fn the_task_deadline_stops_the_restart_wait() {
+    let dir = project();
+    let path = dir.path();
+    let mut request = task(path, "Implemente o valor em valor.txt");
+    request.constraints.maximum_duration_seconds = 128;
+    let (result, bodies) = start_with_pause(
+        path,
+        request,
+        models(),
+        vec![text("plano"), error(504), error(504)],
+        Duration::from_secs(3),
+        &mut |line| {
+            if line.contains("recomeço 1/3") {
+                std::thread::sleep(Duration::from_secs(6));
+            }
+        },
+    );
+    let summary = result.unwrap();
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    assert_eq!(
+        summary.task.error.as_deref(),
+        Some("maximum_duration_seconds")
+    );
+    assert!(
+        summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Sem prazo"))
+    );
+    assert_eq!(repairs(path, &summary.task.id).len(), 1);
+    assert_eq!(bodies.len(), 3);
 }
 
 #[test]

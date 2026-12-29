@@ -123,8 +123,12 @@ os arquivos alterados aparecem no resultado. Cada recomeço aparece em
 
 `run` sai com 0 só quando a tarefa foi concluída, com 3 quando espera uma resposta
 (use `resume`) e com 130 em Ctrl+C, que cancela a tarefa. Um projeto executa uma tarefa
-por vez: enquanto não há fila, a segunda é recusada. `cancel` libera o projeto, e uma
-tarefa sem sinal de vida há 15 minutos é encerrada pela próxima.
+por vez. Uma tarefa viva ou à espera de resposta mantém o projeto ocupado. Se a
+tarefa foi interrompida e pode continuar, a próxima é recusada imediatamente e
+a mensagem indica como usar `resume` ou `cancel`. Após 15 minutos sem sinal, a
+próxima encerra uma tarefa sem trava (como as do Python) ou com trava solta e sem
+retomada possível, e limpa os arquivos dela em `.orchestrator/data/runs`. Enquanto
+o processo mantiver a trava, o prazo de 15 minutos não libera o projeto.
 
 ## Diferenças intencionais em relação ao Python
 

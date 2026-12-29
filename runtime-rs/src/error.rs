@@ -38,6 +38,12 @@ pub enum Error {
         status: TaskState,
         hint: &'static str,
     },
+    #[error(
+        "A tarefa {id} foi interrompida em {status} e ainda ocupa este projeto. \
+         Retome com `resume {id}` ou desista com `cancel {id}`. \
+         No MCP, use `orchestrator_resume` ou `orchestrator_cancel`."
+    )]
+    WorkspaceInterrupted { id: String, status: TaskState },
     #[error("A tarefa não iniciou em segundo plano: {0}")]
     Background(String),
     #[error("Cancelamento pedido.")]

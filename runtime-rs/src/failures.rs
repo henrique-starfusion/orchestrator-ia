@@ -27,7 +27,7 @@ pub(crate) fn digest(stdout: &str, stderr: &str) -> String {
             let line = re!(r"\b\d+(?:\.\d+)?\s*(?:ns|µs|ms|s|sec|secs|seconds|m|min)\b").replace_all(&line, "<duration>");
             let line = re!(r"^((?:# |ℹ )?duration_ms:?) [\d.]+$").replace_all(&line, "${1} <duration>");
             let line = re!(r"^(Time:.*), estimated <duration>$").replace_all(&line, "${1}");
-            let line = re!(r"^((?:PASS |FAIL |[✓✕] ).*) \(<duration>\)$").replace_all(&line, "${1}");
+            let line = re!(r"^((?:PASS |FAIL |[✓✕√×] ).*) \(<duration>\)$").replace_all(&line, "${1}");
             let line = re!(r"(Makefile:)\d+:").replace_all(&line, "${1}<line>:");
             let line = re!(r"(target[/\\][^\s]+[/\\]deps[/\\][^\s]+)-[0-9a-f]{8,}\b").replace_all(&line, "${1}-<hash>");
             re!(r"\b0x[0-9a-fA-F]+\b").replace_all(&line, "<address>").into_owned()
@@ -764,6 +764,18 @@ mod tests {
                 ["a.test.cjs :: other :: same"]
             );
         }
+    }
+
+    #[test]
+    fn jest_status_markers_ignore_optional_durations() {
+        for marker in ['✓', '✕', '√', '×'] {
+            assert_eq!(
+                digest(&format!("{marker} alpha (12 ms)"), ""),
+                digest(&format!("{marker} alpha"), ""),
+                "{marker}"
+            );
+        }
+        assert_ne!(digest("√ alpha", ""), digest("× alpha", ""));
     }
 
     #[test]

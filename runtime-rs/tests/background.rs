@@ -370,6 +370,28 @@ fn an_interrupted_task_continues_from_where_it_stopped() {
         query(dir.path(), "status", id)["interrupted"] == true
     });
 
+    let database = orchestrator_runtime::workspace::database_path(dir.path());
+    let runs = database.with_file_name("runs");
+    let refuse = |client: &mut Client| {
+        let (text, failed) = client.call("orchestrator_run", json!({"objective": "Outra tarefa"}));
+        assert!(failed, "{text}");
+        for expected in [id, "interrompida", "resume", "cancel"] {
+            assert!(text.contains(expected), "{text}");
+        }
+    };
+    refuse(&mut client);
+    rusqlite::Connection::open(database)
+        .unwrap()
+        .execute(
+            "UPDATE task_events SET timestamp = '2020-01-01T00:00:00+00:00' WHERE task_id = ?1",
+            [id],
+        )
+        .unwrap();
+    refuse(&mut client);
+    assert_eq!(query(dir.path(), "status", id)["interrupted"], true);
+    assert!(runs.join(format!("{id}.json")).is_file());
+    assert!(runs.join(format!("{id}.lock")).is_file());
+
     client.ok("orchestrator_resume", json!({"task_id": id}));
     let status = wait_for_the_end(dir.path(), id);
     let result = query(dir.path(), "result", id);

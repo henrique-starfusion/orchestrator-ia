@@ -122,6 +122,114 @@ fn old_signal() -> orchestrator_runtime::repository::Event {
     event
 }
 
+fn abandoned_task(
+    project: &std::path::Path,
+    repo: &mut Repository,
+    status: TaskState,
+    iteration: i64,
+) -> TaskRecord {
+    let mut task = TaskRecord::new("tarefa anterior", &project.to_string_lossy());
+    task.status = status;
+    task.iteration = iteration;
+    repo.create(&task).unwrap();
+    repo.add_event(&task.id, &old_signal()).unwrap();
+    task
+}
+
+#[test]
+fn an_interrupted_planner_keeps_the_project_without_a_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    let mut repo = Repository::open(&project.join("o.db")).unwrap();
+    let lost = abandoned_task(project, &mut repo, TaskState::Planning, 0);
+    let runs = orchestrator_runtime::workspace::database_path(project).with_file_name("runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::write(runs.join(format!("{}.lock", lost.id)), []).unwrap();
+    let next = TaskRecord::new("outra tarefa", &lost.project_path);
+    let error = repo.register(&next).unwrap_err().to_string();
+    for expected in [&lost.id, "interrompida", "resume", "cancel"] {
+        assert!(error.contains(expected), "{error}");
+    }
+    assert_eq!(repo.require(&lost.id).unwrap().status, TaskState::Planning);
+}
+
+#[test]
+fn a_live_owner_keeps_the_project_with_an_old_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    let mut repo = Repository::open(&project.join("o.db")).unwrap();
+    let running = abandoned_task(project, &mut repo, TaskState::Executing, 1);
+    let _owner = orchestrator_runtime::checkpoint::Owner::claim(project, &running.id).unwrap();
+    let mut next = TaskRecord::new("outra tarefa", &running.project_path);
+    assert!(
+        matches!(repo.admit(&mut next, note()), Err(Error::WorkspaceBusy { id, .. }) if id == running.id)
+    );
+    assert_eq!(
+        repo.require(&running.id).unwrap().status,
+        TaskState::Executing
+    );
+}
+
+#[test]
+fn stale_tasks_without_a_way_to_resume_leave_no_run_files() {
+    for lock_left_behind in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let mut repo = Repository::open(&project.join("o.db")).unwrap();
+        let lost = abandoned_task(project, &mut repo, TaskState::Executing, 1);
+        let runs = orchestrator_runtime::workspace::database_path(project).with_file_name("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        let suffix = if lock_left_behind { "lock" } else { "json" };
+        std::fs::write(runs.join(format!("{}.{suffix}", lost.id)), []).unwrap();
+        std::fs::write(runs.join(format!("{}.json.tmp", lost.id)), []).unwrap();
+        let mut next = TaskRecord::new("outra tarefa", &lost.project_path);
+        if lock_left_behind {
+            repo.admit(&mut next, note()).unwrap();
+        } else {
+            repo.register(&next).unwrap();
+        }
+        assert_eq!(repo.require(&lost.id).unwrap().status, TaskState::Cancelled);
+        assert_eq!(std::fs::read_dir(&runs).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn an_interrupted_consolidating_task_can_be_discarded() {
+    use orchestrator_runtime::checkpoint::{self, Checkpoint};
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    let mut repo = Repository::open(&project.join("o.db")).unwrap();
+    let lost = abandoned_task(project, &mut repo, TaskState::Consolidating, 1);
+    Checkpoint::default().save(project, &lost.id).unwrap();
+    let runs = orchestrator_runtime::workspace::database_path(project).with_file_name("runs");
+    std::fs::write(runs.join(format!("{}.lock", lost.id)), []).unwrap();
+    let cancelled = checkpoint::cancel(&mut repo, project, &lost.id, "desisti").unwrap();
+    assert_eq!(cancelled.status, TaskState::Failed);
+    assert_eq!(cancelled.error.as_deref(), Some("desisti"));
+    assert_eq!(std::fs::read_dir(runs).unwrap().count(), 0);
+    repo.register(&TaskRecord::new("outra tarefa", &lost.project_path))
+        .unwrap();
+}
+
+#[test]
+fn refused_admission_keeps_files_for_tasks_rolled_back_with_the_transaction() {
+    use orchestrator_runtime::checkpoint::Checkpoint;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    let mut repo = Repository::open(&project.join("o.db")).unwrap();
+    let lost = abandoned_task(project, &mut repo, TaskState::Executing, 1);
+    Checkpoint::default().save(project, &lost.id).unwrap();
+    let waiting = abandoned_task(project, &mut repo, TaskState::WaitingForUser, 0);
+    let next = TaskRecord::new("outra tarefa", &lost.project_path);
+    assert!(
+        matches!(repo.register(&next), Err(Error::WorkspaceBusy { id, .. }) if id == waiting.id)
+    );
+    assert_eq!(repo.require(&lost.id).unwrap().status, TaskState::Executing);
+    assert!(Checkpoint::load(project, &lost.id).unwrap().is_some());
+}
+
 #[test]
 fn admit_can_resume_a_task_with_a_dead_owner() {
     let dir = tempfile::tempdir().unwrap();

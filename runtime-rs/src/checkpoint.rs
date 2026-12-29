@@ -61,6 +61,7 @@ impl Checkpoint {
 
     pub fn remove(project: &Path, id: &str) {
         let _ = fs::remove_file(file(project, id, "json"));
+        let _ = fs::remove_file(file(project, id, "json.tmp"));
     }
 }
 
@@ -102,16 +103,46 @@ impl Drop for Owner {
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) enum LockState {
+    Absent,
+    Held,
+    Released,
+}
+
+pub(crate) fn lock_state(project: &Path, id: &str) -> LockState {
+    let Ok(lock) = File::open(file(project, id, "lock")) else {
+        return LockState::Absent;
+    };
+    match lock.try_lock_shared() {
+        Ok(()) => LockState::Released,
+        Err(TryLockError::WouldBlock) => LockState::Held,
+        Err(TryLockError::Error(_)) => LockState::Absent,
+    }
+}
+
+pub(crate) fn can_recover(project: &Path, id: &str, iteration: i64) -> bool {
+    match Checkpoint::load(project, id) {
+        Ok(Some(_)) => true,
+        Ok(None) => iteration == 0,
+        Err(_) => false,
+    }
+}
+
 /// Começou, não terminou e ninguém a executa. Só vale para tarefa com trava: as do Python e
 /// as de versões anteriores não têm uma.
 pub fn is_interrupted(project: &Path, task: &TaskRecord) -> bool {
-    if !task.status.is_active() || task.status == TaskState::WaitingForUser {
-        return false;
+    task.status.is_active()
+        && task.status != TaskState::WaitingForUser
+        && lock_state(project, &task.id) == LockState::Released
+}
+
+/// Limpa uma tarefa depois de confirmar seu encerramento no banco.
+pub(crate) fn discard(project: &Path, id: &str) {
+    Checkpoint::remove(project, id);
+    if file(project, id, "lock").exists() {
+        drop(Owner::claim(project, id));
     }
-    let Ok(lock) = File::open(file(project, &task.id, "lock")) else {
-        return false;
-    };
-    lock.try_lock_shared().is_ok()
 }
 
 /// Uma tarefa interrompida, pronta para `Flow::run` continuar.
@@ -128,11 +159,11 @@ pub fn interrupted(repo: &Repository, project: &Path, id: &str) -> Result<TaskRe
 
 /// Cancela e apaga o que ficou no disco. Um dono vivo apaga o dele ao parar.
 pub fn cancel(repo: &mut Repository, project: &Path, id: &str, reason: &str) -> Result<TaskRecord> {
-    let dead = is_interrupted(project, &repo.require(id)?);
-    let task = repo.cancel(id, reason)?;
-    if dead {
-        drop(Owner::claim(project, id)?);
-        Checkpoint::remove(project, id);
+    if !is_interrupted(project, &repo.require(id)?) {
+        return repo.cancel(id, reason);
     }
+    let _owner = Owner::claim(project, id)?;
+    let task = repo.end_abandoned(id, reason)?;
+    Checkpoint::remove(project, id);
     Ok(task)
 }
