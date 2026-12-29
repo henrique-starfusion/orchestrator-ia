@@ -20,7 +20,6 @@ fn project() -> TempDir {
     dir
 }
 
-/// O primeiro pedido é recusado por lotação: a tarefa dura pelo menos os 2 s da nova tentativa.
 fn replies() -> Vec<Reply> {
     let done = json!({
         "status": "done", "summary": "gravei", "remaining": [], "question": "", "options": [],
@@ -30,10 +29,6 @@ fn replies() -> Vec<Reply> {
         "summary": "conferi",
     });
     vec![
-        (
-            429,
-            json!({"error": {"code": "cheio", "message": "espere"}}),
-        ),
         text("1. gravar"),
         calls(&[(
             "write_file",
@@ -186,7 +181,8 @@ fn kill_worker(project: &Path, id: &str) {
         kill.args(["-9", &pid]);
         kill
     };
-    assert!(kill.output().unwrap().status.success());
+    let output = kill.output().unwrap();
+    assert!(output.status.success(), "{pid}: {output:?}");
 }
 
 fn wait_for(what: &str, ready: impl Fn() -> bool) {
@@ -200,7 +196,7 @@ fn wait_for(what: &str, ready: impl Fn() -> bool) {
 #[test]
 fn a_task_outlives_the_mcp_server_that_started_it() {
     let dir = project();
-    let host = Server::start(replies());
+    let host = Server::holding(replies(), 0);
     let mut client = Client::open(command(dir.path(), &host.url));
     let task = client.ok(
         "orchestrator_run",
@@ -214,6 +210,7 @@ fn a_task_outlives_the_mcp_server_that_started_it() {
     let (text, failed) = client.call("orchestrator_run", json!({"objective": "Outra coisa"}));
     assert!(failed && text.contains(id), "{text}");
     client.kill_tree();
+    host.release();
     assert_delivered(dir.path(), id);
     host.finish();
 }
@@ -221,7 +218,7 @@ fn a_task_outlives_the_mcp_server_that_started_it() {
 #[test]
 fn the_background_command_returns_while_the_task_runs() {
     let dir = project();
-    let host = Server::start(replies());
+    let host = Server::holding(replies(), 0);
     // `output` só volta quando ninguém mais segura a saída do comando.
     let output = command(dir.path(), &host.url)
         .args([
@@ -235,6 +232,7 @@ fn the_background_command_returns_while_the_task_runs() {
         .unwrap();
     let status = json_of(&output);
     assert_eq!(status["terminal"], false, "{status}");
+    host.release();
     assert_delivered(dir.path(), status["task_id"].as_str().unwrap());
     host.finish();
 }
@@ -271,14 +269,14 @@ fn a_question_is_answered_over_mcp() {
     assert_delivered(dir.path(), id);
     let bodies = host.finish();
     // Continua com o modelo pedido no começo.
-    assert_eq!(bodies[3]["model"], "claude/opus");
-    assert!(bodies[3]["input"].to_string().contains("txt"));
+    assert_eq!(bodies[2]["model"], "claude/opus");
+    assert!(bodies[2]["input"].to_string().contains("txt"));
 }
 
 #[test]
 fn a_task_can_be_cancelled_over_mcp() {
     let dir = project();
-    let host = Server::start(vec![replies().remove(0)]);
+    let host = Server::holding(replies(), 0);
     let mut client = Client::open(command(dir.path(), &host.url));
     let task = client.ok("orchestrator_run", json!({"objective": "Grave o valor"}));
     let id = task["task_id"].as_str().unwrap();
@@ -353,10 +351,10 @@ fn an_interrupted_task_continues_from_where_it_stopped() {
         json!({"path": "parte.txt", "content": "feito antes da queda"}),
     )]);
     let mut script = vec![text("1. gravar parte.txt 2. gravar valor.txt"), part];
-    // A recusa por lotação segura o executor por 2 s, tempo de derrubá-lo.
-    script.push(replies().remove(0));
-    script.extend(replies().drain(2..));
-    let host = Server::start(script);
+    // O executor é derrubado à espera desta resposta, que se perde com ele.
+    script.push(text("perdida"));
+    script.extend(replies().drain(1..));
+    let host = Server::holding(script, 2);
     let mut client = Client::open(command(dir.path(), &host.url));
     let run = json!({"objective": "Grave os dois arquivos"});
     let task = client.ok("orchestrator_run", run);
@@ -364,11 +362,10 @@ fn an_interrupted_task_continues_from_where_it_stopped() {
     let (text, failed) = client.call("orchestrator_resume", json!({"task_id": id}));
     assert!(failed && text.contains("não foi interrompida"), "{text}");
 
-    wait_for("parte.txt", || {
-        let logs = query(dir.path(), "logs", id).to_string();
-        logs.contains("agent_progress") && dir.path().join("parte.txt").exists()
-    });
+    wait_for("parte.txt", || host.is_holding());
+    assert!(dir.path().join("parte.txt").exists());
     kill_worker(dir.path(), id);
+    host.release();
     wait_for("interrompida", || {
         query(dir.path(), "status", id)["interrupted"] == true
     });
@@ -397,10 +394,11 @@ fn an_interrupted_task_continues_from_where_it_stopped() {
 #[test]
 fn an_interrupted_task_can_be_cancelled() {
     let dir = project();
-    let host = Server::start(vec![replies().remove(0)]);
+    let host = Server::holding(replies(), 0);
     let mut client = Client::open(command(dir.path(), &host.url));
     let task = client.ok("orchestrator_run", json!({"objective": "Grave o valor"}));
     let id = task["task_id"].as_str().unwrap();
+    wait_for("planejador", || host.is_holding());
     kill_worker(dir.path(), id);
     wait_for("interrompida", || {
         query(dir.path(), "status", id)["interrupted"] == true

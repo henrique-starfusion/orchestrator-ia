@@ -14,20 +14,39 @@ use std::{
 
 pub type Reply = (u16, Value);
 
+#[derive(Default)]
+struct Signals {
+    stop: AtomicBool,
+    /// Um pedido está parado, à espera de `release`.
+    holding: AtomicBool,
+    released: AtomicBool,
+}
+
 pub struct Server {
     pub url: String,
-    stop: Arc<AtomicBool>,
-    thread: JoinHandle<(Vec<Value>, usize)>,
+    signals: Arc<Signals>,
+    thread: Option<JoinHandle<(Vec<Value>, usize)>>,
 }
 
 impl Server {
     /// Responde na ordem.
     pub fn start(replies: Vec<Reply>) -> Self {
+        Self::launch(replies, None)
+    }
+
+    /// Segura a resposta de índice `held` até `release`: o teste age com a tarefa parada em um
+    /// ponto certo, qualquer que seja a velocidade da máquina.
+    #[allow(dead_code)] // nem todo arquivo de teste usa
+    pub fn holding(replies: Vec<Reply>, held: usize) -> Self {
+        Self::launch(replies, Some(held))
+    }
+
+    fn launch(replies: Vec<Reply>, held: Option<usize>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
+        let signals = Arc::new(Signals::default());
+        let seen = signals.clone();
         let thread = std::thread::spawn(move || {
             let mut replies = replies.into_iter();
             let mut bodies = vec![];
@@ -36,10 +55,21 @@ impl Server {
                     Ok((stream, _)) => {
                         let unexpected = json!({"error": {"code": "sem_roteiro", "message": ""}});
                         let reply = replies.next().unwrap_or((401, unexpected));
-                        bodies.push(answer(stream, reply));
+                        let (body, stream) = receive(stream);
+                        let hold = held == Some(bodies.len());
+                        bodies.push(body);
+                        if hold {
+                            seen.holding.store(true, Ordering::SeqCst);
+                            while !seen.released.load(Ordering::SeqCst) {
+                                sleep(Duration::from_millis(2));
+                            }
+                        }
+                        let sent = send(stream, reply);
+                        // Quem fez o pedido retido pode ter sido derrubado.
+                        assert!(hold || sent.is_ok(), "{sent:?}");
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        if stopped.load(Ordering::SeqCst) {
+                        if seen.stop.load(Ordering::SeqCst) {
                             return (bodies, replies.count());
                         }
                         sleep(Duration::from_millis(2));
@@ -48,19 +78,41 @@ impl Server {
                 }
             }
         });
-        Self { url, stop, thread }
+        Self {
+            url,
+            signals,
+            thread: Some(thread),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_holding(&self) -> bool {
+        self.signals.holding.load(Ordering::SeqCst)
+    }
+
+    #[allow(dead_code)]
+    pub fn release(&self) {
+        self.signals.released.store(true, Ordering::SeqCst);
     }
 
     /// Os corpos recebidos. Falha se sobrou resposta que ninguém pediu.
-    pub fn finish(self) -> Vec<Value> {
-        self.stop.store(true, Ordering::SeqCst);
-        let (bodies, left) = self.thread.join().unwrap();
+    pub fn finish(mut self) -> Vec<Value> {
+        self.signals.stop.store(true, Ordering::SeqCst);
+        let (bodies, left) = self.thread.take().unwrap().join().unwrap();
         assert_eq!(left, 0, "respostas não usadas");
         bodies
     }
 }
 
-fn answer(stream: TcpStream, (status, reply): Reply) -> Value {
+/// Mesmo com o teste falhando, ninguém fica à espera de uma resposta retida.
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.signals.released.store(true, Ordering::SeqCst);
+        self.signals.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn receive(stream: TcpStream) -> (Value, TcpStream) {
     stream.set_nonblocking(false).unwrap();
     let mut reader = BufReader::new(stream);
     let (mut length, mut authorized) = (0, false);
@@ -83,14 +135,17 @@ fn answer(stream: TcpStream, (status, reply): Reply) -> Value {
     assert!(authorized);
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
+    let body = serde_json::from_slice(&body).unwrap_or_default();
+    (body, reader.into_inner())
+}
+
+fn send(mut stream: TcpStream, (status, reply): Reply) -> std::io::Result<()> {
     let reply = reply.to_string();
     write!(
-        reader.get_mut(),
+        stream,
         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
         reply.len()
     )
-    .unwrap();
-    serde_json::from_slice(&body).unwrap_or_default()
 }
 
 pub fn calls(list: &[(&str, Value)]) -> Reply {
