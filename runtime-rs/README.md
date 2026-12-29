@@ -156,6 +156,11 @@ não são mostrados; o relato fica em `task result`.
 5. **Corrigir**: suíte quebrada ou reprovação volta ao executor e repete 3 e 4, até
    aprovar ou chegar ao limite de voltas.
 
+Quem escreve e para no meio continua na mesma volta, enquanto altera arquivos e sobra prazo
+para testar e validar. Suíte por rodar não é trabalho pendente: vai em `unverified` no relato
+e segue para os testes. Uma suíte cortada pelo prazo reprova a volta, mas não é entregue ao
+corretor como defeito.
+
 O histórico enviado ao modelo tem um orçamento de 384 KiB de JSON. Ao
 ultrapassá-lo, o runtime reduz os resultados mais antigos em bloco, com alvo
 de 192 KiB, para reutilizar o prefixo nas rodadas seguintes. As notas identificam
