@@ -67,7 +67,10 @@ function expectedIndex(entries) {
 function compareOrWrite(filePath, content, drift) {
   if (checkOnly) {
     const actual = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : null;
-    if (actual !== content) drift.push(path.relative(packageRoot, filePath));
+    // Git no Windows com core.autocrlf=true grava os arquivos em CRLF.
+    if (actual?.replaceAll('\r\n', '\n') !== content) {
+      drift.push(path.relative(packageRoot, filePath));
+    }
     return;
   }
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
