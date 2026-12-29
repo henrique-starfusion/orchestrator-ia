@@ -10,6 +10,7 @@ pub mod background;
 pub mod checkpoint;
 pub mod documentation;
 pub mod error;
+mod failures;
 pub mod flow;
 pub mod git_workspace;
 pub mod integrity;

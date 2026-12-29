@@ -2,7 +2,7 @@
 //! (`testing/discovery.py`). Quem decide se passou é o código de saída, não o modelo.
 
 use crate::{
-    Result, ai_host,
+    Result, ai_host, failures,
     json::{self, Name},
     process,
 };
@@ -17,8 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SUITE_TIMEOUT: Duration = Duration::from_secs(600);
-const KEEP_OUTPUT: u64 = 8000;
+const KEEP_OUTPUT: usize = 8000;
+const COMPARE_OUTPUT: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Suite {
@@ -44,12 +44,22 @@ pub struct TestRun {
     /// `introduced` é falha desta tarefa; `preexisting` já falhava antes dela.
     #[serde(deserialize_with = "json::optional_name")]
     pub failure_kind: Option<Name>,
+    #[serde(default)]
+    pub failures: Option<Vec<String>>,
+    #[serde(default)]
+    pub new_failures: Vec<String>,
+    #[serde(default)]
+    pub output_digest: Option<String>,
+    #[serde(default)]
+    pub note: String,
 }
 
 impl TestRun {
     /// Falha que conta contra a tarefa. Suíte já quebrada e ferramenta ausente não contam.
     pub fn is_blocking(&self) -> bool {
-        !matches!(self.status, "passed" | "skipped") && self.failure_kind != Some("preexisting")
+        self.status == "timeout"
+            || (!matches!(self.status, "passed" | "skipped")
+                && self.failure_kind != Some("preexisting"))
     }
 
     fn skipped(suite: &Suite, kind: &'static str, reason: String) -> Self {
@@ -63,6 +73,10 @@ impl TestRun {
             discovery_source: suite.source.clone(),
             dir: suite.dir.clone(),
             failure_kind: Some(kind),
+            failures: None,
+            new_failures: Vec::new(),
+            output_digest: None,
+            note: String::new(),
         }
     }
 
@@ -298,40 +312,115 @@ fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
-/// Roda as suítes em ordem. `finished` recebe cada resultado e pode interromper.
-/// `baseline` é o resultado de antes de a tarefa tocar o projeto.
+#[derive(Clone, Copy)]
+pub enum Progress<'a> {
+    Started(&'a Suite),
+    Finished(&'a TestRun),
+}
+
+/// Roda as suítes em ordem e compara cada resultado com a execução de base.
 pub fn run(
     project: &Path,
     suites: &[Suite],
     baseline: &[TestRun],
-    left: Duration,
+    deadline: Instant,
+    suite_limit: Duration,
     stop: &AtomicBool,
-    finished: &mut dyn FnMut(&TestRun) -> Result<()>,
+    observe: &mut dyn FnMut(Progress<'_>) -> Result<()>,
 ) -> Result<Vec<TestRun>> {
-    let deadline = Instant::now() + left;
     let mut runs = vec![];
     for suite in suites {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let limit = SUITE_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-        let mut run = run_suite(project, suite, limit, stop);
-        let known = |old: &TestRun| {
-            old.command == run.command
-                && old.discovery_source == run.discovery_source
-                && old.exit_code == run.exit_code
-                && old.is_blocking()
-        };
-        if run.is_blocking() && baseline.iter().any(known) {
-            run.failure_kind = Some("preexisting");
+        let mut suite = suite.clone();
+        let tool = suite.command[0].as_str();
+        let package = (tool == "npm").then(|| package_json(&project.join(&suite.dir)));
+        if tool == "cargo" && suite.command.get(1).is_some_and(|arg| arg == "test") {
+            suite.command.push("--no-fail-fast".into());
+        } else if package.as_ref().is_some_and(watches) {
+            suite.command.extend(["--".into(), "--watch=false".into()]);
         }
-        finished(&run)?;
+        observe(Progress::Started(&suite))?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let limit = suite_limit.min(remaining);
+        let mut run = run_suite(project, &suite, package.as_ref(), limit, stop);
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if run.status == "timeout" {
+            run.failure_kind = Some("not_finished");
+            let reason = if remaining < suite_limit {
+                " (prazo restante da tarefa)"
+            } else {
+                ""
+            };
+            run.note = format!(
+                "Suíte não concluída após {:.2} s. Limite aplicado de {:.2} s{reason}. Ajuste: agent_timeout_by_role.tester em policies.json.",
+                run.duration_s,
+                limit.as_secs_f64(),
+            );
+        } else {
+            classify(&mut run, baseline);
+        }
+        observe(Progress::Finished(&run))?;
         runs.push(run);
     }
     Ok(runs)
 }
 
-fn run_suite(project: &Path, suite: &Suite, limit: Duration, stop: &AtomicBool) -> TestRun {
+fn classify(run: &mut TestRun, baseline: &[TestRun]) {
+    if run.status != "failed" || run.failure_kind != Some("introduced") {
+        return;
+    }
+    let Some(old) = baseline.iter().find(|old| {
+        let old_command = old
+            .command
+            .strip_suffix(" --no-fail-fast")
+            .unwrap_or(&old.command);
+        let command = run
+            .command
+            .strip_suffix(" --no-fail-fast")
+            .unwrap_or(&run.command);
+        old_command == command && old.dir == run.dir && old.discovery_source == run.discovery_source
+    }) else {
+        return;
+    };
+    if old.status == "passed" {
+        return;
+    }
+    if old.status == "failed" {
+        if let (Some(before), Some(after)) = (&old.failures, &run.failures) {
+            run.new_failures = failures::difference(before, after);
+            if run.new_failures.is_empty() {
+                run.failure_kind = Some("preexisting");
+            }
+            return;
+        }
+        if old.exit_code == run.exit_code
+            && run.output_digest.is_some()
+            && run.output_digest == old.output_digest
+        {
+            run.failure_kind = Some("preexisting");
+            run.note = "Não foi possível identificar os testes individuais. A saída normalizada coincide com a execução de base.".into();
+            return;
+        }
+    }
+    run.failure_kind = Some("not_compared");
+    run.note = if old.status == "timeout" {
+        "Não foi possível comparar as falhas porque a suíte de base excedeu o prazo."
+    } else {
+        "Não foi possível comparar as falhas com a execução de base. Não há uma lista confiável de testes nem saídas equivalentes."
+    }.into();
+}
+
+fn run_suite(
+    project: &Path,
+    suite: &Suite,
+    package: Option<&Value>,
+    limit: Duration,
+    stop: &AtomicBool,
+) -> TestRun {
     let dir = project.join(&suite.dir);
     let tool = &suite.command[0];
     // Falta de ferramenta ou de dependência é ambiente, não mérito (bug-050, bug-063).
@@ -339,29 +428,42 @@ fn run_suite(project: &Path, suite: &Suite, limit: Duration, stop: &AtomicBool) 
         let reason = format!("{tool} não está no PATH; teste não executado");
         return TestRun::skipped(suite, "tool_missing", reason);
     };
-    let package = (tool == "npm").then(|| package_json(&dir));
     // Um package.json sem dependências nunca terá node_modules, e roda assim mesmo.
     let needs_install = |p: &Value| {
         ["dependencies", "devDependencies"]
             .iter()
             .any(|key| p[*key].as_object().is_some_and(|d| !d.is_empty()))
     };
-    if package.as_ref().is_some_and(needs_install) && !dir.join("node_modules").is_dir() {
+    if package.is_some_and(needs_install) && !dir.join("node_modules").is_dir() {
         let reason = "node_modules ausente; rode `npm install`. Teste não executado".into();
         return TestRun::skipped(suite, "deps_missing", reason);
     }
-    let mut args = suite.command.clone();
-    if package.as_ref().is_some_and(watches) {
-        args.extend(["--".into(), "--watch=false".into()]);
-    }
+    let args = &suite.command;
     let mut command = Command::new(program);
+    if tool == "dotnet" {
+        command.env("DOTNET_CLI_UI_LANGUAGE", "en");
+    }
     command
         .args(&args[1..])
         .current_dir(&dir)
         .env("PYTHONPATH", &dir);
     ai_host::hide_credentials(&mut command);
     let started = Instant::now();
-    let result = process::run_until(&mut command, limit, Some(KEEP_OUTPUT), stop);
+    let result = if limit.is_zero() {
+        Ok(process::Output {
+            code: None,
+            timed_out: true,
+            stdout: vec![],
+            stderr: vec![],
+        })
+    } else {
+        process::run_until(
+            &mut command,
+            limit.saturating_sub(started.elapsed()),
+            Some(COMPARE_OUTPUT + 1),
+            stop,
+        )
+    };
     let mut run = TestRun {
         command: args.join(" "),
         exit_code: None,
@@ -372,6 +474,10 @@ fn run_suite(project: &Path, suite: &Suite, limit: Duration, stop: &AtomicBool) 
         discovery_source: suite.source.clone(),
         dir: suite.dir.clone(),
         failure_kind: Some("introduced"),
+        failures: None,
+        new_failures: Vec::new(),
+        output_digest: None,
+        note: String::new(),
     };
     match result {
         Err(error) => {
@@ -380,8 +486,18 @@ fn run_suite(project: &Path, suite: &Suite, limit: Duration, stop: &AtomicBool) 
         }
         Ok(output) => {
             run.exit_code = output.code;
-            run.stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-            run.stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            let tail = |bytes: &[u8]| {
+                let start = bytes.len().saturating_sub(KEEP_OUTPUT);
+                let text = String::from_utf8_lossy(&bytes[start..]);
+                // Caracteres de substituição de UTF-8 também contam no limite persistido.
+                let mut start = text.len().saturating_sub(KEEP_OUTPUT);
+                while !text.is_char_boundary(start) {
+                    start += 1;
+                }
+                text[start..].to_owned()
+            };
+            run.stdout = tail(&output.stdout);
+            run.stderr = tail(&output.stderr);
             if output.success() {
                 run.status = "passed";
                 run.failure_kind = None;
@@ -391,6 +507,17 @@ fn run_suite(project: &Path, suite: &Suite, limit: Duration, stop: &AtomicBool) 
                 // O pytest sai com 5 quando não há teste algum para rodar (bug-100).
                 run.status = "skipped";
                 run.failure_kind = Some("no_tests_collected");
+            } else if output.stdout.len() as u64 <= COMPARE_OUTPUT
+                && output.stderr.len() as u64 <= COMPARE_OUTPUT
+                && let (Ok(stdout), Ok(stderr)) = (
+                    std::str::from_utf8(&output.stdout),
+                    std::str::from_utf8(&output.stderr),
+                )
+            {
+                let stdout = failures::clean(stdout);
+                let stderr = failures::clean(stderr);
+                run.failures = failures::parse(args, &stdout, &stderr);
+                run.output_digest = Some(failures::digest(&stdout, &stderr));
             }
         }
     }

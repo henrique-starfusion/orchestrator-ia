@@ -460,6 +460,12 @@ impl Repository {
                      AND type IN ('agent_started', 'agent_completed') ORDER BY sequence DESC LIMIT 1) \
                  UNION ALL \
                  SELECT event_id FROM (SELECT event_id FROM task_events WHERE task_id = ?1 \
+                     AND type IN ('test_started', 'test_completed') ORDER BY sequence DESC LIMIT 1) \
+                 UNION ALL \
+                 SELECT event_id FROM (SELECT event_id FROM task_events WHERE task_id = ?1 \
+                     AND type = 'state_changed' ORDER BY sequence DESC LIMIT 1) \
+                 UNION ALL \
+                 SELECT event_id FROM (SELECT event_id FROM task_events WHERE task_id = ?1 \
                      AND type <> 'loop_progress' ORDER BY sequence DESC LIMIT 12) \
              ) ORDER BY sequence",
             [task_id],

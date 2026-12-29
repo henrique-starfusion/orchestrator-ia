@@ -27,12 +27,27 @@ fn summary(event: &StoredEvent) -> String {
             if data["ok"] == false { " (erro)" } else { "" }
         ),
         "agent_started" => format!("usando {}", field("model").unwrap_or_default()),
+        "test_started" if field("command").is_some() => suite_summary(data),
         kind => ["summary", "error", "reason", "status"]
             .iter()
             .find_map(|name| field(name))
             .unwrap_or(kind)
             .to_owned(),
     }
+}
+
+fn suite_summary(data: &Value) -> String {
+    let command = data["command"].as_str().unwrap_or_default();
+    let dir = data["dir"]
+        .as_str()
+        .filter(|dir| !dir.is_empty())
+        .unwrap_or(".");
+    let phase = if data["phase"] == "baseline:" {
+        "antes da tarefa"
+    } else {
+        "depois da execução"
+    };
+    format!("Rodando `{command}` em {dir}, {phase}")
 }
 
 fn compact(event: &StoredEvent) -> Value {
@@ -63,6 +78,29 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
     let progress: Vec<_> = events.iter().filter(|e| is_progress(e)).collect();
     let progress = &progress[progress.len().saturating_sub(12)..];
     let interrupted = is_interrupted(project, &task);
+    let last_transition = events.iter().rfind(|e| e.kind == "state_changed");
+    let active_suite = events
+        .iter()
+        .rfind(|e| matches!(e.kind.as_str(), "test_started" | "test_completed"))
+        .filter(|e| {
+            e.kind == "test_started"
+                && e.data["command"]
+                    .as_str()
+                    .is_some_and(|command| !command.is_empty())
+                && last_transition.is_none_or(|transition| e.sequence > transition.sequence)
+                && !terminal
+                && !waiting
+                && !interrupted
+                && !task.cancel_requested
+        })
+        .and_then(|e| {
+            let started = DateTime::parse_from_rfc3339(&e.timestamp).ok()?;
+            let elapsed = Utc::now()
+                .signed_duration_since(started)
+                .num_seconds()
+                .max(0);
+            Some((e, elapsed))
+        });
     let analysis = task.analysis.unwrap_or_default();
 
     let message = match (terminal, waiting) {
@@ -76,7 +114,10 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
             Some(age) if age > 120 => format!(
                 "Sem sinal de vida há {age} s; o normal são 30 s. O processo pode ter caído."
             ),
-            _ => "Em andamento.".to_owned(),
+            _ => active_suite.map_or_else(
+                || "Em andamento.".to_owned(),
+                |(event, elapsed)| format!("{}, há {elapsed} s.", suite_summary(&event.data)),
+            ),
         },
     };
     let mut out = json!({
@@ -87,6 +128,12 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
         "models": Models::of(&task.constraints),
         "active_role": active.and_then(|e| e.role.as_deref()),
         "active_model": active.map(|e| &e.data["model"]),
+        "active_suite": active_suite.map(|(event, elapsed)| json!({
+            "command": event.data["command"],
+            "dir": event.data["dir"],
+            "before_task": event.data["phase"] == "baseline:",
+            "elapsed_seconds": elapsed,
+        })),
         "seconds_since_last_signal": signal_age,
         "progress": progress.iter().map(|e| compact(e)).collect::<Vec<_>>(),
         "last_score": task.last_score, "error": task.error,

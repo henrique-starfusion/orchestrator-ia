@@ -109,7 +109,24 @@ pub fn check(
     }
     for run in tests.iter().filter(|t| t.is_blocking()) {
         problems.push((
-            format!("Teste falhou: {} ({})", run.label(), run.status),
+            match run.failure_kind {
+                Some("not_compared") => format!("{}: {}", run.label(), run.note),
+                Some("not_finished") => format!(
+                    "Suíte não concluída: {} (agent_timeout_by_role.tester em policies.json)",
+                    run.label()
+                ),
+                Some("introduced") if !run.new_failures.is_empty() => {
+                    let names = run
+                        .new_failures
+                        .iter()
+                        .take(8)
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("Falhas novas em {}: {names}", run.label())
+                }
+                _ => format!("Teste falhou: {} ({})", run.label(), run.status),
+            },
             0.6,
         ));
     }

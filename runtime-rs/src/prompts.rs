@@ -241,6 +241,7 @@ pub struct Evidence<'a> {
     pub changed: &'a BTreeSet<String>,
     pub diff: &'a str,
     pub tests: &'a [TestRun],
+    pub baseline_tests: &'a [TestRun],
     pub issues: &'a [Issue],
     pub integrity: &'a [Finding],
 }
@@ -251,7 +252,7 @@ pub fn validator(task: &TaskRecord, e: &Evidence<'_>) -> String {
         let code = t
             .exit_code
             .map_or("sem código".into(), |c| format!("código {c}"));
-        format!("`{}`: {} ({code}{kind})", t.label(), t.status)
+        format!("`{}`: {} ({code}{kind}) {}", t.label(), t.status, t.note)
     });
     let mut text = format!(
         "Pedido:\n{}\n\nCritérios de aceite:\n{}\nTestes, rodados pelo orquestrador:\n{}\n",
@@ -263,6 +264,14 @@ pub fn validator(task: &TaskRecord, e: &Evidence<'_>) -> String {
             bullets(tests)
         },
     );
+    let unfinished = e.baseline_tests.iter().filter(|t| t.status == "timeout");
+    for suite in unfinished {
+        text.push_str(&format!(
+            "- Antes da tarefa, `{}`: {}\n",
+            suite.label(),
+            suite.note
+        ));
+    }
     text.push_str(&format!(
         "Arquivos alterados pela tarefa ({}):\n{}\n",
         e.changed.len(),

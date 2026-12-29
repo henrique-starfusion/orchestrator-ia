@@ -218,6 +218,185 @@ fn a_suite_that_already_failed_does_not_count_against_the_task() {
     assert_eq!(summary.tests[0].failure_kind, Some("preexisting"));
 }
 
+fn node_suite(dir: &Path, script: &str) {
+    fs::write(
+        dir.join("package.json"),
+        r#"{"scripts":{"test":"node suite.cjs"}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("suite.cjs"), script).unwrap();
+}
+
+#[test]
+fn a_new_failure_blocks_with_the_same_exit_code() {
+    let dir = project();
+    node_suite(
+        dir.path(),
+        "console.log(require('node:fs').readFileSync('falhas.txt', 'utf8')); process.exitCode = 1;",
+    );
+    fs::write(dir.path().join("falhas.txt"), "falha A").unwrap();
+    let mut request = task(dir.path(), "Atualize falhas.txt");
+    request.constraints.maximum_iterations = 1;
+    let (result, bodies) = start(
+        dir.path(),
+        request,
+        models(),
+        vec![
+            text("plano"),
+            write("falhas.txt", "falha A\nfalha B"),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    let summary = result.unwrap();
+    assert_eq!(summary.tests[0].exit_code, Some(1));
+    assert!(summary.tests[0].is_blocking(), "{:?}", summary.tests[0]);
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    assert!(prompt(&bodies[3]).contains("not_compared"));
+}
+
+#[test]
+fn named_failures_are_compared_before_output_is_truncated() {
+    let dir = project();
+    node_suite(
+        dir.path(),
+        "const fs = require('node:fs'); const names = fs.readFileSync('falhas.txt', 'utf8').trim().split('\\n'); console.log('TAP version 13'); names.forEach((name, index) => console.log('not ok ' + (index + 1) + ' - ' + name)); console.log('1..' + names.length); console.log('# fail ' + names.length); console.log('x'.repeat(10000)); process.exitCode = 1;",
+    );
+    fs::write(dir.path().join("falhas.txt"), "falha A").unwrap();
+    let mut request = task(dir.path(), "Atualize falhas.txt");
+    request.constraints.maximum_iterations = 1;
+    let (result, bodies) = start(
+        dir.path(),
+        request,
+        models(),
+        vec![
+            text("plano"),
+            write("falhas.txt", "falha A\nfalha B"),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    let summary = result.unwrap();
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    let suite = &summary.tests[0];
+    assert_eq!(suite.failure_kind, Some("introduced"));
+    assert_eq!(suite.new_failures, ["falha B"]);
+    assert!(suite.stdout.len() <= 8000 && !suite.stdout.contains("falha B"));
+    assert!(prompt(&bodies[3]).contains("Falhas novas em npm test: falha B"));
+}
+
+#[test]
+fn the_tester_deadline_applies_to_both_phases() {
+    let dir = project();
+    node_suite(
+        dir.path(),
+        "setTimeout(() => { process.exitCode = 1; }, 4000);",
+    );
+    let config = dir.path().join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("policies.json"),
+        r#"{"agent_timeout_by_role":{"tester":1}}"#,
+    )
+    .unwrap();
+    let mut request = task(dir.path(), "Atualize valor.txt");
+    request.constraints.maximum_iterations = 1;
+    let (result, bodies) = start(
+        dir.path(),
+        request,
+        models(),
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    let summary = result.unwrap();
+    let suite = &summary.tests[0];
+    assert_eq!(suite.status, "timeout");
+    assert_eq!(suite.failure_kind, Some("not_finished"));
+    assert!(suite.is_blocking());
+    let policy = "agent_timeout_by_role.tester";
+    assert!(
+        summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(policy))
+    );
+    assert!(prompt(&bodies[3]).contains(policy));
+}
+
+#[test]
+fn status_shows_the_running_suite_in_both_phases() {
+    let dir = project();
+    node_suite(
+        dir.path(),
+        "const fs = require('node:fs'); const release = fs.existsSync('valor.txt') ? 'after' : 'before'; const started = Date.now(); const poll = setInterval(() => { if (fs.existsSync(release)) clearInterval(poll); else if (Date.now() - started > 12000) process.exit(1); }, 25);",
+    );
+    let path = dir.path();
+    let request = task(path, "Atualize valor.txt");
+    let id = request.id.clone();
+    let database = database_path(path);
+    let repo = Repository::open(&database).unwrap();
+    let (before, after) = std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            start(
+                path,
+                request,
+                models(),
+                vec![
+                    text("plano"),
+                    write("valor.txt", "1"),
+                    done(),
+                    verdict(true, &[]),
+                ],
+                &mut |_| {},
+            )
+            .0
+            .unwrap()
+        });
+        let wait = |before_task: bool, release: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(6);
+            let found = loop {
+                if let Ok(status) = orchestrator_runtime::view::status(&repo, path, &id)
+                    && status["active_suite"]["before_task"] == before_task
+                    && status["active_role"].is_null()
+                {
+                    break status["active_suite"].clone();
+                }
+                if std::time::Instant::now() >= deadline {
+                    break Value::Null;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            fs::write(path.join(release), "").unwrap();
+            found
+        };
+        let before = wait(true, "before");
+        let after = wait(false, "after");
+        assert_eq!(worker.join().unwrap().task.status, TaskState::Completed);
+        (before, after)
+    });
+    for suite in [before, after] {
+        assert_eq!(suite["command"], "npm test");
+        assert_eq!(suite["dir"], "");
+        assert!(suite["elapsed_seconds"].is_u64());
+    }
+    let starts: Vec<_> = repo
+        .list_events(&id)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "test_started")
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0].data["phase"], "baseline:");
+    assert_eq!(starts[1].data["phase"], "");
+}
+
 /// Issue #30: o executor commita e a árvore fica limpa.
 #[test]
 fn committed_work_reaches_the_validator() {

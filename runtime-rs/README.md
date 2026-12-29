@@ -83,13 +83,21 @@ Uma tarefa que caiu aparece com `interrupted: true` em `task status`. `resume <i
 último veredito e os arquivos já alterados, e recomeça só a volta interrompida, com o prazo
 renovado. O que mudar no projeto entre a queda e a retomada conta como alteração da tarefa.
 
+Durante uma suíte, `task status` e `orchestrator_status` mostram em `active_suite` o
+comando, a pasta, se é uma execução de base e o tempo decorrido em segundos.
+
 ## O fluxo de `run`
 
 1. **Planejar**: um agente que só lê escreve o plano, entregue a quem desenvolve.
 2. **Desenvolver**: o executor altera os arquivos.
-3. **Testar**: rodam as suítes da raiz e as das subpastas que a tarefa tocou. Falha que
-   já existia antes da tarefa não conta contra ela; para saber disso, todas rodam uma vez
-   enquanto o planejador trabalha.
+3. **Testar**: rodam as suítes da raiz e as das subpastas que a tarefa tocou. As suítes
+   de base começam enquanto o planejador trabalha. O runtime compara os nomes dos testes
+   que falharam nos formatos reconhecidos e usa a saída normalizada quando ela coincide
+   com a da base. Uma falha nova ou uma comparação inconclusiva (`not_compared`) bloqueia
+   a tarefa. Em ambas as fases, cada suíte tem o prazo de `agent_timeout_by_role.tester`
+   em `policies.json` (600 segundos por padrão), limitado pelo prazo restante da tarefa.
+   O resultado e o pedido ao validador indicam as suítes interrompidas pelo prazo
+   (`not_finished`) e o tempo gasto.
 4. **Validar**: um modelo de outro provedor lê o resultado, o diff e a saída dos testes.
 5. **Corrigir**: suíte quebrada ou reprovação volta ao executor e repete 3 e 4, até
    aprovar ou chegar ao limite de voltas.
@@ -109,6 +117,8 @@ tarefa sem sinal de vida há 15 minutos é encerrada pela próxima.
 - Projeto sem suíte de testes não é reprovado por isso, e a mera existência da pasta
   `tests` não vale como aprovação: o validador julga.
 - Suíte de subpasta roda mesmo quando a raiz também tem uma, se for de outra tecnologia.
+- A comparação usa os nomes dos testes que falharam quando o formato é reconhecido.
+  `cargo test` roda com `--no-fail-fast` para coletar falhas de todos os alvos.
 - A revisão de documentação só confere os links dos `.md` alterados.
 
 - Trabalho commitado pelo executor aparece nos arquivos alterados (issue #30). Se o

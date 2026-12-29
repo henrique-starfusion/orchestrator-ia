@@ -341,11 +341,24 @@ impl Flow<'_> {
         let model = self.models.planner.clone();
         // O que já falha antes da tarefa não é culpa dela (bug-065). As suítes rodam enquanto
         // o planejador, que só lê, trabalha: as duas esperas viram uma.
-        let (project, left) = (self.project, run.left());
+        let project = self.project;
+        let deadline = run.deadline;
+        let suite_limit = self.policies.suite_timeout();
+        let id = run.task.id.as_str();
+        let mut test_repo = Repository::open(self.database)?;
         let stop = AtomicBool::new(false);
         let (attempt, tests) = std::thread::scope(|scope| {
-            let tests =
-                scope.spawn(|| testing::run(project, &suites, &[], left, &stop, &mut |_| Ok(())));
+            let tests = scope.spawn(|| {
+                testing::run(
+                    project,
+                    &suites,
+                    &[],
+                    deadline,
+                    suite_limit,
+                    &stop,
+                    &mut |progress| record_test_progress(&mut test_repo, id, progress, "baseline:"),
+                )
+            });
             let attempt = self.agent(run, Role::Planner, &model, &prompt, None);
             if attempt.is_err() {
                 stop.store(true, Ordering::Relaxed); // a tarefa acabou aqui
@@ -359,7 +372,14 @@ impl Flow<'_> {
         let attempt = attempt?;
         run.done.baseline_tests = tests?;
         for result in &run.done.baseline_tests {
-            self.record_test(&run.task.id, result, "baseline:")?;
+            self.report_test(result, "baseline:");
+            if result.status == "timeout" {
+                run.done.warnings.insert(format!(
+                    "Teste antes da tarefa, `{}`: {}",
+                    result.label(),
+                    result.note
+                ));
+            }
         }
         // O plano ajuda, mas não é condição: sem ele o executor ainda tem os critérios.
         let refined = match attempt.result {
@@ -414,7 +434,6 @@ impl Flow<'_> {
         }
 
         self.move_to(run, TaskState::Testing, "deterministic tests", None)?;
-        self.event(run, "test_started", None, json!({}))?;
         run.done.tests = self.test(run)?;
         let results: Vec<Value> = run
             .done
@@ -514,15 +533,21 @@ impl Flow<'_> {
             self.project,
             &suites,
             &run.done.baseline_tests,
-            run.left(),
+            run.deadline,
+            self.policies.suite_timeout(),
             &AtomicBool::new(false),
-            &mut |result| self.record_test(&run.task.id, result, ""),
+            &mut |progress| {
+                record_test_progress(&mut self.repo, &run.task.id, progress, "")?;
+                if let testing::Progress::Finished(result) = progress {
+                    self.report_test(result, "");
+                }
+                Ok(())
+            },
         )
     }
 
     /// `phase` distingue as suítes que rodaram antes da tarefa.
-    fn record_test(&mut self, id: &str, result: &TestRun, phase: &str) -> Result<()> {
-        self.repo.add_test_run(id, result, phase)?;
+    fn report_test(&mut self, result: &TestRun, phase: &str) {
         let moment = if phase.is_empty() {
             "teste"
         } else {
@@ -536,10 +561,6 @@ impl Flow<'_> {
             .unwrap_or_default();
         let label = result.label();
         (self.report)(&format!("{moment}: {label} -> {}{kind}", result.status));
-        let data = json!({"command": label, "status": result.status, "phase": phase});
-        self.repo
-            .add_event(id, &Event::new("test_completed", data))?;
-        check_cancelled(&self.repo, id)
     }
 
     /// Regras e depois o modelo. `false` quando tudo dependia do modelo e ele não respondeu:
@@ -581,6 +602,7 @@ impl Flow<'_> {
                 changed: &run.done.changed,
                 diff: &diff,
                 tests: &run.done.tests,
+                baseline_tests: &run.done.baseline_tests,
                 issues: &verdict.blocking_issues,
                 integrity: &findings,
             },
@@ -944,6 +966,29 @@ impl Flow<'_> {
         }
         self.repo.save(&mut run.task)
     }
+}
+
+fn record_test_progress(
+    repo: &mut Repository,
+    id: &str,
+    progress: testing::Progress<'_>,
+    phase: &str,
+) -> Result<()> {
+    check_cancelled(repo, id)?;
+    let event = match progress {
+        testing::Progress::Started(suite) => Event::new(
+            "test_started",
+            json!({"command": suite.command.join(" "), "dir": suite.dir, "phase": phase}),
+        ),
+        testing::Progress::Finished(result) => {
+            repo.add_test_run(id, result, phase)?;
+            Event::new(
+                "test_completed",
+                json!({"command": result.label(), "status": result.status, "phase": phase}),
+            )
+        }
+    };
+    repo.add_event(id, &event)
 }
 
 fn check_cancelled(repo: &Repository, id: &str) -> Result<()> {
