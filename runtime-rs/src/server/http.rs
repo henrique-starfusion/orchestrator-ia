@@ -18,13 +18,31 @@ const WRITE_LIMIT: Duration = Duration::from_secs(30);
 pub(super) struct Request {
     pub method: String,
     pub target: String,
+    pub version: u8,
     headers: BTreeMap<String, String>,
     pub body: Vec<u8>,
+    pub rest: Vec<u8>,
 }
 
 impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(name).map(String::as_str)
+    }
+
+    pub fn header_has(&self, name: &str, token: &str) -> bool {
+        self.header(name).is_some_and(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(token))
+        })
+    }
+
+    pub fn is_websocket_upgrade(&self) -> bool {
+        self.method == "GET"
+            && self.target.split('?').next() == Some("/v1/events")
+            && (self.header_has("upgrade", "websocket")
+                || self.header("sec-websocket-key").is_some()
+                || self.header("sec-websocket-version").is_some())
     }
 }
 
@@ -149,8 +167,10 @@ fn read_request(
     let mut request = Request {
         method: parsed.method.ok_or_else(invalid)?.to_owned(),
         target: parsed.path.ok_or_else(invalid)?.to_owned(),
+        version: parsed.version.ok_or_else(invalid)?,
         headers: BTreeMap::new(),
         body: Vec::new(),
+        rest: Vec::new(),
     };
     if !request.target.starts_with('/')
         || request.target.starts_with("//")
@@ -173,12 +193,21 @@ fn read_request(
                 | "content-length"
                 | "content-type"
                 | "upgrade"
+                | "connection"
+                | "sec-websocket-key"
+                | "sec-websocket-version"
         ) {
             continue;
         }
         let value = std::str::from_utf8(header.value.trim_ascii()).map_err(|_| invalid())?;
-        if request.headers.insert(name, value.to_owned()).is_some() {
-            return Err(invalid());
+        if let Some(previous) = request.headers.get_mut(&name) {
+            if !matches!(name.as_str(), "upgrade" | "connection") {
+                return Err(invalid());
+            }
+            previous.push(',');
+            previous.push_str(value);
+        } else {
+            request.headers.insert(name, value.to_owned());
         }
     }
     if !request
@@ -221,6 +250,13 @@ fn read_request(
     {
         return Err(Response::error(415, "unsupported_media_type"));
     }
+    if request.is_websocket_upgrade() {
+        if length != 0 {
+            return Err(invalid());
+        }
+        request.rest.extend_from_slice(&bytes[end..]);
+        return Ok(request);
+    }
     if bytes.len() - end > length {
         return Err(invalid());
     }
@@ -252,14 +288,19 @@ pub(super) fn send(
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
         422 => "Unprocessable Entity",
+        426 => "Upgrade Required",
         431 => "Request Header Fields Too Large",
-        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let body = serde_json::to_vec(&response.1)?;
+    let connection = if response.0 == 426 {
+        "Connection: close, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+    } else {
+        "Connection: close\r\n"
+    };
     let head = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{connection}\r\n",
         response.0,
         body.len(),
     );

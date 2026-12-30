@@ -30,6 +30,7 @@ pub(crate) struct Submission {
 pub(crate) enum SubmitError {
     Host(Error),
     InvalidTask(Error),
+    Policies(Error),
     Storage(Error),
     AfterRegistration { task_id: String, error: Error },
 }
@@ -41,7 +42,7 @@ pub(crate) fn submit(
     when_busy: WhenBusy,
 ) -> std::result::Result<Submission, SubmitError> {
     AiHost::from_env().map_err(SubmitError::Host)?;
-    let policies = Policies::load(project).map_err(SubmitError::Storage)?;
+    let policies = Policies::load(project).map_err(SubmitError::Policies)?;
     let task = request
         .into_task(project, &policies)
         .map_err(SubmitError::InvalidTask)?;
@@ -164,20 +165,26 @@ fn advance_queue(project: &Path, ignore: &str) -> Result<()> {
     };
     keep_stdio_private();
     // Não usa process::run: no Ctrl+C os comandos do executor já foram bloqueados.
-    let status = Command::new(env::current_exe()?)
-        .args(["launch", &task.id, "--fresh", "--project"])
-        .arg(project)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if !status.success() {
-        return Err(Error::Background(format!(
-            "launch de {} saiu com {status}",
-            task.id
-        )));
+    let launched = (|| -> Result<()> {
+        let status = Command::new(env::current_exe()?)
+            .args(["launch", &task.id, "--fresh", "--project"])
+            .arg(project)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if !status.success() {
+            return Err(Error::Background(format!(
+                "launch de {} saiu com {status}",
+                task.id
+            )));
+        }
+        Ok(())
+    })();
+    if launched.is_err() {
+        let _ = repo.defer_start(&task.id);
     }
-    Ok(())
+    launched
 }
 
 /// Abre `work` desligado deste processo. Falso quando ele continua no mesmo job do Windows.

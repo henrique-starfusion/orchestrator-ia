@@ -20,37 +20,59 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
+pub(super) struct Activity {
+    pub running: BTreeMap<String, usize>,
+    pub pending: usize,
+    pub ready: Vec<(Arc<Workspace>, String)>,
+    pub queued: usize,
+}
+
+impl Activity {
+    pub fn has_work(&self) -> bool {
+        self.pending > 0 || self.running.values().any(|&count| count > 0)
+    }
+}
+
 impl Engine {
-    pub(super) fn activity(&self) -> (BTreeMap<String, usize>, usize, Vec<Arc<Workspace>>) {
+    pub(super) fn activity(&self) -> Activity {
         let workspaces: Vec<_> = self.workspaces.lock().unwrap().values().cloned().collect();
-        let mut running = BTreeMap::new();
-        let mut pending = 0;
-        let mut startable = Vec::new();
+        let mut activity = Activity {
+            running: BTreeMap::new(),
+            pending: 0,
+            ready: Vec::new(),
+            queued: 0,
+        };
         for workspace in workspaces {
             let path = workspace.root.to_string_lossy();
             let snapshot = (|| -> Result<_> {
                 let Some(repo) = Repository::open_read_only(&database_path(&workspace.root))?
                 else {
-                    return Ok((0, 0, false));
+                    return Ok((0, 0, None, 0));
                 };
-                let (n, waiting, free) = repo.activity(&path)?;
-                let ready = free && repo.next_pending_if_idle(&path, "")?.is_some();
-                Ok((n, waiting, ready))
+                let (running, pending, free, queued) = repo.activity(&path)?;
+                let ready = if free && queued > 0 {
+                    repo.next_pending_if_idle(&path, "")?
+                } else {
+                    None
+                };
+                Ok((running, pending, ready, queued))
             })();
-            let (n, waiting, ready) = snapshot.unwrap_or_else(|_| {
+            let (running, pending, ready, queued) = snapshot.unwrap_or_else(|_| {
                 (
                     crate::checkpoint::held_task_ids(&workspace.root).map_or(0, |ids| ids.len()),
                     0,
-                    false,
+                    None,
+                    0,
                 )
             });
-            running.insert(workspace.id.clone(), n);
-            pending += waiting;
-            if ready {
-                startable.push(workspace);
+            activity.running.insert(workspace.id.clone(), running);
+            activity.pending += pending;
+            activity.queued += queued;
+            if let Some(id) = ready {
+                activity.ready.push((workspace, id));
             }
         }
-        (running, pending, startable)
+        activity
     }
 
     fn authenticate_control(&self, request: &Request) -> std::result::Result<(), Response> {
@@ -142,6 +164,43 @@ impl Engine {
         Response(201, registration)
     }
 
+    pub(super) fn websocket_request(
+        &self,
+        request: &Request,
+    ) -> std::result::Result<(Arc<Workspace>, i64, String), Response> {
+        let project = self.authenticate(request)?;
+        let bad = || Response::error(400, "invalid_request");
+        if request.version != 1
+            || !request.header_has("upgrade", "websocket")
+            || !request.header_has("connection", "upgrade")
+        {
+            return Err(bad());
+        }
+        let key = request.header("sec-websocket-key").ok_or_else(bad)?;
+        if !data_encoding::BASE64
+            .decode(key.as_bytes())
+            .is_ok_and(|bytes| bytes.len() == 16)
+        {
+            return Err(bad());
+        }
+        let version = request.header("sec-websocket-version").ok_or_else(bad)?;
+        if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        if version != "13" {
+            return Err(Response::error(426, "unsupported_websocket_version"));
+        }
+        let query = request
+            .target
+            .split_once('?')
+            .map_or("", |(_, query)| query);
+        Ok((
+            project,
+            since_sequence(query)?,
+            tungstenite::handshake::derive_accept_key(key.as_bytes()),
+        ))
+    }
+
     pub(super) fn route(&self, request: &Request) -> Response {
         let (path, query) = request
             .target
@@ -182,7 +241,11 @@ impl Engine {
                     None
                 };
                 let operations = *self.work.lock().unwrap();
-                let (mut running, pending, _) = self.activity();
+                let Activity {
+                    mut running,
+                    pending,
+                    ..
+                } = self.activity();
                 let mut activity = json!({"running_global": running.values().sum::<usize>(),
                     "pending": pending + operations, "workspaces": running.len()});
                 if !control && let Some(project) = &project {
@@ -194,7 +257,7 @@ impl Engine {
                 return Response(
                     200,
                     json!({
-                        "handshake": handshake(&self.fingerprint, &["http", "tasks", "multi_workspace", "workspace_scoped_tokens", "durable_event_replay"]),
+                        "handshake": handshake(&self.fingerprint, &["http", "tasks", "multi_workspace", "workspace_scoped_tokens", "durable_event_replay", "websocket"]),
                         "activity": activity
                     }),
                 );
@@ -206,10 +269,20 @@ impl Engine {
                 if path == "/v1/workspaces" {
                     return self.register(&request.body);
                 }
-                if !self.try_stop(None) {
-                    return Response::error(409, "work_active");
-                }
-                return Response(202, json!({"status": "shutting_down"}));
+                return match self.try_stop(None) {
+                    super::Stop::Active => Response::error(409, "work_active"),
+                    super::Stop::Stopping { queued: 0 } => {
+                        Response(202, json!({"status": "shutting_down"}))
+                    }
+                    super::Stop::Stopping { queued } => Response(
+                        202,
+                        json!({
+                            "status": "shutting_down",
+                            "queued_tasks": queued,
+                            "warning": "As tarefas continuam gravadas na fila. Um novo run ou orchestrator_status retoma a fila."
+                        }),
+                    ),
+                };
             }
             _ => (),
         }
@@ -217,12 +290,7 @@ impl Engine {
         let read = get
             && (matches!(path, "/v1/workspaces" | "/v1/tasks" | "/v1/events") || task.is_some());
         let write = method == "POST" && (path == "/v1/tasks" || cancel.is_some());
-        let unavailable = get
-            && path == "/v1/events"
-            && request
-                .header("upgrade")
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("websocket"));
-        if !read && !write && !unavailable {
+        if !read && !write {
             let known = matches!(
                 path,
                 "/v1/engine" | "/v1/workspaces" | "/v1/tasks" | "/v1/events" | "/v1/shutdown"
@@ -244,22 +312,13 @@ impl Engine {
                 None => self.create_task(&project, &request.body),
             };
         }
-        if unavailable {
-            return Response::error(501, "not_implemented");
-        }
         if path == "/v1/workspaces" {
             return Response(200, json!({"workspaces": [project.record]}));
         }
         let since = if path == "/v1/events" {
-            match query
-                .split('&')
-                .filter_map(|pair| pair.split_once('='))
-                .rfind(|(key, _)| *key == "since_sequence")
-                .map(|(_, value)| value.trim().parse::<i64>())
-            {
-                Some(Ok(since)) => since.max(0),
-                Some(Err(_)) => return invalid(),
-                None => 0,
+            match since_sequence(query) {
+                Ok(since) => since,
+                Err(response) => return response,
             }
         } else {
             0
@@ -290,6 +349,21 @@ impl Engine {
                 json!({"error": "workspace_operation_failed", "workspace_id": project.id, "detail": "não foi possível ler o banco do workspace"}),
             ),
         }
+    }
+}
+
+fn since_sequence(query: &str) -> std::result::Result<i64, Response> {
+    match query
+        .split('&')
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+        .rfind(|(key, _)| *key == "since_sequence")
+    {
+        Some((_, value)) => value
+            .trim()
+            .parse::<i64>()
+            .map(|n| n.max(0))
+            .map_err(|_| invalid()),
+        None => Ok(0),
     }
 }
 

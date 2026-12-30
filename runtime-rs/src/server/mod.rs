@@ -5,6 +5,7 @@ mod http;
 mod private_file;
 mod routes;
 mod tasks;
+mod websocket;
 
 use crate::{
     Error, Result, handshake::binary_fingerprint, policies::Policies, repository::workspace_id,
@@ -12,13 +13,13 @@ use crate::{
 };
 use host::{RegistrationError, ReservedWorkspace, Workspace, endpoint};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -32,7 +33,40 @@ struct Engine {
     registration: Mutex<()>,
     stopping: Arc<AtomicBool>,
     work: Mutex<usize>,
+    stop_attempted: Mutex<BTreeSet<(String, String)>>,
+    websockets: AtomicUsize,
     last_request: Mutex<Instant>,
+}
+
+enum Stop {
+    Active,
+    Stopping { queued: usize },
+}
+
+struct IdleClock {
+    interval: Duration,
+    next: Instant,
+}
+
+impl IdleClock {
+    fn new(idle: Duration, now: Instant) -> Self {
+        Self {
+            interval: (idle / 10).clamp(Duration::from_millis(100), Duration::from_secs(5)),
+            next: now,
+        }
+    }
+
+    fn sample(&mut self, now: Instant) -> bool {
+        if now < self.next {
+            return false;
+        }
+        self.next = now + self.interval;
+        true
+    }
+
+    fn expired(&self, now: Instant, last: Instant, idle: Duration) -> bool {
+        now.saturating_duration_since(last) >= idle.saturating_add(self.interval)
+    }
 }
 
 struct Work<'a>(&'a Mutex<usize>);
@@ -43,7 +77,30 @@ impl Drop for Work<'_> {
     }
 }
 
+struct WebSocketSlot<'a>(&'a Engine);
+
+impl Drop for WebSocketSlot<'_> {
+    fn drop(&mut self) {
+        let mut last = self.0.last_request.lock().unwrap();
+        *last = Instant::now();
+        self.0.websockets.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl Engine {
+    fn websocket_slot(&self) -> std::result::Result<WebSocketSlot<'_>, http::Response> {
+        let _last = self.last_request.lock().unwrap();
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(http::Response::error(503, "shutting_down"));
+        }
+        // Admission and release both hold last_request, so this check and increment are serialized.
+        if self.websockets.load(Ordering::Acquire) >= 16 {
+            return Err(http::Response::error(503, "too_many_websockets"));
+        }
+        self.websockets.fetch_add(1, Ordering::AcqRel);
+        Ok(WebSocketSlot(self))
+    }
+
     fn begin_work(&self) -> Option<Work<'_>> {
         let mut work = self.work.lock().unwrap();
         if self.stopping.load(Ordering::Acquire) {
@@ -53,32 +110,45 @@ impl Engine {
         Some(Work(&self.work))
     }
 
-    fn try_stop(&self, idle: Option<Duration>) -> bool {
-        let mut operations = self.work.lock().unwrap();
-        if *operations != 0 {
-            return false;
-        }
-        let (running, pending, ready) = self.activity();
-        let last = self.last_request.lock().unwrap();
-        if pending > 0
-            || running.values().any(|&n| n > 0)
-            || idle.is_some_and(|timeout| last.elapsed() < timeout)
-        {
-            return false;
-        }
-        if !ready.is_empty() && crate::ai_host::AiHost::from_env().is_ok() {
-            *operations += 1;
-            let work = Work(&self.work);
-            drop(last);
-            drop(operations);
-            for workspace in ready {
-                crate::background::advance(&workspace.root, "");
+    fn try_stop(&self, idle: Option<Duration>) -> Stop {
+        loop {
+            let mut operations = self.work.lock().unwrap();
+            if *operations != 0 {
+                return Stop::Active;
             }
-            drop(work);
-            return false;
+            let activity = self.activity();
+            let last = self.last_request.lock().unwrap();
+            if activity.has_work()
+                || idle.is_some_and(|timeout| {
+                    self.websockets.load(Ordering::Acquire) != 0 || last.elapsed() < timeout
+                })
+            {
+                return Stop::Active;
+            }
+            let next = if !activity.ready.is_empty() && crate::ai_host::AiHost::from_env().is_ok() {
+                let mut attempted = self.stop_attempted.lock().unwrap();
+                activity.ready.into_iter().find_map(|(workspace, id)| {
+                    attempted
+                        .insert((workspace.id.clone(), id))
+                        .then_some(workspace)
+                })
+            } else {
+                None
+            };
+            if let Some(workspace) = next {
+                *operations += 1;
+                let work = Work(&self.work);
+                drop(last);
+                drop(operations);
+                crate::background::advance(&workspace.root, "");
+                drop(work);
+                continue;
+            }
+            self.stopping.store(true, Ordering::Release);
+            return Stop::Stopping {
+                queued: activity.queued,
+            };
         }
-        self.stopping.store(true, Ordering::Release);
-        true
     }
 }
 
@@ -141,6 +211,8 @@ pub fn serve(paths: &[String], port: u16) -> Result<()> {
         registration: Mutex::new(()),
         stopping,
         work: Mutex::new(0),
+        stop_attempted: Mutex::new(BTreeSet::new()),
+        websockets: AtomicUsize::new(0),
         last_request: Mutex::new(Instant::now()),
     });
     {
@@ -151,19 +223,22 @@ pub fn serve(paths: &[String], port: u16) -> Result<()> {
     let monitor = idle.map(|idle| {
         let engine = Arc::clone(&engine);
         thread::spawn(move || {
+            let mut clock = IdleClock::new(idle, Instant::now());
             while !engine.stopping.load(Ordering::Acquire) {
-                let (running, pending, _) = engine.activity();
-                let active = pending > 0
-                    || running.values().any(|&n| n > 0)
-                    || *engine.work.lock().unwrap() > 0;
+                let now = Instant::now();
+                let work = *engine.work.lock().unwrap() > 0;
+                let sample = clock.sample(now);
+                let active = work
+                    || engine.websockets.load(Ordering::Acquire) != 0
+                    || (sample && engine.activity().has_work());
                 let mut last = engine.last_request.lock().unwrap();
                 if active {
                     *last = Instant::now();
                 }
-                let due = last.elapsed() >= idle;
+                let due = sample && clock.expired(now, *last, idle);
                 drop(last);
                 if due {
-                    engine.try_stop(Some(idle));
+                    engine.try_stop(Some(idle.saturating_add(clock.interval)));
                 }
                 thread::sleep(Duration::from_millis(100));
             }
@@ -225,7 +300,12 @@ fn accept(listener: &TcpListener, engine: &Arc<Engine>) -> io::Result<()> {
             break Ok(());
         }
         match listener.accept() {
-            Ok((mut stream, _)) if workers.len() >= MAX_CONNECTIONS => {
+            Ok((mut stream, _))
+                if workers
+                    .len()
+                    .saturating_sub(engine.websockets.load(Ordering::Acquire))
+                    >= MAX_CONNECTIONS =>
+            {
                 if stream.set_nonblocking(true).is_ok() {
                     let mut prefix = [0; 5];
                     let head_only =
@@ -244,7 +324,7 @@ fn accept(listener: &TcpListener, engine: &Arc<Engine>) -> io::Result<()> {
                     }
                 }
             }
-            Ok((mut stream, _)) => {
+            Ok((stream, _)) => {
                 #[cfg(windows)]
                 {
                     use std::os::windows::io::AsRawSocket;
@@ -262,28 +342,7 @@ fn accept(listener: &TcpListener, engine: &Arc<Engine>) -> io::Result<()> {
                 }
                 let engine = Arc::clone(engine);
                 if let Ok(worker) = thread::Builder::new().spawn(move || {
-                    let _ = stream.set_nonblocking(false);
-                    let request = http::read(&mut stream, engine.address.port(), &engine.stopping);
-                    if let Ok(request) = request {
-                        {
-                            let mut last = engine.last_request.lock().unwrap();
-                            if engine.stopping.load(Ordering::Acquire) {
-                                return;
-                            }
-                            *last = Instant::now();
-                        }
-                        let response = engine.route(&request);
-                        let _ = http::send(
-                            &mut stream,
-                            response,
-                            Duration::from_secs(30),
-                            request.method == "HEAD",
-                        );
-                    } else if let Err((response, head_only)) = request {
-                        let _ =
-                            http::send(&mut stream, response, Duration::from_secs(1), head_only);
-                        http::drain_rejected(&mut stream);
-                    }
+                    serve_connection(stream, &engine);
                 }) {
                     workers.push(worker);
                 }
@@ -300,9 +359,71 @@ fn accept(listener: &TcpListener, engine: &Arc<Engine>) -> io::Result<()> {
     result
 }
 
+fn serve_connection(mut stream: TcpStream, engine: &Engine) {
+    let reject = |stream: &mut TcpStream, response, head_only| {
+        let _ = http::send(stream, response, Duration::from_secs(1), head_only);
+        http::drain_rejected(stream);
+    };
+    let _ = stream.set_nonblocking(false);
+    let request = match http::read(&mut stream, engine.address.port(), &engine.stopping) {
+        Ok(request) => request,
+        Err((response, head_only)) => return reject(&mut stream, response, head_only),
+    };
+    {
+        let mut last = engine.last_request.lock().unwrap();
+        if engine.stopping.load(Ordering::Acquire) {
+            return reject(
+                &mut stream,
+                http::Response::error(503, "shutting_down"),
+                request.method == "HEAD",
+            );
+        }
+        *last = Instant::now();
+    }
+    if request.is_websocket_upgrade() {
+        let (project, since, accept) = match engine.websocket_request(&request) {
+            Ok(upgrade) => upgrade,
+            Err(response) => return reject(&mut stream, response, false),
+        };
+        let _slot = match engine.websocket_slot() {
+            Ok(slot) => slot,
+            Err(response) => return reject(&mut stream, response, false),
+        };
+        websocket::serve(
+            stream,
+            request.rest,
+            &project,
+            since,
+            &accept,
+            &engine.stopping,
+        );
+    } else {
+        let _ = http::send(
+            &mut stream,
+            engine.route(&request),
+            Duration::from_secs(30),
+            request.method == "HEAD",
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_clock_samples_sparingly_and_keeps_margin_after_activity() {
+        let start = Instant::now();
+        let idle = Duration::from_secs(1800);
+        let mut clock = IdleClock::new(idle, start);
+        let samples = (0..=18_000)
+            .filter(|step| clock.sample(start + Duration::from_millis(step * 100)))
+            .count();
+        assert_eq!(samples, 361);
+        let last = start + Duration::from_secs(5);
+        assert!(!clock.expired(last + idle, last, idle));
+        assert!(clock.expired(last + idle + Duration::from_secs(5), last, idle));
+    }
 
     #[test]
     fn accept_retries_transient_errors_only() {

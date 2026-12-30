@@ -860,6 +860,7 @@ fn run(project: Option<&str>, arguments: &Value) -> Result<Value> {
         match failure {
             SubmitError::Host(error)
             | SubmitError::InvalidTask(error)
+            | SubmitError::Policies(error)
             | SubmitError::Storage(error)
             | SubmitError::AfterRegistration { error, .. } => error,
         }

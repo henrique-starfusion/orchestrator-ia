@@ -131,6 +131,11 @@ impl Engine {
                 "validator",
                 "verifique os papéis: executor e validador precisam usar provedores diferentes",
             ),
+            Err(SubmitError::Policies(_)) => Response(
+                500,
+                json!({"error":"workspace_operation_failed", "workspace_id":project.id,
+                "detail":"não foi possível ler .orchestrator/config/policies.json"}),
+            ),
             Err(SubmitError::Storage(_)) => operation_error(project),
             Err(SubmitError::AfterRegistration { task_id, error }) => Response(
                 500,
@@ -163,18 +168,12 @@ impl Engine {
             owned_task(&repo, project, id)?;
             drop(repo);
             let mut repo = Repository::open(&database)?;
-            let mut task = checkpoint::cancel(&mut repo, &project.root, id, reason)?;
-            if task.status.is_terminal() {
-                task.cancel_requested = true;
-                match task.error.as_deref() {
-                    None | Some("") => task.error = Some(reason.into()),
-                    Some(error) if !error.contains(reason) => {
-                        task.error = Some(format!("{error} | cancel: {reason}"))
-                    }
-                    Some(_) => (),
-                }
-                repo.save(&mut task)?;
-            }
+            let task = checkpoint::cancel(&mut repo, &project.root, id, reason)?;
+            let task = if task.status.is_terminal() {
+                repo.record_cancel_request(id, reason)?
+            } else {
+                task
+            };
             background::advance(&project.root, "");
             Ok(task)
         };

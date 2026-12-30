@@ -397,14 +397,26 @@ Use `orchestrator-runtime-rs server --workspace <projeto> --port 0` para deixar 
 - `GET /v1/workspaces`, `GET /v1/tasks`, `GET /v1/tasks/{id}` e `GET /v1/events?since_sequence=<posição>` exigem `Authorization: Bearer <credencial>` e `X-Orchestrator-Workspace`. Consultas não avançam a fila.
 - `POST /v1/tasks` exige as mesmas credenciais das consultas de tarefas. Responde 202 com a tarefa registrada, que roda em processo próprio ou entra na fila FIFO do projeto. O JSON aceita `objective` (1 a 100.000 caracteres, não apenas espaços), `planner`, `executor`, `validator`, `maximum_iterations` (mínimo 1) e `maximum_duration_seconds` (mínimo 60). `profile`, `scope` e `dry_run` só aceitam os padrões `"balanced"`, `[]` e `false`.
 - JSON malformado retorna 400 e campo inválido retorna 422. O Rust não converte strings em números nem trata zero como pedido do valor padrão. Sem configuração do ai-host, a criação retorna 503 sem gravar tarefa. Se o início falhar após o registro, retorna 500 `task_start_failed` com `task_id`: consulte esse ID antes de tentar novamente, pois o POST não deduplica pedidos e a fila pode recuperar a tarefa.
-- `POST /v1/tasks/{id}/cancel` exige a credencial do projeto, aceita `reason` opcional e responde 200 com a tarefa. Um ID inexistente ou de outro projeto retorna 404. Se a tarefa já terminou, mantém o estado e registra o pedido de cancelamento.
+- `POST /v1/tasks/{id}/cancel` exige a credencial do projeto e responde 200 com a tarefa. `reason` precisa ser texto; outro tipo retorna 422. Ausente, `null` ou vazio usa o motivo padrão. Um ID inexistente ou de outro projeto retorna 404. Se a tarefa já terminou, mantém o estado e registra o pedido de cancelamento.
 - `POST /v1/workspaces` registra um projeto por caminho absoluto no campo JSON `path`. `POST /v1/shutdown` pede encerramento e retorna 409 enquanto houver trabalho ativo. Ambos exigem `X-Orchestrator-Control-Token`. `pending` inclui operações de escrita de tarefas em andamento e tarefas da fila que estão em vias de rodar; durante a admissão, uma tarefa pode ser contada tanto em `pending` quanto em `running_global`.
 
-As credenciais ficam em `.orchestrator/runtime/engine-server.json`, uma por projeto, e `engine-server-control.json`, somente no primeiro projeto. Os arquivos são removidos no encerramento normal. O primeiro projeto também fornece a política `engine_server_idle_timeout_seconds`: o padrão é 1800; um valor negativo desliga a parada por ociosidade.
+No shutdown, se nenhuma tarefa estiver ativa e restar fila, o 202 inclui `queued_tasks` e `warning`. O servidor tenta iniciar cada tarefa pronta no máximo uma vez durante as tentativas de parada. As que não iniciarem continuam gravadas para o próximo `run` ou `orchestrator_status`.
+
+As credenciais ficam em `.orchestrator/runtime/engine-server.json`, uma por projeto, e `engine-server-control.json`, somente no primeiro projeto. Os arquivos são removidos no encerramento normal. Se um arquivo antigo do Python apontar para um PID reutilizado por outro programa, confirme que nenhum Engine Server atende o projeto e apague apenas `.orchestrator/runtime/engine-server.json` desse projeto.
+
+O primeiro projeto fornece a política `engine_server_idle_timeout_seconds`: o padrão é 1800; um valor negativo desliga a parada por ociosidade. A atividade no banco é amostrada em intervalos de 100 ms a 5 s, conforme o prazo configurado. Um WebSocket aberto conta como atividade, mas não bloqueia o shutdown explícito.
 
 O servidor usa `httparse` com `std::net` e fecha a conexão após uma requisição. Limita o cabeçalho a 16 KiB e 64 campos, a leitura a 10 segundos e o corpo a 64 KiB (2 MiB apenas em `POST /v1/tasks`). Acima de 64 conexões simultâneas, responde 503 `too_many_connections`.
 
-**Outras diferenças em relação ao Python:** o `Host` deve indicar loopback ou `localhost` com a porta do servidor; `Origin`, quando presente, é validado por inteiro em todas as rotas; `POST` exige `Content-Type: application/json`; e o registro exige caminho absoluto e credencial de controle. A trava de projeto é respeitada pelas instâncias Rust, mas não por um servidor Python iniciado depois. WebSocket retorna 501 e o teto global de tarefas ainda não é implementado nem anunciado.
+**Outras diferenças em relação ao Python:** o `Host` deve indicar loopback ou `localhost` com a porta do servidor; `Origin`, quando presente, é validado por inteiro em todas as rotas; `POST` exige `Content-Type: application/json`; e o registro exige caminho absoluto e credencial de controle. A trava de projeto é respeitada pelas instâncias Rust, mas não por um servidor Python iniciado depois. O teto global de tarefas ainda não é implementado nem anunciado.
+
+### Eventos ao vivo por WebSocket
+
+Na mesma porta do HTTP, faça upgrade de `GET /v1/events?since_sequence=N` com as mesmas credenciais da consulta HTTP de eventos. O servidor reproduz os eventos após `N`, em lotes internos de até 500, e continua enviando os novos. Cada mensagem de texto contém um evento JSON do projeto autenticado, com a mesma ocultação de segredos da consulta HTTP. Para retomar, use o último `sequence` recebido.
+
+Antes do upgrade, `Host`, `Origin` ou credencial recusados retornam 403; um handshake malformado ou cursor inválido retorna 400; outra versão do protocolo retorna 426 com `Sec-WebSocket-Version: 13`. O limite de 16 sessões é separado do limite HTTP: sem vaga, o servidor retorna 503 `too_many_websockets`.
+
+O servidor ignora o conteúdo das mensagens do cliente e limita mensagens e quadros recebidos a 64 KiB (close 1009 se excedido). Clientes precisam responder aos pings. Se a escrita exceder 10 segundos ou o pong não chegar, a conexão é encerrada e pode ser retomada pelo cursor. Erro no banco encerra apenas a sessão afetada (1011); shutdown ou Ctrl+C envia close 1001 sem esperar a confirmação.
 
 ## Situação
 
@@ -420,7 +432,7 @@ orquestrador do projeto, que as migrações dele o convertem.
 | Planejar, desenvolver, testar, validar e corrigir: `run` e `resume` | pronto, testado contra servidor simulado |
 | Eventos com sequência e Runs (0.4.87) | pronto |
 | Cadeia de estágios em `subtasks` (0.4.88) | Paridade para conclusão, correção, cancelamento e falha, com e sem roteiro; no Rust, avisos de abertura também aparecem no resultado. Subtarefas paralelas em worktrees ainda faltam |
-| Engine Server (0.4.89) | HTTP multiworkspace com criação, cancelamento, registro, replay de eventos e shutdown; faltam WebSocket e teto global |
+| Engine Server (0.4.89) | HTTP multiworkspace com criação, cancelamento, registro, replay e transmissão ao vivo por WebSocket, e shutdown; falta o teto global |
 | Teste com o ai-host real | usado no Windows nas rodadas deste repositório |
 | Skills, regras e agentes do projeto nos prompts | Implementado; exclusões de globs e limite em bytes cobertos por testes de prompt. Skills globais do usuário não são consultadas |
 | Aprendizado na memória | implementado |

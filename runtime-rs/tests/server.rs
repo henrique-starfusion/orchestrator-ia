@@ -79,7 +79,7 @@ fn engine_handshake_and_controlled_shutdown() {
     assert!(capabilities.iter().any(|value| value == "http"));
     assert!(capabilities.iter().any(|value| value == "tasks"));
     assert!(!capabilities.iter().any(|value| value == "global_limit"));
-    assert!(!capabilities.iter().any(|value| value == "websocket"));
+    assert!(capabilities.iter().any(|value| value == "websocket"));
     assert!(body["activity"].is_object());
     let token = registration["token"].as_str().unwrap();
     assert!(!response.contains(token));
@@ -475,8 +475,498 @@ fn oversized_headers_and_deferred_routes_have_explicit_errors() {
             addr,
             &format!("{auth}Upgrade: websocket\r\n")
         ),
-        (501, serde_json::json!({"error":"not_implemented"}))
+        (400, serde_json::json!({"error":"invalid_request"}))
     );
+}
+
+fn connect_events(credential: &Value, since: i64) -> tungstenite::WebSocket<TcpStream> {
+    use tungstenite::client::IntoClientRequest;
+
+    let addr = authority(credential);
+    let stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let mut request = format!("ws://{addr}/v1/events?since_sequence={since}")
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "x-orchestrator-workspace",
+        credential["workspace_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", credential["token"].as_str().unwrap())
+            .parse()
+            .unwrap(),
+    );
+    let (socket, response) = tungstenite::client(request, stream).unwrap();
+    assert_eq!(response.status().as_u16(), 101);
+    socket
+}
+
+fn next_stream_event(socket: &mut tungstenite::WebSocket<TcpStream>) -> Value {
+    use tungstenite::Message;
+
+    loop {
+        match socket.read().unwrap() {
+            Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
+            Message::Ping(_) => socket.flush().unwrap(),
+            other => panic!("mensagem inesperada no fluxo: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn websocket_replays_multiple_pages_then_streams_and_resumes() {
+    use orchestrator_runtime::{
+        models::TaskRecord,
+        repository::{Event, Repository},
+        workspace::database_path,
+    };
+    use serde_json::json;
+
+    let dir = project();
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let database = database_path(&root);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&database).unwrap();
+    let task = TaskRecord::new("Reproduza o fluxo durável", &root.to_string_lossy());
+    let foreign = project();
+    let foreign_root = dunce::canonicalize(foreign.path()).unwrap();
+    let foreign_task = TaskRecord::new("Evento de outro projeto", &foreign_root.to_string_lossy());
+    repo.create(&task).unwrap();
+    repo.create(&foreign_task).unwrap();
+    repo.add_event(&foreign_task.id, &Event::new("foreign", json!({})))
+        .unwrap();
+    let secret = uuid::Uuid::new_v4().simple().to_string();
+    for index in 1..=1001 {
+        repo.add_event(
+            &task.id,
+            &Event::new(
+                "fixture",
+                json!({"index":index,"note":format!("password={secret}")}),
+            ),
+        )
+        .unwrap();
+    }
+    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let credential = wait_credential(&mut engine, &token_file(&root));
+    let addr = authority(&credential);
+    let (status, replay) = exchange(addr, "GET /v1/events", addr, &workspace_auth(&credential));
+    assert_eq!(status, 200);
+    let mut socket = connect_events(&credential, 0);
+    for sequence in 1..=1001 {
+        let event = next_stream_event(&mut socket);
+        assert_eq!(event["sequence"], sequence);
+        assert_eq!(event["workspace_id"], credential["workspace_id"]);
+        assert_eq!(event["task_id"], task.id);
+        assert_eq!(event["data"]["note"], "password=***");
+        assert!(!event.to_string().contains(&secret));
+        if sequence == 250 {
+            repo.add_event(&task.id, &Event::new("during_replay", json!({})))
+                .unwrap();
+        }
+        if sequence <= 500 {
+            assert_eq!(event, replay["events"][sequence as usize - 1]);
+        }
+    }
+    let during = next_stream_event(&mut socket);
+    assert_eq!(during["sequence"], 1002);
+    assert_eq!(during["type"], "during_replay");
+    repo.add_event(&task.id, &Event::new("live", json!({"after_connect":true})))
+        .unwrap();
+    let live = next_stream_event(&mut socket);
+    assert_eq!(live["sequence"], 1003);
+    assert_eq!(live["type"], "live");
+    drop(socket);
+    let mut resumed = connect_events(&credential, 1002);
+    assert_eq!(next_stream_event(&mut resumed), live);
+}
+
+#[test]
+fn websocket_waits_for_first_database_and_closes_on_shutdown() {
+    use orchestrator_runtime::{
+        models::TaskRecord,
+        repository::{Event, Repository},
+        workspace::database_path,
+    };
+    use serde_json::json;
+    use tungstenite::{Message, protocol::frame::coding::CloseCode};
+
+    let dir = project();
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let database = database_path(&root);
+    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let credential = wait_credential(&mut engine, &token_file(&root));
+    let control = wait_credential(
+        &mut engine,
+        &token_file(&root).with_file_name("engine-server-control.json"),
+    );
+    let mut socket = connect_events(&credential, 0);
+    assert!(!database.exists());
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&database).unwrap();
+    let mut task = TaskRecord::new("Primeira tarefa do projeto", &root.to_string_lossy());
+    task.status = orchestrator_runtime::state::TaskState::Completed;
+    repo.create(&task).unwrap();
+    repo.add_event(&task.id, &Event::new("fixture", json!({})))
+        .unwrap();
+    assert_eq!(next_stream_event(&mut socket)["task_id"], task.id);
+    let auth = format!(
+        "X-Orchestrator-Control-Token: {}\r\n",
+        control["token"].as_str().unwrap()
+    );
+    assert_eq!(
+        post_json(authority(&control), "/v1/shutdown", &auth, "").0,
+        202
+    );
+    loop {
+        match socket.read().unwrap() {
+            Message::Close(Some(frame)) => {
+                assert_eq!(frame.code, CloseCode::Away);
+                break;
+            }
+            Message::Ping(_) => (),
+            other => panic!("mensagem inesperada durante shutdown: {other:?}"),
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = engine.0.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "shutdown esperou a resposta ao close"
+        );
+        sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn websocket_checks_credentials_and_handshake_before_upgrade() {
+    let dir = project();
+    let other = project();
+    let mut engine = Engine(
+        server_command(dir.path())
+            .arg("--workspace")
+            .arg(other.path())
+            .spawn()
+            .unwrap(),
+    );
+    let credential = wait_credential(&mut engine, &token_file(dir.path()));
+    let foreign = wait_credential(&mut engine, &token_file(other.path()));
+    let addr = authority(&credential);
+    let auth = workspace_auth(&credential);
+    let key = tungstenite::handshake::client::generate_key();
+    let headers = |version: &str| {
+        format!(
+            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: {version}\r\n"
+        )
+    };
+    let line = "GET /v1/events";
+    let valid = headers("13");
+    let id = credential["workspace_id"].as_str().unwrap();
+    let wrong_token = foreign["token"].as_str().unwrap();
+    for (host, extra, code) in [
+        ("invalid", format!("{auth}{valid}"), "host_not_allowed"),
+        (
+            addr,
+            format!("{auth}{valid}Origin: null\r\n"),
+            "origin_not_allowed",
+        ),
+        (
+            addr,
+            format!("X-Orchestrator-Workspace: {id}\r\n{valid}"),
+            "workspace_token_required",
+        ),
+        (
+            addr,
+            format!(
+                "X-Orchestrator-Workspace: {id}\r\nAuthorization: Bearer {wrong_token}\r\n{valid}"
+            ),
+            "workspace_token_scope_mismatch",
+        ),
+    ] {
+        assert_eq!(
+            exchange(addr, line, host, &extra),
+            (403, serde_json::json!({"error":code}))
+        );
+    }
+    for malformed in [
+        valid.replace(&format!("Sec-WebSocket-Key: {key}\r\n"), ""),
+        valid.replace(&key, "invalid"),
+        valid.replace("Connection: Upgrade\r\n", ""),
+    ] {
+        assert_eq!(
+            exchange(addr, line, addr, &format!("{auth}{malformed}")).0,
+            400
+        );
+    }
+    assert_eq!(
+        exchange(
+            addr,
+            "GET /v1/events?since_sequence=invalid",
+            addr,
+            &format!("{auth}{valid}")
+        )
+        .0,
+        400
+    );
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    write!(
+        stream,
+        "{line} HTTP/1.1\r\nHost: {addr}\r\n{auth}{}\r\n",
+        headers("8")
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert_eq!(response.split_whitespace().nth(1), Some("426"));
+    assert!(
+        response
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("Sec-WebSocket-Version: 13"))
+    );
+}
+
+#[test]
+fn websocket_preserves_pipelined_ping_and_replies_to_close() {
+    use tungstenite::{Message, WebSocket, protocol::Role};
+
+    let dir = project();
+    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let credential = wait_credential(&mut engine, &token_file(dir.path()));
+    let addr = authority(&credential);
+    let key = tungstenite::handshake::client::generate_key();
+    let auth = workspace_auth(&credential);
+    let header = format!(
+        "GET /v1/events HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: keep-alive\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    let payload = b"early".to_vec();
+    let mut encoder = WebSocket::from_raw_socket(
+        std::io::Cursor::new(header.into_bytes()),
+        Role::Client,
+        None,
+    );
+    let header_len = encoder.get_ref().get_ref().len() as u64;
+    encoder.get_mut().set_position(header_len);
+    encoder.send(Message::Ping(payload.clone().into())).unwrap();
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    stream.write_all(encoder.get_ref().get_ref()).unwrap();
+    let mut reply = Vec::new();
+    while !reply.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        reply.push(byte[0]);
+        assert!(reply.len() < 4096);
+    }
+    assert!(reply.starts_with(b"HTTP/1.1 101 "));
+    let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
+    assert_eq!(
+        socket.read().unwrap(),
+        Message::Pong(payload.clone().into())
+    );
+    socket
+        .send(Message::Text("ignore esta mensagem".into()))
+        .unwrap();
+    socket.send(Message::Ping(payload.clone().into())).unwrap();
+    assert_eq!(socket.read().unwrap(), Message::Pong(payload.into()));
+    socket.close(None).unwrap();
+    assert_eq!(socket.read().unwrap(), Message::Close(None));
+}
+
+#[test]
+fn websocket_with_pongs_survives_idle_deadline_and_streams_events() {
+    use orchestrator_runtime::{
+        models::TaskRecord,
+        repository::{Event, Repository},
+        workspace::database_path,
+    };
+    use tungstenite::Message;
+
+    let dir = project();
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let config = root.join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("policies.json"),
+        r#"{"engine_server_idle_timeout_seconds":10}"#,
+    )
+    .unwrap();
+    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let credential = wait_credential(&mut engine, &token_file(&root));
+    let mut socket = connect_events(&credential, 0);
+    for _ in 0..3 {
+        assert!(matches!(socket.read().unwrap(), Message::Ping(_)));
+        socket.flush().unwrap();
+    }
+    assert!(engine.0.try_wait().unwrap().is_none());
+    let database = database_path(&root);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&database).unwrap();
+    let task = TaskRecord::new("Evento após três pongs", &root.to_string_lossy());
+    repo.create(&task).unwrap();
+    repo.add_event(&task.id, &Event::new("after_pongs", serde_json::json!({})))
+        .unwrap();
+    let event = next_stream_event(&mut socket);
+    assert_eq!(event["task_id"], task.id);
+    assert_eq!(event["type"], "after_pongs");
+}
+
+#[test]
+fn websocket_without_pong_does_not_keep_server_alive() {
+    let dir = project();
+    let config = dir.path().join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("policies.json"),
+        r#"{"engine_server_idle_timeout_seconds":2}"#,
+    )
+    .unwrap();
+    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let credential = wait_credential(&mut engine, &token_file(dir.path()));
+    let mut socket = connect_events(&credential, 0);
+    assert!(matches!(
+        socket.read().unwrap(),
+        tungstenite::Message::Ping(_)
+    ));
+    assert!(engine.0.try_wait().unwrap().is_none());
+    // Ler o ping enfileira o pong no cliente, mas sem flush ele nunca é enviado.
+    let deadline = Instant::now() + Duration::from_secs(75);
+    loop {
+        if let Some(status) = engine.0.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "sessão sem pong impediu a parada por ociosidade"
+        );
+        sleep(Duration::from_millis(25));
+    }
+    drop(socket);
+}
+
+#[test]
+fn websocket_has_its_own_connection_limit_and_releases_slots() {
+    let dir = project();
+    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let credential = wait_credential(&mut engine, &token_file(dir.path()));
+    let addr = authority(&credential);
+    let mut sockets: Vec<_> = (0..16).map(|_| connect_events(&credential, 0)).collect();
+    let key = tungstenite::handshake::client::generate_key();
+    let auth = workspace_auth(&credential);
+    let headers = format!(
+        "{auth}Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+    );
+    assert_eq!(
+        exchange(addr, "GET /v1/events", addr, &headers),
+        (503, serde_json::json!({"error":"too_many_websockets"}))
+    );
+    let incomplete: Vec<_> = (0..60)
+        .map(|_| {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .write_all(b"GET /v1/engine HTTP/1.1\r\nHost: ")
+                .unwrap();
+            stream
+        })
+        .collect();
+    assert_eq!(exchange(addr, "GET /v1/engine", addr, "").0, 200);
+    drop(incomplete);
+    let mut released = sockets.pop().unwrap();
+    released.close(None).unwrap();
+    assert_eq!(released.read().unwrap(), tungstenite::Message::Close(None));
+    drop(released);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (status, body) = exchange(
+            addr,
+            "GET /v1/events",
+            addr,
+            &headers.replace("Sec-WebSocket-Version: 13", "Sec-WebSocket-Version: 8"),
+        );
+        if status == 426 {
+            break;
+        }
+        assert_eq!(status, 503, "{body}");
+        assert!(Instant::now() < deadline, "HTTP não liberou vaga");
+        sleep(Duration::from_millis(25));
+    }
+    // A confirmação de fechamento pode chegar antes de o worker devolver a vaga.
+    use tungstenite::client::IntoClientRequest;
+    loop {
+        let mut request = format!("ws://{addr}/v1/events")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            "x-orchestrator-workspace",
+            credential["workspace_id"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
+        );
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", credential["token"].as_str().unwrap())
+                .parse()
+                .unwrap(),
+        );
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        match tungstenite::client(request, stream) {
+            Ok((socket, _)) => {
+                sockets.push(socket);
+                break;
+            }
+            Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response))) => {
+                assert_eq!(response.status().as_u16(), 503)
+            }
+            Err(other) => panic!("upgrade inesperado: {other}"),
+        }
+        assert!(Instant::now() < deadline, "WebSocket não liberou vaga");
+        sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn websocket_rejects_oversized_messages_without_stopping_http() {
+    use tungstenite::{Message, protocol::frame::coding::CloseCode};
+    let dir = project();
+    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let credential = wait_credential(&mut engine, &token_file(dir.path()));
+    let mut socket = connect_events(&credential, 0);
+    socket
+        .send(Message::Text("x".repeat(64 * 1024 + 1).into()))
+        .unwrap();
+    loop {
+        match socket.read().unwrap() {
+            Message::Close(Some(frame)) => {
+                assert_eq!(frame.code, CloseCode::Size);
+                break;
+            }
+            Message::Ping(_) => socket.flush().unwrap(),
+            other => panic!("mensagem inesperada: {other:?}"),
+        }
+    }
+    let addr = authority(&credential);
+    assert_eq!(exchange(addr, "GET /v1/engine", addr, "").0, 200);
 }
 
 #[test]
@@ -516,6 +1006,31 @@ fn corrupt_workspace_database_does_not_break_other_projects() {
             .join(".orchestrator/data/orchestrator.db")
             .exists()
     );
+
+    use orchestrator_runtime::{
+        models::TaskRecord,
+        repository::{Event, Repository},
+        workspace::database_path,
+    };
+    use tungstenite::{Message, protocol::frame::coding::CloseCode};
+    let mut healthy_socket = connect_events(&b, 0);
+    let mut broken_socket = connect_events(&a, 0);
+    match broken_socket.read().unwrap() {
+        Message::Close(Some(frame)) => assert_eq!(frame.code, CloseCode::Error),
+        other => panic!("esperava close 1011 do banco inválido, recebi {other:?}"),
+    }
+    let root = dunce::canonicalize(healthy.path()).unwrap();
+    let database = database_path(&root);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&database).unwrap();
+    let task = TaskRecord::new(
+        "Evento após falha no outro projeto",
+        &root.to_string_lossy(),
+    );
+    repo.create(&task).unwrap();
+    repo.add_event(&task.id, &Event::new("healthy", serde_json::json!({})))
+        .unwrap();
+    assert_eq!(next_stream_event(&mut healthy_socket)["task_id"], task.id);
 }
 
 #[cfg(unix)]
@@ -999,6 +1514,342 @@ fn http_cancel_persists_reason_without_changing_terminal_status() {
         saved.error.as_deref(),
         Some("falha anterior | cancel: pedido do usuário")
     );
+}
+
+fn queue_regression(interrupted: bool) {
+    use common::{Server, TestProject, calls, text};
+    use orchestrator_runtime::{
+        checkpoint::Owner, models::TaskRecord, repository::Repository, state::TaskState,
+        workspace::database_path,
+    };
+    use serde_json::json;
+
+    let dir = TestProject(project());
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let database = database_path(&root);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&database).unwrap();
+    let mut front = TaskRecord::new("Tarefa interrompida", &root.to_string_lossy());
+    if interrupted {
+        front.status = TaskState::Executing;
+        repo.create(&front).unwrap();
+        let mut owner = Owner::claim(&root, &front.id).unwrap();
+        owner.park();
+        drop(owner);
+    }
+    let objective = "Grave o arquivo da tarefa que aguardava na fila";
+    let mut queued = TaskRecord::new(objective, &root.to_string_lossy());
+    queued.status = TaskState::Queued;
+    repo.create(&queued).unwrap();
+    let ai = Server::holding(vec![
+        text("1. Gravar o resultado"),
+        calls(&[("write_file", json!({"path":"resultado.txt","content":"certo"}))]),
+        text(&json!({"status":"done","summary":"gravei","remaining":[],"question":"","options":[]}).to_string()),
+        text(&json!({"approved":true,"score":1.0,"blocking_issues":[],"non_blocking_issues":[],"summary":"conferi"}).to_string()),
+    ], 0);
+    let mut engine = start_with_ai(&root, &ai);
+    if interrupted {
+        let credential = wait_credential(&mut engine, &token_file(&root));
+        let (status, body) = post_json(
+            authority(&credential),
+            &format!("/v1/tasks/{}/cancel", front.id),
+            &workspace_auth(&credential),
+            "{}",
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "CANCELLED");
+    } else {
+        let control = wait_credential(
+            &mut engine,
+            &token_file(&root).with_file_name("engine-server-control.json"),
+        );
+        let auth = format!(
+            "X-Orchestrator-Control-Token: {}\r\n",
+            control["token"].as_str().unwrap()
+        );
+        assert_eq!(
+            post_json(authority(&control), "/v1/shutdown", &auth, ""),
+            (409, json!({"error":"work_active"}))
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ai.is_holding() {
+        assert!(
+            Instant::now() < deadline,
+            "a tarefa da fila não chegou ao modelo"
+        );
+        sleep(Duration::from_millis(25));
+    }
+    ai.release();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let row = repo.require(&queued.id).unwrap();
+        if row.status.is_terminal() {
+            assert_eq!(row.status, TaskState::Completed, "{:?}", row.error);
+            break;
+        }
+        assert!(Instant::now() < deadline, "a tarefa da fila não terminou");
+        sleep(Duration::from_millis(25));
+    }
+    let requests = ai.finish();
+    assert!(requests[0]["input"].to_string().contains(objective));
+}
+
+#[test]
+fn shutdown_starts_ready_queue_head_and_refuses_to_stop() {
+    queue_regression(false);
+}
+
+#[test]
+fn http_cancel_interrupted_task_starts_queue_head() {
+    queue_regression(true);
+}
+
+#[test]
+fn shutdown_respects_queue_launch_reservation() {
+    use orchestrator_runtime::{
+        models::TaskRecord, repository::Repository, state::TaskState, workspace::database_path,
+    };
+    use serde_json::json;
+
+    let dir = project();
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let database = database_path(&root);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&database).unwrap();
+    let mut task = TaskRecord::new("Tarefa com reserva de início", &root.to_string_lossy());
+    task.status = TaskState::Queued;
+    task.analysis = Some(json!({"queue_launch_at": chrono::Utc::now().timestamp() + 3600}));
+    repo.create(&task).unwrap();
+    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let control = wait_credential(
+        &mut engine,
+        &token_file(&root).with_file_name("engine-server-control.json"),
+    );
+    let auth = format!(
+        "X-Orchestrator-Control-Token: {}\r\n",
+        control["token"].as_str().unwrap()
+    );
+    let shutdown = || post_json(authority(&control), "/v1/shutdown", &auth, "");
+    assert_eq!(shutdown(), (409, json!({"error":"work_active"})));
+    task.analysis = None;
+    repo.save(&mut task).unwrap();
+    let (status, body) = shutdown();
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["queued_tasks"], 1);
+}
+
+#[test]
+fn http_cancel_records_reason_for_completed_task_without_error() {
+    use orchestrator_runtime::{
+        models::TaskRecord, repository::Repository, state::TaskState, workspace::database_path,
+    };
+    use serde_json::json;
+
+    let dir = project();
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let database = database_path(&root);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&database).unwrap();
+    let mut task = TaskRecord::new("Tarefa encerrada sem erro", &root.to_string_lossy());
+    task.status = TaskState::Completed;
+    repo.create(&task).unwrap();
+    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let credential = wait_credential(&mut engine, &token_file(&root));
+    let reason = "pedido registrado após a conclusão";
+    let (status, body) = post_json(
+        authority(&credential),
+        &format!("/v1/tasks/{}/cancel", task.id),
+        &workspace_auth(&credential),
+        &json!({"reason":reason}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "COMPLETED");
+    assert_eq!(body["error"], reason);
+    let saved = repo.require(&task.id).unwrap();
+    assert!(saved.cancel_requested);
+    assert_eq!(saved.error.as_deref(), Some(reason));
+}
+
+#[test]
+fn shutdown_leaves_queue_durable_when_launch_fails() {
+    use orchestrator_runtime::{
+        models::TaskRecord, repository::Repository, state::TaskState, workspace::database_path,
+    };
+
+    let dir = common::TestProject(project());
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let database = database_path(&root);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut task = TaskRecord::new("Tarefa que deve continuar na fila", &root.to_string_lossy());
+    task.status = TaskState::Queued;
+    Repository::open(&database).unwrap().create(&task).unwrap();
+    fs::write(database.with_file_name("logs"), b"not a directory").unwrap();
+    let ai = common::Server::start(vec![]);
+    let mut engine = start_with_ai(&root, &ai);
+    let control = wait_credential(
+        &mut engine,
+        &token_file(&root).with_file_name("engine-server-control.json"),
+    );
+    let auth = format!(
+        "X-Orchestrator-Control-Token: {}\r\n",
+        control["token"].as_str().unwrap()
+    );
+    let (status, body) = post_json(authority(&control), "/v1/shutdown", &auth, "");
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["status"], "shutting_down");
+    assert_eq!(body["queued_tasks"], 1);
+    assert!(
+        body["warning"]
+            .as_str()
+            .is_some_and(|warning| !warning.is_empty())
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = engine.0.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline, "o servidor não encerrou");
+        sleep(Duration::from_millis(25));
+    }
+    let saved = Repository::open(&database)
+        .unwrap()
+        .require(&task.id)
+        .unwrap();
+    assert_eq!(saved.status, TaskState::Queued);
+    assert!(
+        saved
+            .analysis
+            .as_ref()
+            .is_none_or(|value| value.get("queue_launch_at").is_none())
+    );
+    assert!(ai.finish().is_empty());
+}
+
+#[test]
+fn idle_shutdown_preserves_queue_when_launch_fails() {
+    use orchestrator_runtime::{
+        models::TaskRecord, repository::Repository, state::TaskState, workspace::database_path,
+    };
+
+    let dir = common::TestProject(project());
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let config = root.join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("policies.json"),
+        r#"{"engine_server_idle_timeout_seconds":5}"#,
+    )
+    .unwrap();
+    let database = database_path(&root);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut task = TaskRecord::new(
+        "Tarefa que deve sobreviver à parada por ociosidade",
+        &root.to_string_lossy(),
+    );
+    task.status = TaskState::Queued;
+    Repository::open(&database).unwrap().create(&task).unwrap();
+    fs::write(database.with_file_name("logs"), b"not a directory").unwrap();
+    let ai = common::Server::start(vec![]);
+    let mut engine = start_with_ai(&root, &ai);
+    let publication = token_file(&root);
+    wait_credential(&mut engine, &publication);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = engine.0.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a falha de lançamento impediu a parada por ociosidade"
+        );
+        sleep(Duration::from_millis(25));
+    }
+    assert!(!publication.exists());
+    let saved = Repository::open(&database)
+        .unwrap()
+        .require(&task.id)
+        .unwrap();
+    assert_eq!(saved.status, TaskState::Queued);
+    assert!(
+        saved
+            .analysis
+            .as_ref()
+            .is_none_or(|value| value.get("queue_launch_at").is_none())
+    );
+    assert!(ai.finish().is_empty());
+}
+
+#[test]
+fn http_create_reports_invalid_policies_without_disclosing_contents() {
+    use orchestrator_runtime::workspace::database_path;
+    use serde_json::json;
+
+    let dir = common::TestProject(project());
+    let ai = common::Server::start(vec![]);
+    let mut engine = start_with_ai(dir.path(), &ai);
+    let credential = wait_credential(&mut engine, &token_file(dir.path()));
+    let config = dir.path().join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    let marker = uuid::Uuid::new_v4().to_string();
+    fs::write(config.join("policies.json"), format!("{{{marker}")).unwrap();
+    let (status, body) = post_json(
+        authority(&credential),
+        "/v1/tasks",
+        &workspace_auth(&credential),
+        &json!({"objective":"Confira a falha de leitura das políticas"}).to_string(),
+    );
+    assert_eq!(status, 500);
+    assert_eq!(body["error"], "workspace_operation_failed");
+    assert!(!body.to_string().contains(&marker));
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("policies.json"))
+    );
+    assert!(!database_path(dir.path()).exists());
+    assert!(ai.finish().is_empty());
+}
+
+#[test]
+fn http_cancel_preserves_other_columns_written_during_transition() {
+    use orchestrator_runtime::{
+        models::TaskRecord, repository::Repository, state::TaskState, workspace::database_path,
+    };
+
+    let root = project();
+    let path = dunce::canonicalize(root.path()).unwrap();
+    let database = database_path(&path);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut task = TaskRecord::new("Tarefa para cancelar", &path.to_string_lossy());
+    task.status = TaskState::Queued;
+    Repository::open(&database).unwrap().create(&task).unwrap();
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER cancel_updates_iteration AFTER UPDATE OF status ON tasks
+         WHEN OLD.status <> NEW.status AND NEW.status = 'CANCELLED'
+         BEGIN UPDATE tasks SET iteration = 7 WHERE id = NEW.id; END;",
+        )
+        .unwrap();
+    let mut engine = Engine(server_command(&path).spawn().unwrap());
+    let credential = wait_credential(&mut engine, &token_file(&path));
+    let (status, body) = post_json(
+        authority(&credential),
+        &format!("/v1/tasks/{}/cancel", task.id),
+        &workspace_auth(&credential),
+        "{}",
+    );
+    assert_eq!(status, 200, "{body}");
+    let saved = Repository::open(&database)
+        .unwrap()
+        .require(&task.id)
+        .unwrap();
+    assert_eq!(saved.status, TaskState::Cancelled);
+    assert_eq!(saved.iteration, 7);
+    assert_eq!(body["iteration"], 7);
 }
 
 #[test]

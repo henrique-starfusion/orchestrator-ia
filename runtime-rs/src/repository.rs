@@ -188,6 +188,27 @@ impl Repository {
         Ok(Some(Self { conn }))
     }
 
+    /// Abre a conexão de replay somente quando o primeiro escritor já criou a tabela.
+    pub(crate) fn open_event_reader(path: &Path) -> Result<Option<Self>> {
+        match std::fs::metadata(path) {
+            Ok(_) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_millis(50))?;
+        let ready: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'task_events')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !ready {
+            return Ok(None);
+        }
+        check_schema(&conn, path)?;
+        Ok(Some(Self { conn }))
+    }
+
     pub fn create(&mut self, task: &TaskRecord) -> Result<()> {
         let tx = self.write()?;
         insert_task(&tx, task)?;
@@ -215,11 +236,12 @@ impl Repository {
     }
 
     /// Fotografia da atividade, sem fazer manutenção da fila nem alterar o banco.
-    pub(crate) fn activity(&self, project: &str) -> Result<(usize, usize, bool)> {
+    pub(crate) fn activity(&self, project: &str) -> Result<(usize, usize, bool, usize)> {
         let tx = self.conn.unchecked_transaction()?;
+        let cutoff = adoption_cutoff();
         let mut running = 0;
         let mut occupied = false;
-        scan_occupancy(&tx, project, "", &adoption_cutoff(), |blocker| {
+        scan_occupancy(&tx, project, "", &cutoff, |blocker| {
             occupied = true;
             if matches!(blocker.reason, "starting" | "running" | "finishing") {
                 running += 1;
@@ -241,7 +263,19 @@ impl Repository {
         } else {
             0
         };
-        Ok((running, pending, !occupied && !launching))
+        let orphan_count: i64 = tx.query_row(
+            "SELECT count(*) FROM tasks WHERE project_path = ?1 AND status = 'RECEIVED' \
+             AND cancel_requested = 0 AND created_at < ?2",
+            params![project, cutoff],
+            |row| row.get(0),
+        )?;
+        let orphan_count = usize::try_from(orphan_count).unwrap_or(usize::MAX);
+        Ok((
+            running,
+            pending,
+            !occupied && !launching,
+            queued.len().saturating_add(orphan_count),
+        ))
     }
 
     /// Fila FIFO do projeto.
@@ -603,6 +637,24 @@ impl Repository {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Anota o pedido de cancelamento sem sobrescrever dados gravados pelo executor.
+    pub(crate) fn record_cancel_request(&mut self, id: &str, reason: &str) -> Result<TaskRecord> {
+        let tx = self.write()?;
+        let task = get_task(&tx, id)?.ok_or_else(|| Error::TaskNotFound(id.to_owned()))?;
+        let error = match task.error.as_deref() {
+            None | Some("") => reason.to_owned(),
+            Some(error) if !error.contains(reason) => format!("{error} | cancel: {reason}"),
+            Some(error) => error.to_owned(),
+        };
+        tx.execute(
+            "UPDATE tasks SET cancel_requested = 1, error = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, error, db_now()],
+        )?;
+        let updated = get_task(&tx, id)?.ok_or_else(|| Error::TaskNotFound(id.to_owned()))?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub(crate) fn end_abandoned(&mut self, id: &str, reason: &str) -> Result<TaskRecord> {
