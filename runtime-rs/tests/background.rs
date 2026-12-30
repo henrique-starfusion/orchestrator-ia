@@ -14,10 +14,148 @@ use std::{
 };
 use tempfile::TempDir;
 
-fn project() -> TempDir {
+struct TestChild(Child);
+
+trait SpawnGuarded {
+    fn spawn_guarded(&mut self) -> std::io::Result<TestChild>;
+}
+
+impl SpawnGuarded for Command {
+    fn spawn_guarded(&mut self) -> std::io::Result<TestChild> {
+        self.spawn().map(TestChild)
+    }
+}
+
+impl std::ops::Deref for TestChild {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for TestChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl TestChild {
+    fn wait_with_output(mut self) -> std::io::Result<Output> {
+        std::thread::scope(|scope| {
+            fn read(pipe: Option<impl Read>) -> std::io::Result<Vec<u8>> {
+                let mut bytes = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    pipe.read_to_end(&mut bytes)?;
+                }
+                Ok(bytes)
+            }
+            drop(self.stdin.take());
+            let stdout = self.stdout.take();
+            let stderr = self.stderr.take();
+            let stdout = scope.spawn(move || read(stdout));
+            let stderr = scope.spawn(move || read(stderr));
+            let status = self.wait()?;
+            Ok(Output {
+                status,
+                stdout: stdout.join().unwrap()?,
+                stderr: stderr.join().unwrap()?,
+            })
+        })
+    }
+}
+
+impl Drop for TestChild {
+    fn drop(&mut self) {
+        if !matches!(self.try_wait(), Ok(Some(_))) {
+            let _ = self.kill();
+            let _ = self.wait();
+        }
+    }
+}
+
+struct TestProject(TempDir);
+
+impl TestProject {
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for TestProject {
+    fn drop(&mut self) {
+        clean_workers(self.path());
+    }
+}
+
+fn clean_workers(project: &Path) {
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+    let database = database_path(project);
+    if !database.is_file() {
+        return;
+    }
+    let Ok(mut repo) = Repository::open(&database) else {
+        return;
+    };
+    let Ok(tasks) = repo.list_tasks(1000) else {
+        return;
+    };
+    for task in &tasks {
+        if !task.status.is_terminal() {
+            let _ = repo.cancel(&task.id, "fim do teste");
+        }
+    }
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut signalled = std::collections::BTreeSet::new();
+    loop {
+        let mut held = false;
+        for task in &tasks {
+            let path = database
+                .with_file_name("runs")
+                .join(format!("{}.lock", task.id));
+            let Ok(lock) = fs::File::open(path) else {
+                continue;
+            };
+            if !matches!(lock.try_lock_shared(), Err(fs::TryLockError::WouldBlock)) {
+                continue;
+            }
+            held = true;
+            let Ok(events) = repo.list_events(&task.id) else {
+                continue;
+            };
+            let Some(pid) = events
+                .iter()
+                .rev()
+                .find(|event| event.kind == "loop_progress")
+                .and_then(|event| event.data["pid"].as_u64())
+                .filter(|pid| *pid > 0)
+            else {
+                continue;
+            };
+            if !matches!(lock.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
+                || !signalled.insert(pid)
+            {
+                continue;
+            }
+            let pid = pid.to_string();
+            let _ = if cfg!(windows) {
+                Command::new("taskkill")
+                    .args(["/T", "/F", "/PID", &pid])
+                    .output()
+            } else {
+                Command::new("kill").args(["-9", &pid]).output()
+            };
+        }
+        if !held || Instant::now() >= until {
+            break;
+        }
+        sleep(Duration::from_millis(20));
+    }
+}
+
+fn project() -> TestProject {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join(".orchestrator")).unwrap();
-    dir
+    TestProject(dir)
 }
 
 fn replies() -> Vec<Reply> {
@@ -92,7 +230,7 @@ fn assert_delivered(project: &Path, id: &str) {
 }
 
 struct Client {
-    server: Child,
+    server: TestChild,
     output: BufReader<ChildStdout>,
 }
 
@@ -104,7 +242,7 @@ impl Client {
             .stdout(Stdio::piped());
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        let mut server = command.spawn().unwrap();
+        let mut server = command.spawn_guarded().unwrap();
         let output = BufReader::new(server.stdout.take().unwrap());
         Self { server, output }
     }
@@ -276,7 +414,7 @@ fn cli_and_mcp_queue_in_fifo_order_and_watch_follows_the_handoff() {
             "60",
         ])
         .stdout(Stdio::piped())
-        .spawn()
+        .spawn_guarded()
         .unwrap();
     let mut lines = BufReader::new(watch.stdout.take().unwrap());
     let mut queued = String::new();
@@ -607,7 +745,7 @@ fn ctrl_c_cancels_a_foreground_run_and_removes_its_checkpoint() {
     let host = Server::holding(replies().into_iter().take(2).collect(), 1);
     let mut child = command(dir.path(), &host.url)
         .args(["run", "--prompt", "Grave o valor"])
-        .spawn()
+        .spawn_guarded()
         .unwrap();
     wait_for("executor", || host.is_holding());
     let database = database_path(dir.path());
@@ -871,7 +1009,7 @@ fn watch_shows_each_step_until_the_task_ends() {
     // Com o modelo retido: o que já aconteceu na etapa e a espera em andamento.
     let mut live = watch(dir.path(), &host.url, id, &[])
         .stdout(Stdio::piped())
-        .spawn()
+        .spawn_guarded()
         .unwrap();
     let mut lines = BufReader::new(live.stdout.take().unwrap());
     let mut shown = String::new();
@@ -895,7 +1033,7 @@ fn watch_shows_each_step_until_the_task_ends() {
     // Zero é sem limite: segue até a tarefa terminar.
     let mut unlimited = watch(dir.path(), &host.url, id, &["--timeout", "0"])
         .stdout(Stdio::null())
-        .spawn()
+        .spawn_guarded()
         .unwrap();
     sleep(Duration::from_millis(500));
     assert_eq!(unlimited.try_wait().unwrap(), None);
@@ -959,7 +1097,7 @@ fn foreground_run_waits_for_the_project_and_keeps_stdout_as_json() {
         .args(["run", "--json", "--prompt", "Grave o valor"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_guarded()
         .unwrap();
     let mut stderr = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
@@ -1004,7 +1142,7 @@ fn ctrl_c_cancels_only_the_queued_foreground_run() {
     let mut child = command(path, &host.url)
         .args(["run", "--json", "--prompt", "Outra tarefa"])
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_guarded()
         .unwrap();
     let mut stderr = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
@@ -1068,7 +1206,7 @@ fn ctrl_c_ends_only_the_watch() {
     let id = task["task_id"].as_str().unwrap();
     let mut live = watch(dir.path(), &host.url, id, &[])
         .stdout(Stdio::piped())
-        .spawn()
+        .spawn_guarded()
         .unwrap();
     let mut line = String::new();
     let mut lines = BufReader::new(live.stdout.take().unwrap());
@@ -1088,7 +1226,7 @@ fn a_closed_error_output_does_not_stop_the_task() {
         .args(["run", "--json", "--prompt", "Grave o valor"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_guarded()
         .unwrap();
     drop(child.stderr.take());
     let output = child.wait_with_output().unwrap();
@@ -1221,4 +1359,259 @@ fn an_interrupted_task_can_be_cancelled() {
     assert_eq!(done["status"], "CANCELLED");
     let runs = dir.path().join(".orchestrator/data/runs");
     assert_eq!(fs::read_dir(runs).unwrap().count(), 0);
+}
+
+#[test]
+fn cli_cancel_of_interrupted_task_starts_next_without_mcp_polling() {
+    let dir = project();
+    let path = dir.path();
+    let host = Server::holding(
+        std::iter::once(text("resposta perdida"))
+            .chain(replies())
+            .collect(),
+        0,
+    );
+    let mut client = Client::open(command(path, &host.url));
+    let front = client.ok("orchestrator_run", json!({"objective": "Grave o valor"}));
+    let front = front["task_id"].as_str().unwrap();
+    wait_for("planejador", || host.is_holding());
+    kill_worker(path, front);
+    wait_for("interrompida", || {
+        query(path, "status", front)["interrupted"] == true
+    });
+    let next = client.ok("orchestrator_run", json!({"objective": "Grave o valor"}));
+    assert_eq!(next["status"], "QUEUED");
+    let output = command(path, &host.url)
+        .args(["cancel", front])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(query(path, "status", front)["status"], "CANCELLED");
+    host.release();
+    assert_delivered(path, next["task_id"].as_str().unwrap());
+    host.finish();
+}
+
+#[test]
+fn cli_cancel_without_host_warns_only_when_work_is_pending() {
+    let dir = project();
+    let path = dir.path();
+    let host = Server::holding(replies(), 0);
+    let mut client = Client::open(command(path, &host.url));
+    let front = client.ok("orchestrator_run", json!({"objective": "Grave o valor"}));
+    let front = front["task_id"].as_str().unwrap();
+    wait_for("planejador", || host.is_holding());
+    kill_worker(path, front);
+    wait_for("interrompida", || {
+        query(path, "status", front)["interrupted"] == true
+    });
+    let next = client.ok("orchestrator_run", json!({"objective": "Grave o valor"}));
+    let next = next["task_id"].as_str().unwrap();
+    let cancel = |id| {
+        let output = command(path, &host.url)
+            .env("ORCHESTRATOR_AI_HOST_CONFIG", path.join("missing.env"))
+            .args(["cancel", id])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(query(path, "status", id)["status"], "CANCELLED");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let warning = cancel(front);
+    assert!(
+        warning.contains(next)
+            && warning.contains("não foi iniciada")
+            && warning.contains("orchestrator_status"),
+        "{warning}"
+    );
+    assert_eq!(query(path, "status", next)["status"], "QUEUED");
+    assert!(cancel(next).is_empty());
+}
+
+#[test]
+fn mcp_status_adopts_a_received_task_after_the_start_window() {
+    use orchestrator_runtime::{
+        models::TaskRecord, repository::Repository, workspace::database_path,
+    };
+
+    let dir = project();
+    let path = dir.path();
+    let host = Server::start(replies());
+    let database = database_path(path);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&database).unwrap();
+    let mut task = TaskRecord::new("Grave o valor", &path.to_string_lossy());
+    task.constraints.maximum_duration_seconds = 180;
+    repo.create(&task).unwrap();
+    rusqlite::Connection::open(database)
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET created_at = datetime('now', '-2 minutes') WHERE id = ?1",
+            [&task.id],
+        )
+        .unwrap();
+    assert_eq!(query(path, "status", &task.id)["status"], "RECEIVED");
+    let mut client = Client::open(command(path, &host.url));
+    client.ok("orchestrator_status", json!({"task_id": task.id}));
+    assert_delivered(path, &task.id);
+    host.finish();
+}
+
+#[test]
+fn watch_stops_after_repeated_queue_lookup_errors() {
+    use orchestrator_runtime::{
+        models::TaskRecord,
+        repository::{Repository, WhenBusy},
+        workspace::database_path,
+    };
+
+    let dir = project();
+    let path = dir.path();
+    let host = Server::start(vec![]);
+    let database = database_path(path);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&database).unwrap();
+    let project_name = path.to_string_lossy();
+    repo.create(&TaskRecord::new("Frente", &project_name))
+        .unwrap();
+    let watched = TaskRecord::new("Acompanhar", &project_name);
+    let corrupt = TaskRecord::new("Inválida", &project_name);
+    for task in [&watched, &corrupt] {
+        repo.register(task, WhenBusy::Queue).unwrap();
+    }
+    rusqlite::Connection::open(database)
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET languages_json = 'not json' WHERE id = ?1",
+            [&corrupt.id],
+        )
+        .unwrap();
+    let output = watch(path, &host.url, &watched.id, &["--timeout", "30"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Banco de dados"),
+        "{output:?}"
+    );
+    host.finish();
+}
+
+#[test]
+fn background_resume_reports_the_blocker_and_preserves_the_interruption() {
+    use orchestrator_runtime::{
+        checkpoint::Owner, models::TaskRecord, repository::Repository, state::TaskState,
+        workspace::database_path,
+    };
+
+    let dir = project();
+    let path = dir.path();
+    let host = Server::start(vec![]);
+    let database = database_path(path);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&database).unwrap();
+    let name = path.to_string_lossy();
+    let mut stopped = TaskRecord::new("Retomar", &name);
+    stopped.status = TaskState::Planning;
+    repo.create(&stopped).unwrap();
+    let mut owner = Owner::claim(path, &stopped.id).unwrap();
+    owner.park();
+    drop(owner);
+    let mut blocker = TaskRecord::new("Aguardando resposta", &name);
+    blocker.status = TaskState::WaitingForUser;
+    repo.create(&blocker).unwrap();
+
+    let output = command(path, &host.url)
+        .args(["resume", &stopped.id, "--background"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains(&blocker.id) && !error.contains("não deu sinal"),
+        "{error}"
+    );
+    assert_eq!(query(path, "status", &stopped.id)["interrupted"], true);
+
+    let mut client = Client::open(command(path, &host.url));
+    let (error, failed) = client.call("orchestrator_resume", json!({"task_id": stopped.id}));
+    assert!(
+        failed && error.contains(&blocker.id) && !error.contains("não deu sinal"),
+        "{error}"
+    );
+    assert_eq!(query(path, "status", &stopped.id)["interrupted"], true);
+    assert!(host.finish().is_empty());
+}
+
+#[test]
+fn late_fresh_worker_does_not_resume_a_task_waiting_for_an_answer() {
+    use orchestrator_runtime::{
+        models::TaskRecord, repository::Repository, state::TaskState, workspace::database_path,
+    };
+
+    let dir = project();
+    let path = dir.path();
+    let host = Server::start(vec![]);
+    let database = database_path(path);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&database).unwrap();
+    let mut task = TaskRecord::new("Aguardando resposta", &path.to_string_lossy());
+    task.status = TaskState::WaitingForUser;
+    repo.create(&task).unwrap();
+    let before = repo.list_events(&task.id).unwrap().len();
+    let output = command(path, &host.url)
+        .args(["work", &task.id, "--fresh", "--project"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        repo.require(&task.id).unwrap().status,
+        TaskState::WaitingForUser
+    );
+    assert_eq!(repo.list_events(&task.id).unwrap().len(), before);
+    assert!(host.finish().is_empty());
+}
+
+#[test]
+fn guards_clean_up_the_watch_and_detached_worker_on_unwind() {
+    use orchestrator_runtime::workspace::database_path;
+
+    let host = Server::holding(replies(), 0);
+    let dir = project();
+    let path = dir.path().to_owned();
+    let mut client = Client::open(command(&path, &host.url));
+    let task = client.ok("orchestrator_run", json!({"objective": "Grave o valor"}));
+    let id = task["task_id"].as_str().unwrap();
+    wait_for("planejador", || host.is_holding());
+    let lock = fs::File::open(
+        database_path(&path)
+            .with_file_name("runs")
+            .join(format!("{id}.lock")),
+    )
+    .unwrap();
+    assert!(matches!(
+        lock.try_lock_shared(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(client);
+    let mut child = watch(&path, &host.url, id, &[])
+        .stdout(Stdio::piped())
+        .spawn_guarded()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    assert_ne!(lines.read_line(&mut line).unwrap(), 0);
+    let unwind = std::panic::catch_unwind(move || {
+        let _dir = dir;
+        let _child = child;
+        panic!("falha simulada");
+    });
+    assert!(unwind.is_err());
+    wait_for("trava liberada", || lock.try_lock_shared().is_ok());
+    let (send, eof) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(std::io::copy(&mut lines, &mut std::io::sink()));
+    });
+    assert!(eof.recv_timeout(Duration::from_secs(30)).unwrap().is_ok());
 }

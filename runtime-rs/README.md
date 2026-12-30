@@ -214,7 +214,9 @@ se ela terminou com sucesso.
 
 Cada projeto executa uma tarefa por vez. `run` e `orchestrator_run` enfileiram
 por ordem de chegada; use `run --no-queue` ou `queue: false` no MCP para recusar
-se o projeto estiver ocupado. `run` em primeiro plano mostra a posição na saída
+se o projeto estiver ocupado. Se a tarefa anterior já terminou e ainda está
+soltando a trava, a recusa espera brevemente e, se necessário, pede nova tentativa.
+`run` em primeiro plano mostra a posição na saída
 de erro e espera a vez. `run --background` e `orchestrator_run` voltam com o ID,
 a posição e a tarefa da frente. O tempo de fila não conta no prazo de execução.
 
@@ -223,7 +225,22 @@ pergunta, interrupção ou pausa segura a fila; `task status`, `task watch` e
 `orchestrator_status` mostram o bloqueio e como liberar a fila. `task watch`
 continua acompanhando quando a tarefa começa. `cancel` também remove uma tarefa
 que ainda não começou. Se a fila ficar parada, um novo `run` ou `orchestrator_status`
-pode iniciar a próxima. `task list`, `task status` e `task watch` só leem.
+pode iniciar a próxima. Sem configuração do ai-host, o cancelamento continua
+valendo e a saída de erro avisa se há tarefa pendente e como avançar a fila.
+`resume --background` informa o motivo se a retomada for recusada.
+`task list`, `task status` e `task watch` só leem.
+
+Ao avançar a fila, o runtime adota também tarefas em `RECEIVED` há pelo menos
+30 segundos, sem dono e sem pedido de cancelamento, por ordem de chegada. Isso
+inclui tarefas antigas esquecidas no banco.
+
+```sh
+orchestrator-runtime-rs run --background --prompt "Crie um README para este projeto"
+orchestrator-runtime-rs run --no-queue --prompt "Revise o README deste projeto"
+```
+
+Para cancelar uma tarefa, rode `orchestrator-runtime-rs cancel ID`, substituindo
+`ID` pelo identificador que `run --background` devolveu.
 
 Após 15 minutos sem sinal, uma tarefa sem trava ou com trava solta e sem retomada
 possível pode ser encerrada no próximo avanço da fila. Enquanto o dono mantém a
@@ -268,7 +285,7 @@ orquestrador do projeto, que as migrações dele o convertem.
 | Eventos com sequência e Runs (0.4.87) | pronto |
 | Cadeia de estágios em `subtasks` (0.4.88) | encerra a do Python; ainda não cria a própria |
 | Engine Server (0.4.89) | falta |
-| Teste com o ai-host real | falta |
+| Teste com o ai-host real | usado no Windows nas rodadas deste repositório |
 | Skills, regras e agentes do projeto nos prompts, aprendizado na memória, execução paralela | falta |
 | Segundo plano, `task status`, `task result`, `health` | pronto |
 | Servidor MCP | executar e acompanhar: pronto; análise, delegação e busca na memória faltam |

@@ -303,21 +303,19 @@ pub fn follow(repo: &Repository, project: &Path, id: &str, options: &Options) ->
     let end = loop {
         match reader.step(repo, project) {
             Ok(Some(end)) => break end,
-            Ok(None) => {
-                failures = 0;
-                match repo.queue_place(id) {
-                    Ok(place) => {
-                        if place != last_place
-                            && let Some(place) = &place
-                        {
-                            notice(&view::queue_message(place))?;
-                        }
-                        last_place = place;
+            Ok(None) => match repo.queue_place(id) {
+                Ok(place) => {
+                    failures = 0;
+                    if place != last_place
+                        && let Some(place) = &place
+                    {
+                        notice(&view::queue_message(place))?;
                     }
-                    Err(Error::Database(_)) if failures < MAX_FAILURES => failures += 1,
-                    Err(error) => return Err(error),
+                    last_place = place;
                 }
-            }
+                Err(Error::Database(_)) if failures < MAX_FAILURES => failures += 1,
+                Err(error) => return Err(error),
+            },
             // O banco pode estar ocupado: a próxima leitura continua do mesmo ponto.
             Err(Error::Database(_)) if failures < MAX_FAILURES => failures += 1,
             Err(error) => return Err(error),

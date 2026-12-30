@@ -459,3 +459,110 @@ fn criteria() {
     .unwrap();
     assert_eq!(both.kind, CriterionKind::Evidence);
 }
+
+#[test]
+fn interrupt_cleanup_releases_the_queue_before_process_exit() {
+    use orchestrator_runtime::{
+        checkpoint::{Owner, clean_owned_run_for_exit},
+        repository::{Registration, WhenBusy},
+        workspace::database_path,
+    };
+    use std::{sync::mpsc, time::Duration};
+
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let project = path.to_str().unwrap();
+        let mut repo = Repository::open(&path.join("o.db")).unwrap();
+        let lost = abandoned_task(path, &mut repo, TaskState::Executing, 1);
+        let front = TaskRecord::new("Frente", project);
+        let owner = Owner::claim(path, &front.id).unwrap();
+        let runs = database_path(path).with_file_name("runs");
+        std::fs::write(runs.join(format!("{}.lock", lost.id)), []).unwrap();
+        repo.create(&front).unwrap();
+        let next = TaskRecord::new("Próxima", project);
+        assert!(matches!(
+            repo.register(&next, WhenBusy::Queue).unwrap(),
+            Registration::Queued(_)
+        ));
+        repo.cancel(&front.id, "teste").unwrap();
+        assert!(repo.claim_next(project, "").unwrap().is_none());
+        let cleanup = clean_owned_run_for_exit(path, &front.id);
+        assert_eq!(repo.claim_next(project, "").unwrap().unwrap().id, next.id);
+        assert!(!runs.join(format!("{}.lock", front.id)).exists());
+        drop(cleanup);
+        drop(owner);
+        send.send(()).unwrap();
+    });
+    receive.recv_timeout(Duration::from_secs(30)).unwrap();
+}
+
+#[test]
+fn no_queue_reports_finishing_without_suggesting_cancellation() {
+    use orchestrator_runtime::{
+        checkpoint::Owner,
+        repository::{Registration, WhenBusy},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let project = path.to_str().unwrap();
+    let mut repo = Repository::open(&path.join("o.db")).unwrap();
+    let mut front = TaskRecord::new("Terminada", project);
+    front.status = TaskState::Completed;
+    repo.create(&front).unwrap();
+    let owner = Owner::claim(path, &front.id).unwrap();
+    let next = TaskRecord::new("Próxima", project);
+    let error = repo.register(&next, WhenBusy::Refuse).unwrap_err();
+    assert!(
+        matches!(&error, Error::WorkspaceFinishing { id, status: TaskState::Completed } if id == &front.id)
+    );
+    assert!(!error.to_string().contains("cancel"));
+    assert!(repo.get(&next.id).unwrap().is_none());
+    drop(owner);
+    assert_eq!(
+        repo.register(&next, WhenBusy::Refuse).unwrap(),
+        Registration::Ready
+    );
+}
+
+#[test]
+fn no_queue_waits_for_the_owner_of_a_finished_task() {
+    use orchestrator_runtime::{
+        checkpoint::Owner,
+        repository::{Registration, WhenBusy},
+    };
+    use std::{sync::mpsc, time::Duration};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let database = path.join("o.db");
+    let mut repo = Repository::open(&database).unwrap();
+    let mut front = TaskRecord::new("Terminada", path.to_str().unwrap());
+    front.status = TaskState::Completed;
+    repo.create(&front).unwrap();
+    let owner = Owner::claim(path, &front.id).unwrap();
+    let next = TaskRecord::new("Próxima", &front.project_path);
+    let (ready, entered) = mpsc::channel();
+    let (send, result) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        ready.send(()).unwrap();
+        send.send(repo.register(&next, WhenBusy::Refuse)).unwrap();
+    });
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    let early = result.recv_timeout(Duration::from_millis(200));
+    drop(owner);
+    assert!(
+        matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+        "{early:?}"
+    );
+    assert_eq!(
+        result
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap()
+            .unwrap(),
+        Registration::Ready
+    );
+    thread.join().unwrap();
+}

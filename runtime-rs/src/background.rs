@@ -20,6 +20,10 @@ const START_LIMIT: Duration = Duration::from_secs(20);
 /// O que `launch` escreve quando não conseguiu sair do job do Windows.
 pub const TIED: &str = "tied";
 
+pub fn safe_start_error(error: &Error, host: Option<&AiHost>) -> String {
+    redact::hide(&error.to_string(), host.map(AiHost::token))
+}
+
 pub fn log_path(project: &Path, id: &str) -> PathBuf {
     let data = database_path(project).with_file_name("logs");
     data.join(format!("{id}.log"))
@@ -36,6 +40,12 @@ pub fn start(
     let before = repo.last_sequence(&task.id)?;
     let mut launch = Command::new(env::current_exe()?);
     launch.args(["launch", &task.id, "--project"]).arg(project);
+    if matches!(
+        task.status,
+        crate::state::TaskState::Received | crate::state::TaskState::Queued
+    ) {
+        launch.arg("--fresh");
+    }
     let output = process::run(&mut launch, START_LIMIT, None)?;
     if !output.success() {
         let reason = String::from_utf8_lossy(&output.stderr);
@@ -48,7 +58,15 @@ pub fn start(
     let started = Instant::now();
     loop {
         // Pelo evento, e não pelo estado: uma tarefa retomada volta logo ao que estava.
-        if !repo.event_page(&task.id, before, 1)?.is_empty() {
+        if let Some(event) = repo.event_page(&task.id, before, 1)?.into_iter().next() {
+            if event.kind == "start_refused" {
+                return Err(Error::Background(
+                    event.data["error"]
+                        .as_str()
+                        .unwrap_or("início recusado")
+                        .to_owned(),
+                ));
+            }
             return Ok((repo.require(&task.id)?, warning));
         }
         if started.elapsed() > START_LIMIT {
@@ -65,8 +83,19 @@ pub fn start(
 /// Tenta avançar a fila sem esperar o primeiro evento do executor.
 /// Erros de disparo não mudam o resultado da tarefa que liberou o projeto.
 pub fn advance(project: &Path, ignore: &str) {
-    let Ok(host) = AiHost::from_env() else {
-        return;
+    let host = match AiHost::from_env() {
+        Ok(host) => host,
+        Err(error) => {
+            if let Ok(Some(repo)) = Repository::open_read_only(&database_path(project))
+                && let Ok(Some(id)) = repo.next_pending_id(&project.to_string_lossy())
+            {
+                let message = redact::hide(&error.to_string(), None);
+                eprintln!(
+                    "[AVISO] a tarefa {id} não foi iniciada: {message}. Corrija a configuração do ai-host e use um novo `run` ou `orchestrator_status` para avançar a fila."
+                );
+            }
+            return;
+        }
     };
     if let Err(error) = advance_queue(project, ignore) {
         let message = redact::hide(&error.to_string(), Some(host.token()));
@@ -82,7 +111,7 @@ fn advance_queue(project: &Path, ignore: &str) -> Result<()> {
     keep_stdio_private();
     // Não usa process::run: no Ctrl+C os comandos do executor já foram bloqueados.
     let status = Command::new(env::current_exe()?)
-        .args(["launch", &task.id, "--project"])
+        .args(["launch", &task.id, "--fresh", "--project"])
         .arg(project)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -98,14 +127,19 @@ fn advance_queue(project: &Path, ignore: &str) -> Result<()> {
 }
 
 /// Abre `work` desligado deste processo. Falso quando ele continua no mesmo job do Windows.
-pub fn launch(project: &Path, id: &str) -> Result<bool> {
+pub fn launch(project: &Path, id: &str, fresh: bool) -> Result<bool> {
     let path = log_path(project, id);
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
     let log = fs::File::options().create(true).append(true).open(path)?;
     let mut work = Command::new(env::current_exe()?);
-    work.args(["work", id, "--project"])
+    if fresh {
+        work.arg("work").arg("--fresh");
+    } else {
+        work.arg("work");
+    }
+    work.args([id, "--project"])
         .arg(project)
         .current_dir(project)
         .stdin(Stdio::null())

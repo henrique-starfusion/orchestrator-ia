@@ -163,10 +163,14 @@ impl Flow<'_> {
         if let Some(current) = &current
             && current.status != task.status
         {
-            return Err(Error::Usage(format!(
-                "a tarefa {id} passou a {} enquanto esta execução começava",
-                current.status
-            )));
+            if task.status == TaskState::Received && current.status == TaskState::Queued {
+                task = current.clone();
+            } else {
+                return Err(Error::Usage(format!(
+                    "a tarefa {id} passou a {} enquanto esta execução começava",
+                    current.status
+                )));
+            }
         }
         // Do banco: a parada pode ter sido gravada depois que `task` foi lida.
         let paused = current.filter(|t| checkpoint::paused(t).is_some());
@@ -207,7 +211,12 @@ impl Flow<'_> {
             analysis.remove(AI_HOST_PAUSED);
             analysis.remove(AI_HOST_RESTARTS);
         }
-        self.repo.admit(&mut task, TransitionNote::new(reason))?;
+        if let Err(error) = self.repo.admit(&mut task, TransitionNote::new(reason)) {
+            if interrupted && !matches!(error, Error::AlreadyTerminal { .. }) {
+                owner.park();
+            }
+            return Err(error);
+        }
         let tracker = Tracker::new(self.host.token());
         tracker.enter(task.status.as_str(), task.iteration);
         let heartbeat = Heartbeat::start(
@@ -1459,8 +1468,6 @@ fn root_entries(project: &Path) -> Vec<String> {
     names
 }
 
-/// O caminho, o comando ou a busca de uma chamada, inteiro: quem mostra oculta os segredos
-/// antes de cortar.
 fn start_tool(tracker: &Tracker, call: &FunctionCall, role: Role, model: &str) -> Option<Value> {
     let tool = tracker.safe(&call.name);
     let target = tracker.safe(&target(&call.arguments));
@@ -1477,6 +1484,8 @@ fn start_tool(tracker: &Tracker, call: &FunctionCall, role: Role, model: &str) -
     }
 }
 
+/// O caminho, o comando ou a busca de uma chamada, inteiro: quem mostra oculta os segredos
+/// antes de cortar.
 fn target(arguments: &str) -> String {
     let value: Value = serde_json::from_str(arguments).unwrap_or_default();
     ["command", "pattern", "path"]

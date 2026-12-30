@@ -9,7 +9,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, TryLockError},
     io,
     path::{Path, PathBuf},
@@ -63,7 +63,7 @@ fn file(project: &Path, id: &str, kind: &str) -> PathBuf {
 }
 
 // Serializa gravações e mudanças de dono com a limpeza de saída.
-static OWNED_RUNS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+static OWNED_RUNS: Mutex<BTreeMap<PathBuf, File>> = Mutex::new(BTreeMap::new());
 
 impl Checkpoint {
     pub fn load(project: &Path, id: &str) -> Result<Option<Self>> {
@@ -111,7 +111,6 @@ pub(crate) fn save_changed_list(
 
 /// Prova de que há um processo executando a tarefa.
 pub struct Owner {
-    _lock: File,
     path: PathBuf,
     parked: bool,
 }
@@ -132,9 +131,8 @@ impl Owner {
             match lock.try_lock() {
                 // Se o dono anterior apagou o arquivo, esta trava já não vale.
                 Ok(()) if path.exists() => {
-                    owned.insert(path.clone());
+                    owned.insert(path.clone(), lock);
                     return Ok(Self {
-                        _lock: lock,
                         path,
                         parked: false,
                     });
@@ -160,7 +158,9 @@ impl Drop for Owner {
     fn drop(&mut self) {
         let mut owned = OWNED_RUNS.lock().unwrap_or_else(PoisonError::into_inner);
         // Antes de soltar a trava: depois dela o arquivo já pode ser de outro dono.
-        if owned.remove(&self.path) && !self.parked {
+        if let Some(_lock) = owned.remove(&self.path)
+            && !self.parked
+        {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -171,12 +171,13 @@ impl Drop for Owner {
 pub fn clean_owned_run_for_exit(
     project: &Path,
     id: &str,
-) -> MutexGuard<'static, BTreeSet<PathBuf>> {
+) -> MutexGuard<'static, BTreeMap<PathBuf, File>> {
     let mut owned = OWNED_RUNS.lock().unwrap_or_else(PoisonError::into_inner);
     let lock = file(project, id, "lock");
-    if owned.remove(&lock) {
+    if let Some(handle) = owned.remove(&lock) {
         Checkpoint::remove(project, id);
-        let _ = fs::remove_file(lock);
+        let _ = fs::remove_file(&lock);
+        drop(handle);
     }
     owned
 }
@@ -255,8 +256,21 @@ pub fn paused(task: &TaskRecord) -> Option<String> {
 /// Limpa uma tarefa depois de confirmar seu encerramento no banco.
 pub(crate) fn discard(project: &Path, id: &str) {
     Checkpoint::remove(project, id);
-    if file(project, id, "lock").exists() {
-        drop(Owner::claim(project, id));
+    // A limpeza de saída pode estar segurando OWNED_RUNS. Não registre outro dono
+    // nem recrie o arquivo de uma tarefa que já foi encerrada.
+    let path = file(project, id, "lock");
+    for _ in 0..4 {
+        let Ok(lock) = File::options().write(true).open(&path) else {
+            break;
+        };
+        match lock.try_lock() {
+            Ok(()) => {
+                let _ = fs::remove_file(&path);
+                break;
+            }
+            Err(TryLockError::WouldBlock) => sleep(Duration::from_millis(10)),
+            Err(TryLockError::Error(_)) => break,
+        }
     }
 }
 

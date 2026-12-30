@@ -83,6 +83,8 @@ enum Command {
         task_id: String,
         #[arg(long)]
         project: String,
+        #[arg(long)]
+        fresh: bool,
     },
     /// Executa uma tarefa já gravada no banco.
     #[command(hide = true)]
@@ -90,6 +92,8 @@ enum Command {
         task_id: String,
         #[arg(long)]
         project: String,
+        #[arg(long)]
+        fresh: bool,
     },
     /// Agente que usa o ai-host e executa as ferramentas nesta máquina.
     #[command(subcommand)]
@@ -368,7 +372,8 @@ fn execute(
                 }
             }
             match run_flow(&host, &mut repo, &project, current.clone(), &mut owner) {
-                Err(error) if current.status == TaskState::Queued && workspace_occupied(&error) => {
+                Err(error) if new && workspace_occupied(&error) => {
+                    background::advance(&project, "");
                     std::thread::sleep(Duration::from_secs(1));
                 }
                 Err(Error::AlreadyTerminal { .. }) if new => continue,
@@ -397,12 +402,13 @@ fn workspace_occupied(error: &Error) -> bool {
         Error::WorkspaceBusy { .. }
             | Error::WorkspaceInterrupted { .. }
             | Error::WorkspaceStopped { .. }
+            | Error::WorkspaceFinishing { .. }
     )
 }
 
 /// O lado que roda em segundo plano. Quem pediu só enxerga o banco, então um erro antes
 /// de o fluxo começar precisa chegar lá.
-fn work(id: &str, project: &str) -> Result<ExitCode> {
+fn work(id: &str, project: &str, fresh_only: bool) -> Result<ExitCode> {
     let project = workspace::resolve_project(Some(project))?;
     let mut repo = Repository::open(&workspace::database_path(&project))?;
     let mut owner = match checkpoint::Owner::claim(&project, id) {
@@ -418,6 +424,14 @@ fn work(id: &str, project: &str) -> Result<ExitCode> {
         if task.status.is_terminal() {
             return Ok(ExitCode::SUCCESS);
         }
+        let fresh = matches!(task.status, TaskState::Received | TaskState::Queued);
+        let interrupted = task.status.is_active() && task.status != TaskState::WaitingForUser;
+        if fresh_only && !fresh {
+            if interrupted {
+                owner.park();
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
         let outcome = AiHost::from_env().and_then(|host| {
             let summary = run_flow(&host, &mut repo, &project, task, &mut owner)?;
             log_summary(&summary, &host);
@@ -426,16 +440,29 @@ fn work(id: &str, project: &str) -> Result<ExitCode> {
         match outcome {
             Ok(summary) => Ok(exit_code(&summary)),
             Err(Error::AlreadyTerminal { .. }) => Ok(ExitCode::SUCCESS),
-            Err(error) if workspace_occupied(&error) => {
+            Err(error) if fresh && workspace_occupied(&error) => {
                 repo.defer_start(id)?;
                 Ok(ExitCode::SUCCESS)
             }
             Err(error) => {
                 let host = AiHost::from_env().ok();
-                show(io::stderr(), &format!("[ERRO] {error}"), host.as_ref());
+                let message = background::safe_start_error(&error, host.as_ref());
+                show(io::stderr(), &format!("[ERRO] {message}"), host.as_ref());
+                if !fresh {
+                    if interrupted {
+                        owner.park();
+                    }
+                    repo.add_event(
+                        id,
+                        &orchestrator_runtime::repository::Event::new(
+                            "start_refused",
+                            serde_json::json!({"error": message}),
+                        ),
+                    )?;
+                    return Ok(ExitCode::FAILURE);
+                }
                 let mut task = repo.require(id)?;
                 if matches!(task.status, TaskState::Received | TaskState::Queued) {
-                    let message = error.to_string();
                     let note = TransitionNote {
                         error: Some(&message),
                         ..TransitionNote::new("não iniciou")
@@ -465,8 +492,8 @@ fn cancel_on_interrupt(project: &Path, id: &str) -> Result<()> {
             .and_then(|mut repo| repo.cancel(&id, "interrompida pelo usuário"))
         {
             Ok(_) | Err(Error::TaskNotFound(_)) => {
-                background::advance(&project, &id);
                 let _owned = checkpoint::clean_owned_run_for_exit(&project, &id);
+                background::advance(&project, "");
                 std::process::exit(130);
             }
             Err(error) => {
@@ -594,13 +621,25 @@ fn run(cli: Cli) -> Result<ExitCode> {
             mcp::serve(project.as_deref(), io::stdin().lock(), io::stdout().lock())?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Launch { task_id, project } => {
-            if !background::launch(&workspace::resolve_project(Some(&project))?, &task_id)? {
+        Command::Launch {
+            task_id,
+            project,
+            fresh,
+        } => {
+            if !background::launch(
+                &workspace::resolve_project(Some(&project))?,
+                &task_id,
+                fresh,
+            )? {
                 writeln!(io::stdout(), "{}", background::TIED)?;
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Work { task_id, project } => work(&task_id, &project),
+        Command::Work {
+            task_id,
+            project,
+            fresh,
+        } => work(&task_id, &project, fresh),
         Command::Cancel { task_id, project } => {
             let project = workspace::resolve_project(project.as_deref())?;
             let database = workspace::database_path(&project);

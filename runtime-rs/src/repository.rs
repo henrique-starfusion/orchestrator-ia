@@ -146,6 +146,7 @@ impl QueueBlocker {
         match reason {
             "interrupted" | "paused" => Error::WorkspaceInterrupted { id, status },
             "stopped" => Error::WorkspaceStopped { id, status },
+            "finishing" => Error::WorkspaceFinishing { id, status },
             _ => Error::WorkspaceBusy {
                 id,
                 status,
@@ -259,7 +260,21 @@ impl Repository {
 
     /// Registra a chegada e, quando necessário, coloca a tarefa na fila na mesma transação.
     pub fn register(&mut self, task: &TaskRecord, when_busy: WhenBusy) -> Result<Registration> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match self.try_register(task, when_busy) {
+                Err(Error::WorkspaceFinishing { .. }) if std::time::Instant::now() < deadline => {
+                    // try_register já encerrou a transação; o dono pode terminar de gravar.
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn try_register(&mut self, task: &TaskRecord, when_busy: WhenBusy) -> Result<Registration> {
         let tx = self.write()?;
+        adopt_orphans(&tx, &task.project_path, &task.id)?;
         let (occupant, abandoned) = occupancy(&tx, &task.project_path, &task.id)?;
         let queued = queued_tasks(&tx, &task.project_path)?;
         let front = occupant.or_else(|| queued.first().map(queued_blocker));
@@ -323,6 +338,7 @@ impl Repository {
             return Err(occupant.refusal());
         }
         if !current.as_ref().is_some_and(|t| t.status.is_active()) {
+            adopt_orphans(&tx, &task.project_path, &task.id)?;
             let ahead = tx.query_row(
                 "SELECT id FROM tasks WHERE project_path = ?1 AND status = 'QUEUED' AND id <> ?2 \
                  AND ((created_at, rowid) < (SELECT created_at, rowid FROM tasks WHERE id = ?2) \
@@ -359,6 +375,24 @@ impl Repository {
         Ok(())
     }
 
+    pub(crate) fn next_pending_id(&self, project: &str) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, status = 'QUEUED' FROM tasks WHERE project_path = ?1 AND \
+             (status = 'QUEUED' OR (status = 'RECEIVED' AND cancel_requested = 0 \
+              AND julianday(created_at) <= julianday('now', ?2))) ORDER BY created_at, rowid",
+        )?;
+        let rows = stmt.query_map(params![project, adoption_age()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })?;
+        for row in rows {
+            let (id, queued) = row?;
+            if queued || checkpoint::lock_state(Path::new(project), &id) != LockState::Held {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn queue_place(&self, id: &str) -> Result<Option<QueuePlace>> {
         let task = self.require(id)?;
         if task.status != TaskState::Queued {
@@ -378,6 +412,7 @@ impl Repository {
     /// Reserva somente a cabeça da fila. Uma queda antes de `admit` não tira a tarefa da fila.
     pub fn claim_next(&mut self, project: &str, ignore: &str) -> Result<Option<TaskRecord>> {
         let tx = self.write()?;
+        adopt_orphans(&tx, project, ignore)?;
         let (occupant, abandoned) = occupancy(&tx, project, ignore)?;
         end_abandoned_tasks(&tx, &abandoned)?;
         let mut next = None;
@@ -896,6 +931,33 @@ fn get_task(conn: &Connection, id: &str) -> Result<Option<TaskRecord>> {
             task_from_row,
         )
         .optional()?)
+}
+
+fn adoption_age() -> String {
+    format!("-{QUEUE_LEASE_SECONDS} seconds")
+}
+
+/// Adota na mesma transação que decide quem ocupa o projeto.
+fn adopt_orphans(conn: &Connection, project: &str, ignore: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {TASK_COLUMNS} FROM tasks WHERE project_path = ?1 AND id <> ?2 \
+         AND status = 'RECEIVED' AND cancel_requested = 0 \
+         AND julianday(created_at) <= julianday('now', ?3) ORDER BY created_at, rowid"
+    ))?;
+    let candidates = stmt
+        .query_map(params![project, ignore, adoption_age()], task_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for mut task in candidates {
+        if checkpoint::lock_state(Path::new(project), &task.id) != LockState::Held {
+            transition(
+                conn,
+                &mut task,
+                TaskState::Queued,
+                TransitionNote::new("orphan_adopted"),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn queued_tasks(conn: &Connection, project: &str) -> Result<Vec<TaskRecord>> {
