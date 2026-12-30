@@ -31,17 +31,22 @@ pub struct Server {
 impl Server {
     /// Responde na ordem.
     pub fn start(replies: Vec<Reply>) -> Self {
-        Self::launch(replies, None)
+        Self::launch(replies, 0..0)
     }
 
     /// Segura a resposta de índice `held` até `release`: o teste age com a tarefa parada em um
     /// ponto certo, qualquer que seja a velocidade da máquina.
     #[allow(dead_code)] // nem todo arquivo de teste usa
     pub fn holding(replies: Vec<Reply>, held: usize) -> Self {
-        Self::launch(replies, Some(held))
+        Self::launch(replies, held..held + 1)
     }
 
-    fn launch(replies: Vec<Reply>, held: Option<usize>) -> Self {
+    #[allow(dead_code)]
+    pub fn holding_first(replies: Vec<Reply>, count: usize) -> Self {
+        Self::launch(replies, 0..count)
+    }
+
+    fn launch(replies: Vec<Reply>, held: std::ops::Range<usize>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -50,23 +55,29 @@ impl Server {
         let thread = std::thread::spawn(move || {
             let mut replies = replies.into_iter();
             let mut bodies = vec![];
+            let mut pending = Vec::new();
             loop {
+                if seen.released.load(Ordering::SeqCst) {
+                    for (stream, reply) in pending.drain(..) {
+                        let _ = send(stream, reply);
+                    }
+                }
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let unexpected = json!({"error": {"code": "sem_roteiro", "message": ""}});
                         let reply = replies.next().unwrap_or((401, unexpected));
                         let (body, stream) = receive(stream);
-                        let hold = held == Some(bodies.len());
+                        let hold = held.contains(&bodies.len());
                         bodies.push(body);
                         if hold {
-                            seen.holding.store(true, Ordering::SeqCst);
-                            while !seen.released.load(Ordering::SeqCst) {
-                                sleep(Duration::from_millis(2));
+                            pending.push((stream, reply));
+                            if bodies.len() == held.end {
+                                seen.holding.store(true, Ordering::SeqCst);
                             }
+                        } else {
+                            let sent = send(stream, reply);
+                            assert!(sent.is_ok(), "{sent:?}");
                         }
-                        let sent = send(stream, reply);
-                        // Quem fez o pedido retido pode ter sido derrubado.
-                        assert!(hold || sent.is_ok(), "{sent:?}");
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         if seen.stop.load(Ordering::SeqCst) {

@@ -48,6 +48,15 @@ Use orchestrator_delegate somente para pedir uma opinião de leitura a um modelo
 Para alterar código, use orchestrator_run.";
 
 type ActiveDelegations = Arc<Mutex<HashMap<Value, Arc<AtomicBool>>>>;
+const MAX_DELEGATIONS: usize = 4;
+
+struct DelegationSlot(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for DelegationSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Atende até o cliente fechar a entrada. `project` é o padrão e o limite de `workspace`.
 pub fn serve(
@@ -77,6 +86,7 @@ fn serve_input<W: Write + Send + 'static>(
 ) -> Result<()> {
     let mut executable = Some(std::env::current_exe().and_then(File::open));
     let mut fingerprint = None;
+    let slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for line in input.split(b'\n') {
         let line = line?;
         if line.trim_ascii().is_empty() {
@@ -97,7 +107,14 @@ fn serve_input<W: Write + Send + 'static>(
                 let Some(id) = message.get("id").cloned() else {
                     continue;
                 };
-                start_delegate(project, id, &message["params"]["arguments"], output, active)
+                start_delegate(
+                    project,
+                    id,
+                    &message["params"]["arguments"],
+                    output,
+                    active,
+                    &slots,
+                )
             }
             Ok(message) => handle(project, &message, || {
                 fingerprint
@@ -139,6 +156,7 @@ fn start_delegate<W: Write + Send + 'static>(
     arguments: &Value,
     output: &Arc<Mutex<W>>,
     active: &ActiveDelegations,
+    slots: &Arc<std::sync::atomic::AtomicUsize>,
 ) -> Option<Value> {
     if !(id.is_string() || id.is_i64() || id.is_u64()) {
         return Some(
@@ -150,6 +168,16 @@ fn start_delegate<W: Write + Send + 'static>(
             json!({"id": id, "error": {"code": -32600, "message": "id já em uso por uma delegação"}}),
         );
     }
+    // Apenas o loop do servidor reserva vagas; as threads só as liberam.
+    if slots.load(Ordering::Acquire) >= MAX_DELEGATIONS {
+        return Some(delegate_reply(
+            id,
+            format!("Limite de {MAX_DELEGATIONS} delegações simultâneas atingido."),
+            true,
+        ));
+    }
+    slots.fetch_add(1, Ordering::AcqRel);
+    let slot = Arc::new(DelegationSlot(slots.clone()));
     let delegation = match Delegation::prepare(project, arguments) {
         Ok(delegation) => Arc::new(delegation),
         Err(error) => {
@@ -168,13 +196,16 @@ fn start_delegate<W: Write + Send + 'static>(
     let (send, receive) = mpsc::sync_channel(1);
     let worker = delegation.clone();
     let worker_stop = stopped.clone();
+    let worker_slot = slot.clone();
     thread::spawn(move || {
+        let _slot = worker_slot;
         let result = worker.execute(&worker_stop);
         let _ = send.send(result);
     });
     let active = active.clone();
     let output = output.clone();
     thread::spawn(move || {
+        let _slot = slot;
         let expired = || Error::AgentDeadline(delegation.timeout.as_secs());
         let result = loop {
             if stopped.load(Ordering::Acquire) {
@@ -412,7 +443,7 @@ fn tools() -> Value {
         ),
         tool(
             "orchestrator_result",
-            "O que a tarefa entregou: relato, arquivos alterados, testes, veredito e avisos.",
+            "O que a tarefa entregou: relato, arquivos alterados, testes, veredito e avisos. Inclui session_digest e learning_path quando disponíveis.",
             true,
             task(json!({})),
             json!(["task_id"])
@@ -480,7 +511,7 @@ fn tools() -> Value {
                 "objective": text("Pergunta ou objetivo da consulta."), "workspace": workspace,
                 "context": {"type": "object"}, "read_only": {"type": "boolean", "default": true},
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1800, "default": 600},
-                "model": text("Modelo opcional do mesmo provedor que agent.")
+                "model": text("Modelo opcional no formato provedor/modelo (por exemplo, claude/default), do mesmo provedor que agent.")
             }),
             json!(["agent", "role", "objective"])
         ),
@@ -645,14 +676,22 @@ impl Delegation {
         let project = locate(project, args.workspace.as_deref())?;
         let agent = args.agent.trim().to_owned();
         let objective = crate::text::repair_mojibake(&args.objective);
+        if objective.trim().is_empty() || agent.is_empty() {
+            return Err(Error::Usage("informe um objetivo e um agente".into()));
+        }
         let preferred = args.model.as_deref().unwrap_or(&agent).trim();
-        if objective.trim().is_empty()
-            || agent.is_empty()
-            || preferred.is_empty()
-            || provider(preferred) != provider(&agent)
+        if args.model.is_some()
+            && !preferred.split_once('/').is_some_and(|(provider, model)| {
+                !provider.trim().is_empty() && !model.trim().is_empty()
+            })
         {
             return Err(Error::Usage(
-                "informe um objetivo e um agente; o modelo deve ser do mesmo provedor".into(),
+                "model deve usar o formato provedor/modelo, por exemplo claude/default".into(),
+            ));
+        }
+        if provider(preferred) != provider(&agent) {
+            return Err(Error::Usage(
+                "o modelo deve ser do mesmo provedor que agent".into(),
             ));
         }
         let constraints = crate::models::TaskConstraints {
@@ -755,6 +794,11 @@ impl Delegation {
                     started_at: started,
                     text: if result.is_ok() { &summary } else { "" },
                     error: task.error.as_deref(),
+                    status: if status == "timeout" {
+                        "failed"
+                    } else {
+                        status
+                    },
                     timed_out: status == "timeout",
                     changed_files: &Default::default(),
                 },

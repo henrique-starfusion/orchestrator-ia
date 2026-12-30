@@ -107,6 +107,7 @@ pub struct AgentRun<'a> {
     pub started_at: &'a str,
     pub text: &'a str,
     pub error: Option<&'a str>,
+    pub status: &'a str,
     pub timed_out: bool,
     pub changed_files: &'a BTreeSet<String>,
 }
@@ -554,11 +555,7 @@ impl Repository {
                 i64::from(run.timed_out),
                 run.text,
                 run.error.unwrap_or_default(),
-                if run.error.is_some() {
-                    "failed"
-                } else {
-                    "completed"
-                },
+                run.status,
                 dumps(run.changed_files)?,
             ],
         )?;
@@ -671,11 +668,15 @@ impl Repository {
             "documentation": task.documentation_review,
         });
         let tx = self.write()?;
-        tx.execute(
+        let inserted = tx.execute(
             "INSERT INTO memories (task_id, kind, content, meta_json, created_at) \
-             VALUES (?1, 'episode', ?2, ?3, ?4)",
+             SELECT ?1, 'episode', ?2, ?3, ?4 WHERE NOT EXISTS \
+             (SELECT 1 FROM memories WHERE task_id = ?1 AND kind = 'episode')",
             params![task.id, content, dumps(&meta)?, db_now()],
         )?;
+        if inserted == 0 {
+            return Ok(tx.commit()?);
+        }
         tx.execute(
             "INSERT INTO strategy_performance (strategy, runs, successes, failures, avg_score) \
              VALUES (?1, 0, 0, 0, 0.0) ON CONFLICT (strategy) DO NOTHING",
@@ -691,10 +692,62 @@ impl Repository {
         Ok(tx.commit()?)
     }
 
+    pub fn save_learning(
+        &mut self,
+        id: &str,
+        digest: &str,
+        learning: Option<&crate::learnings::Learning>,
+    ) -> Result<TaskRecord> {
+        let tx = self.write()?;
+        let mut task = get_task(&tx, id)?.ok_or_else(|| Error::TaskNotFound(id.into()))?;
+        let mut analysis = task
+            .analysis
+            .take()
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        analysis.insert("session_digest".into(), json!(digest));
+        task.analysis = Some(Value::Object(analysis));
+        tx.execute(
+            "UPDATE tasks SET analysis_json = ?2 WHERE id = ?1",
+            params![id, dumps(&task.analysis)?],
+        )?;
+        if let Some(learning) = learning {
+            let mut meta = serde_json::to_value(learning)?;
+            meta["session_digest"] = json!(digest);
+            let content = learning.content();
+            let meta = dumps(&meta)?;
+            let updated = tx.execute(
+                "UPDATE memories SET content = ?2, meta_json = ?3 WHERE id = \
+                 (SELECT max(id) FROM memories WHERE task_id = ?1 AND kind = 'learning')",
+                params![id, content, meta],
+            )?;
+            if updated == 0 {
+                tx.execute(
+                    "INSERT INTO memories (task_id, kind, content, meta_json, created_at) \
+                     VALUES (?1, 'learning', ?2, ?3, ?4)",
+                    params![id, content, meta, db_now()],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(task)
+    }
+
+    pub(crate) fn learning_roles(
+        &self,
+        id: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT role, model FROM agent_runs WHERE task_id = ?1 AND status = 'completed' ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Memórias com mais palavras em comum com o pedido, entre as 100 mais recentes.
     pub fn search_memories(&self, query: &str, limit: usize) -> Result<Vec<String>> {
         Ok(self
-            .memory_matches(query, &[], limit)?
+            .ranked_memories(query, &["learning".into(), "episode".into()], limit, true)?
             .into_iter()
             .map(|(_, _, content)| content)
             .collect())
@@ -706,30 +759,86 @@ impl Repository {
         types: &[String],
         limit: usize,
     ) -> Result<Vec<(String, Option<String>, String)>> {
-        let query = query.to_lowercase();
+        self.ranked_memories(query, types, limit, false)
+    }
+
+    fn ranked_memories(
+        &self,
+        query: &str,
+        types: &[String],
+        limit: usize,
+        context: bool,
+    ) -> Result<Vec<(String, Option<String>, String)>> {
+        let words = |text: &str| {
+            let mut words = crate::guidance::words(text);
+            words.remove("src");
+            words
+        };
+        let query = words(query);
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.conn.prepare(
-            "SELECT kind, task_id, content FROM memories \
-             WHERE ?1 = '[]' OR kind IN (SELECT value FROM json_each(?1)) \
-             ORDER BY id DESC LIMIT 100",
+            "SELECT m.kind, m.task_id, m.content, m.meta_json FROM memories m \
+             WHERE (?1 = '[]' OR m.kind IN (SELECT value FROM json_each(?1))) \
+             AND (NOT ?2 OR m.kind <> 'episode' OR NOT EXISTS (\
+                 SELECT 1 FROM memories l WHERE l.task_id = m.task_id AND l.kind = 'learning'\
+             )) ORDER BY m.id DESC LIMIT 100",
         )?;
         let contents = stmt
-            .query_map([dumps(types)?], |row| {
+            .query_map(params![dumps(types)?, context], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut scored: Vec<_> = contents
             .into_iter()
-            .filter_map(|item| {
-                let text = item.2.to_lowercase();
-                let hits = query
-                    .split_whitespace()
-                    .filter(|w| text.contains(w))
-                    .count();
-                (hits > 0).then_some((hits, item))
+            .filter_map(|(kind, id, content, raw_meta)| {
+                let meta: Value = raw_meta
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or(Value::Null);
+                let mut terms = id.as_deref().map_or_else(BTreeSet::new, words);
+                if kind == "learning"
+                    && let Some(objective) = meta["objective"].as_str()
+                {
+                    terms.extend(words(objective));
+                    for key in ["files_touched", "blockers"] {
+                        for item in meta[key]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                        {
+                            terms.extend(words(item));
+                        }
+                    }
+                } else {
+                    let text = if kind == "episode" {
+                        content
+                            .split_once(" prompt=")
+                            .map_or(content.as_str(), |(_, prompt)| prompt)
+                    } else {
+                        &content
+                    };
+                    terms.extend(words(text));
+                }
+                let hits = query.intersection(&terms).count();
+                if hits == 0 {
+                    return None;
+                }
+                let content = if context && kind == "learning" {
+                    meta["session_digest"]
+                        .as_str()
+                        .map_or(content, str::to_owned)
+                } else {
+                    content
+                };
+                Some((hits, (kind, id, content)))
             })
             .collect();
         scored.sort_by_key(|(hits, _)| std::cmp::Reverse(*hits));

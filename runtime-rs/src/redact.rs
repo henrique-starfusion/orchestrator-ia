@@ -22,7 +22,7 @@ static RULES: LazyLock<Vec<(Regex, &str, bool)>> = LazyLock::new(|| {
     [
         (r#"(?i)([a-z][a-z0-9+.-]*://)[^\s/"'<>]+@"#.to_owned(), "@"),
         (
-            r#"(?i)(authorization[\x5c"']*\s*[:=]\s*[\x5c"']*)[^"']+"#.to_owned(),
+            r#"(?i)(authorization[\x5c"']*[^\S\r\n]*[:=]\s*[\x5c"']*)(?:(?:basic|bearer)[^\S\r\n]*\r?\n[^\S\r\n]*)?[^"'\r\n]+"#.to_owned(),
             "",
         ),
         (r#"(?i)\b(bearer\s+)[^\s"']+"#.to_owned(), ""),
@@ -93,10 +93,10 @@ fn hide_plain(text: &str, token: Option<&str>) -> String {
     shown
 }
 
-/// Oculta segredos sem achatar a estrutura de um relato. A passagem global é
-/// usada quando um segredo atravessa linhas; nesse caso prevalece a ocultação.
+/// Oculta os valores antes de cortar o texto, mantendo as quebras fora do segredo.
 pub(crate) fn multiline(text: &str, token: Option<&str>) -> String {
-    let mut lines = String::new();
+    let text = ANSI.replace_all(text, "");
+    let mut clean = String::with_capacity(text.len());
     for segment in text.split_inclusive('\n') {
         let (line, ending) = if let Some(line) = segment.strip_suffix("\r\n") {
             (line, "\r\n")
@@ -105,16 +105,10 @@ pub(crate) fn multiline(text: &str, token: Option<&str>) -> String {
         } else {
             (segment, "")
         };
-        lines.push_str(&hide_plain(&plain(line), token));
-        lines.push_str(ending);
+        clean.push_str(&plain(line));
+        clean.push_str(ending);
     }
-    // Compare sem aparar espaços: só a ocultação global deve mudar o resultado.
-    let safe = hide_plain(&plain(text), token);
-    if plain(&lines) == safe {
-        lines
-    } else {
-        safe.trim().to_owned()
-    }
+    hide_plain(&clean, token)
 }
 
 /// `hide` em todos os textos de um JSON.
@@ -237,6 +231,12 @@ mod tests {
         ] {
             assert_eq!(hide(text, Some(FAKE)), text);
         }
+    }
+
+    #[test]
+    fn redacting_a_multiline_secret_preserves_surrounding_lines() {
+        let report = format!("Plano\r\n  secret: 'primeira parte\r\n  {FAKE}'\r\nFim");
+        assert_eq!(multiline(&report, None), "Plano\r\n  secret: ***\r\nFim");
     }
 
     #[test]

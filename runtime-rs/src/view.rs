@@ -329,6 +329,12 @@ pub fn result(repo: &Repository, id: &str) -> Result<Value> {
         sleep(Duration::from_millis(100));
         found = find()?;
     }
+    // A tarefa pode ter encerrado e gravado o digest enquanto esperávamos pelo artefato.
+    let task = if found.is_some() && task.status.is_terminal() {
+        repo.require(id)?
+    } else {
+        task
+    };
     let mut out = json!({
         "task_id": task.id, "status": task.status, "terminal": task.status.is_terminal(),
         "error": task.error, "iteration": task.iteration, "last_score": task.last_score,
@@ -339,6 +345,26 @@ pub fn result(repo: &Repository, id: &str) -> Result<Value> {
             if key != "task_status" {
                 out[key] = value.clone();
             }
+        }
+    }
+    if let Some(digest) = task
+        .analysis
+        .as_ref()
+        .and_then(|analysis| analysis["session_digest"].as_str())
+    {
+        out["session_digest"] = digest.into();
+    }
+    if !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        let path = crate::learnings::relative_path(id);
+        if std::path::Path::new(&task.project_path)
+            .join(&path)
+            .is_file()
+        {
+            out["learning_path"] = path.into();
         }
     }
     if let Some(message) = paused {

@@ -746,6 +746,16 @@ fn mcp_delegate_cancels_on_notification_or_eof() {
                 .and_then(|repo| repo.list_tasks(2).ok())
                 .is_some_and(|tasks| tasks.len() == 1 && tasks[0].status.as_str() == "CANCELLED")
         });
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let status: String = conn
+            .query_row("SELECT status FROM agent_runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(status, "cancelled");
+        let memories: i64 = conn
+            .query_row("SELECT count(*) FROM memories", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(memories, 0);
+        assert!(!dir.path().join(".orchestrator/memory/learnings").exists());
         host.release();
         if notify {
             assert_eq!(client.ask("ping", json!({}))["id"], 7);
@@ -808,6 +818,10 @@ fn mcp_delegate_keeps_stdio_responsive_and_records_only_at_completion() {
     )
     .unwrap();
     assert_eq!(receive()["id"], 1);
+    writeln!(input, "{}", json!({"jsonrpc": "2.0", "id": "review", "method": "tools/call", "params": {"name": "orchestrator_delegate", "arguments": {"agent": "claude", "role": "validator", "objective": "Revise novamente"}}})).unwrap();
+    let duplicate = receive();
+    assert_eq!(duplicate["id"], "review");
+    assert_eq!(duplicate["error"]["code"], -32600, "{duplicate}");
     writeln!(input, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "orchestrator_status", "arguments": {"task_id": "inexistente"}}})).unwrap();
     let status = receive();
     assert_eq!(status["id"], 2);
@@ -833,6 +847,7 @@ fn mcp_delegate_keeps_stdio_responsive_and_records_only_at_completion() {
             .unwrap()
             .contains(".cursor/rules/review.md")
     );
+    assert_eq!(bodies.len(), 1);
     assert!(
         bodies[0]["input"]
             .to_string()
@@ -859,6 +874,168 @@ fn mcp_delegate_rejects_write_access_before_connecting_to_the_host() {
 }
 
 #[test]
+fn mcp_delegate_rejects_recursive_calls_before_contacting_the_model() {
+    let dir = project();
+    let host = Server::start(vec![text("leitura concluída"), text("leitura concluída")]);
+    for (flag, rejected) in [("1", true), ("", false), ("0", false)] {
+        let mut server = command(dir.path(), &host.url);
+        server.env("ORCHESTRATOR_CHILD_AGENT", flag);
+        let mut client = Client::open(server);
+        let (reply, failed) = client.call(
+            "orchestrator_delegate",
+            json!({
+                "agent": "claude", "role": "planner", "objective": "Revise a estrutura do catálogo"
+            }),
+        );
+        assert_eq!(failed, rejected, "{flag:?}: {reply}");
+        if rejected {
+            assert!(reply.contains("recursiva"), "{reply}");
+        }
+    }
+    let bodies = host.finish();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies.iter().all(|body| {
+        body["input"]
+            .to_string()
+            .contains("Revise a estrutura do catálogo")
+    }));
+}
+
+#[test]
+fn mcp_analyze_rejects_a_workspace_outside_the_project() {
+    let dir = project();
+    let outside = project();
+    let mut client = Client::open(command(dir.path(), ""));
+    let (reply, failed) = client.call(
+        "orchestrator_analyze",
+        json!({
+            "objective": "Analise o catálogo", "workspace": outside.path()
+        }),
+    );
+    assert!(failed, "{reply}");
+}
+
+#[test]
+fn mcp_delegate_rejects_a_fifth_concurrent_request() {
+    let dir = project();
+    let host = Server::holding_first(vec![text("revisão concluída"); 4], 4);
+    let Client { mut server, output } = Client::open(command(dir.path(), &host.url));
+    let (send, replies) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in output.lines() {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let receive = || -> Value {
+        let line = replies
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let mut request = |id| {
+        writeln!(
+            server.stdin.as_mut().unwrap(),
+            "{}",
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+                    "name": "orchestrator_delegate", "arguments": {
+                        "agent": "claude", "role": "planner", "objective": "Revise o catálogo"
+                    }
+                }
+            })
+        )
+        .unwrap();
+    };
+    for id in 1..=4 {
+        request(id);
+    }
+    wait_for("quatro pedidos retidos no ai-host", || host.is_holding());
+    request(5);
+    let refused = receive();
+    assert_eq!(refused["id"], 5);
+    assert_eq!(refused["result"]["isError"], true);
+    assert!(refused.to_string().contains("Limite de 4"), "{refused}");
+    host.release();
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let reply = receive();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        ids.push(reply["id"].as_u64().unwrap());
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, [1, 2, 3, 4]);
+    let bodies = host.finish();
+    assert_eq!(bodies.len(), 4);
+    assert!(
+        bodies
+            .iter()
+            .all(|body| body["input"].to_string().contains("Revise o catálogo"))
+    );
+}
+
+#[test]
+fn mcp_delegate_describes_and_requires_a_qualified_model() {
+    let dir = project();
+    let host = Server::start(vec![]);
+    let mut client = Client::open(command(dir.path(), &host.url));
+    let tools = client.ask("tools/list", json!({}));
+    let delegate = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "orchestrator_delegate")
+        .unwrap();
+    assert!(
+        delegate["inputSchema"]["properties"]["model"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("provedor/modelo")
+    );
+    let (reason, failed) = client.call("orchestrator_delegate", json!({"agent":"claude", "role":"planner", "objective":"Revise o projeto", "model":"default"}));
+    assert!(failed && reason.contains("provedor/modelo"), "{reason}");
+    assert!(host.finish().is_empty());
+}
+
+#[test]
+fn result_in_cli_and_mcp_reports_only_available_learning_artifacts() {
+    let dir = project();
+    let host = Server::start(replies());
+    let mut client = Client::open(command(dir.path(), &host.url));
+    let started = client.ok(
+        "orchestrator_run",
+        json!({"objective": "Implemente o valor em valor.txt"}),
+    );
+    let id = started["task_id"].as_str().unwrap();
+    wait_for("resultado e aprendizado publicados", || {
+        let result = query(dir.path(), "result", id);
+        result["report"].is_string() && result["learning_path"].is_string()
+    });
+    let cli = query(dir.path(), "result", id);
+    let mcp = client.ok("orchestrator_result", json!({"task_id": id}));
+    assert_eq!(cli["status"], "COMPLETED");
+    assert!(
+        cli["session_digest"]
+            .as_str()
+            .unwrap()
+            .contains("valor.txt")
+    );
+    for key in ["session_digest", "learning_path"] {
+        assert_eq!(cli[key], mcp[key], "{key}");
+    }
+    let path = dir.path().join(cli["learning_path"].as_str().unwrap());
+    assert!(path.is_file());
+    fs::remove_file(path).unwrap();
+    let result = query(dir.path(), "result", id);
+    assert_eq!(result["session_digest"], cli["session_digest"]);
+    assert!(result.get("learning_path").is_none());
+    let bodies = host.finish();
+    assert!(bodies[0]["input"].to_string().contains("valor.txt"));
+}
+
+#[test]
 fn mcp_memory_filters_before_limiting_and_hides_before_truncation() {
     use orchestrator_runtime::{repository::Repository, workspace::database_path};
 
@@ -870,8 +1047,15 @@ fn mcp_memory_filters_before_limiting_and_hides_before_truncation() {
     let tx = conn.transaction().unwrap();
     let insert = "INSERT INTO memories (kind, task_id, content) VALUES (?1, ?2, ?3)";
     for _ in 0..55 {
-        tx.execute(insert, ("episode", "task-example", "regressão antiga"))
-            .unwrap();
+        tx.execute(
+            insert,
+            (
+                "episode",
+                "task-example",
+                "regressão antiga de catálogo com dados para revisão",
+            ),
+        )
+        .unwrap();
     }
     let marker = ["seg", "redo"].concat();
     let content = format!("regressão {} {marker} fim", "x".repeat(385));
@@ -911,6 +1095,13 @@ fn mcp_memory_filters_before_limiting_and_hides_before_truncation() {
     let excerpt = entries[0]["content"].as_str().unwrap();
     assert!(excerpt.chars().count() <= 401);
     assert!(!excerpt.contains("segr"), "fragmento do segredo no trecho");
+    for query in ["de com para", "gress"] {
+        let result = client.ok(
+            "orchestrator_memory_search",
+            json!({"query": query, "types": ["episode"]}),
+        );
+        assert_eq!(result["results"], json!([]), "{query}: {result}");
+    }
     assert!(host.finish().is_empty());
 }
 

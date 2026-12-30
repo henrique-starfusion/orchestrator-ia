@@ -196,6 +196,8 @@ fn frontmatter(lines: &[&str]) -> Meta {
                 || (next.starts_with('#') && quote.is_none())
                 || lines[i].starts_with(char::is_whitespace)
                 || (key == "globs" && (next == "]" || next.starts_with("- ")))
+                || (value.is_empty() && (next == "-" || next.starts_with("- ")))
+                || (value.starts_with('[') && next == "]")
             {
                 i += 1;
             } else {
@@ -238,7 +240,11 @@ fn frontmatter(lines: &[&str]) -> Meta {
             "alwaysapply" => match scalar(value).filter(|_| quote.is_none()) {
                 Some(value) if value.eq_ignore_ascii_case("true") => meta.always = true,
                 Some(value) if value.eq_ignore_ascii_case("false") => meta.always = false,
-                Some("") => (),
+                Some("")
+                    if !extra.iter().any(|line| {
+                        let line = line.trim();
+                        line == "-" || line.starts_with("- ")
+                    }) => {}
                 _ => ignored = true,
             },
             "globs" => {
@@ -417,8 +423,8 @@ fn discover(root: &Path, folders: &[&'static str], kind: Kind) -> Vec<Entry> {
     result
 }
 
-fn words(text: &str) -> BTreeSet<String> {
-    const STOP: &str = "para como sobre todos todas quando porque projeto arquivo arquivos usar deve esse essa isso mais pode fazer regra regras padrao padrão padroes padrões with that this from your have will";
+pub(crate) fn words(text: &str) -> BTreeSet<String> {
+    const STOP: &str = "com que uma dos das por sem não nao são sao nas nos pelo pela aos the and for are was not para como sobre todos todas quando porque projeto arquivo arquivos usar deve esse essa isso mais pode fazer regra regras padrao padrão padroes padrões with that this from your have will";
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|word| word.chars().count() >= 3)
         .map(str::to_lowercase)
@@ -436,6 +442,50 @@ fn extensions(language: &str) -> &[&str] {
         "csharp" => &["cs", "csproj"],
         _ => &[],
     }
+}
+
+fn brace_paths(glob: &str) -> Vec<String> {
+    const LIMIT: usize = 64;
+    let mut paths = vec![glob.to_owned()];
+    for _ in 0..LIMIT {
+        let Some((index, open)) = paths
+            .iter()
+            .enumerate()
+            .find_map(|(index, path)| path.find('{').map(|open| (index, open)))
+        else {
+            return paths;
+        };
+        let path = paths.swap_remove(index);
+        let mut depth = 0;
+        let mut parts = Vec::new();
+        let mut start = open + 1;
+        let mut end = None;
+        for (offset, ch) in path[start..].char_indices() {
+            let at = open + 1 + offset;
+            match ch {
+                '{' => depth += 1,
+                '}' if depth == 0 => {
+                    parts.push(&path[start..at]);
+                    end = Some(at);
+                    break;
+                }
+                '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(&path[start..at]);
+                    start = at + 1;
+                }
+                _ => (),
+            }
+            if parts.len() + paths.len() >= LIMIT {
+                return Vec::new();
+            }
+        }
+        let Some(end) = end else { return Vec::new() };
+        for part in parts {
+            paths.push(format!("{}{part}{}", &path[..open], &path[end + 1..]));
+        }
+    }
+    Vec::new()
 }
 
 fn score(
@@ -457,36 +507,44 @@ fn score(
     };
     let matches = |path: &str| patterns.matched(path, false).is_ignore();
     let mut filenames = GitignoreBuilder::new(root);
+    let mut language_paths = GitignoreBuilder::new(root);
     for glob in &entry.meta.globs {
-        if glob.starts_with('!') {
-            continue;
-        }
-        let mut depth = 0_usize;
-        let mut start = 0;
-        for (index, ch) in glob.char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => depth = depth.saturating_sub(1),
-                '/' if depth == 0 => start = index + 1,
-                _ => (),
+        for path in brace_paths(glob) {
+            let unnegated = path.strip_prefix('!').unwrap_or(&path);
+            let tail = unnegated.rsplit('/').next().unwrap_or_default();
+            let identifies_name = tail.chars().any(|ch| !matches!(ch, '*' | '?' | '.'));
+            if !identifies_name && tail.contains('.') {
+                continue;
+            }
+            let _ = language_paths.add_line(None, &path);
+            // A directory-scoped exclusion must not become a global filename exclusion.
+            let filename_pattern = if path.starts_with('!') {
+                unnegated.strip_prefix("**/").unwrap_or(unnegated)
+            } else {
+                tail
+            };
+            if identifies_name && !filename_pattern.contains('/') {
+                if path.starts_with('!') {
+                    let _ = filenames.add_line(None, &format!("!{filename_pattern}"));
+                } else {
+                    let _ = filenames.add_line(None, filename_pattern);
+                }
             }
         }
-        let tail = &glob[start..];
-        if start > 0 && tail.chars().any(|ch| !matches!(ch, '*' | '?')) {
-            let _ = filenames.add_line(None, tail);
-        }
     }
+    let language_paths = language_paths.build().ok();
     let filenames = filenames.build().ok();
     let language_match = languages
         .iter()
         .flat_map(|lang| extensions(lang))
         .any(|ext| {
             let sample = format!("sample.{ext}");
-            matches(&sample)
-                || matches(&format!("src/{sample}"))
-                || filenames
-                    .as_ref()
-                    .is_some_and(|patterns| patterns.matched(&sample, false).is_ignore())
+            language_paths.as_ref().is_some_and(|patterns| {
+                patterns.matched(&sample, false).is_ignore()
+                    || patterns.matched(format!("src/{sample}"), false).is_ignore()
+            }) || filenames
+                .as_ref()
+                .is_some_and(|patterns| patterns.matched(&sample, false).is_ignore())
         });
     relevant
         + 3 * usize::from(language_match)
@@ -724,6 +782,44 @@ mod tests {
                 &BTreeSet::new(),
             );
             assert_eq!(found.rules, expected, "{language}");
+        }
+    }
+
+    #[test]
+    fn unknown_frontmatter_key_accepts_an_unindented_list() {
+        let meta = frontmatter(&["tags:", "- teste", "description: Convenções locais"]);
+        assert!(meta.ignored.is_empty(), "{:?}", meta.ignored);
+        assert_eq!(meta.description, "Convenções locais");
+    }
+
+    #[test]
+    fn language_scoring_handles_braced_paths_and_ignores_generic_extensions() {
+        let root = Path::new(".");
+        let languages = ["python".into()];
+        for (globs, expected) in [
+            (&["{backend,api}/**/*.py"][..], 3),
+            (&["{backend/**,api/**}/*.py"][..], 3),
+            (&["{backend/**/*.py,api/**/*.py}"][..], 3),
+            (&["*.{py,rs}"][..], 3),
+            (&["docs/*.*"][..], 0),
+            (&["**/*.*"][..], 0),
+            (&["backend/**/*.py", "!backend/migrations/*.py"][..], 3),
+            (&["backend/**/*.py", "!*.py"][..], 0),
+            (&["backend/**/*.py", "!**/*.py"][..], 0),
+        ] {
+            let entry = Entry {
+                path: String::new(),
+                folder: "",
+                meta: Meta {
+                    globs: globs.iter().map(|glob| (*glob).into()).collect(),
+                    ..Meta::default()
+                },
+            };
+            assert_eq!(
+                score(root, &entry, &BTreeSet::new(), &languages, &BTreeSet::new()),
+                expected,
+                "{globs:?}"
+            );
         }
     }
 

@@ -42,6 +42,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect();
             println!("{}", serde_json::to_string(&rows)?);
         }
+        "learning" => {
+            use orchestrator_runtime::learnings::Learning;
+            let (mut learning, limit): (Learning, usize) = serde_json::from_reader(io::stdin())?;
+            learning.recommend();
+            let digest = learning.digest(limit);
+            learning.export(Path::new(&args[2]), &digest)?;
+            println!(
+                "{}",
+                json!({
+                    "learning": learning,
+                    "digest": digest,
+                    "markdown": learning.markdown(&digest),
+                    "content": learning.content(),
+                })
+            );
+        }
+        "read-learning" => {
+            let repo = Repository::open(Path::new(&args[2]))?;
+            println!("{}", json!(repo.search_memories(&args[3], 3)?));
+        }
         "integrity" => {
             let input: Vec<String> = serde_json::from_reader(io::stdin())?;
             let rows: Vec<_> = input.iter().map(|diff| integrity::analyze(diff)).collect();

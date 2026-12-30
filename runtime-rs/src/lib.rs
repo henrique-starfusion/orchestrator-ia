@@ -17,6 +17,7 @@ pub mod git_workspace;
 pub mod guidance;
 pub mod integrity;
 pub mod json;
+pub mod learnings;
 pub mod loops;
 pub mod mcp;
 pub mod models;

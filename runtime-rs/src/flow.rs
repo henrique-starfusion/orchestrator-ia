@@ -421,7 +421,8 @@ impl Flow<'_> {
                     return Ok(()); // quem encerrou já registrou
                 }
                 run.task = self.repo.cancel(&run.task.id, "cancel requested")?;
-                self.repo.add_episode(&run.task, STRATEGY)
+                self.remember(run);
+                Ok(())
             }
             error => {
                 let message = crate::redact::hide(&error.to_string(), Some(self.host.token()));
@@ -432,7 +433,8 @@ impl Flow<'_> {
                 match self.repo.transition(&mut run.task, TaskState::Failed, note) {
                     Ok(()) => {
                         self.event(run, "task_failed", None, json!({"error": message}))?;
-                        self.repo.add_episode(&run.task, STRATEGY)
+                        self.remember(run);
+                        Ok(())
                     }
                     // Outro processo encerrou a tarefa neste meio-tempo.
                     Err(Error::AlreadyTerminal { .. }) => {
@@ -476,7 +478,11 @@ impl Flow<'_> {
         self.repo.save(&mut run.task)?;
 
         self.move_to(run, TaskState::RetrievingMemory, "memory lookup", None)?;
-        run.memories = self.repo.search_memories(&run.task.prompt, 3)?;
+        let memories = self.repo.search_memories(&run.task.prompt, 3)?;
+        run.memories = memories
+            .into_iter()
+            .map(|memory| crate::redact::multiline(&memory, Some(self.host.token())))
+            .collect();
 
         self.move_to(run, TaskState::Planning, "planning", None)?;
         let models = serde_json::to_value(&self.models)?;
@@ -1240,6 +1246,7 @@ impl Flow<'_> {
                         })),
                     );
                 }
+                Activity::RetryWait => {}
                 Activity::Retry(retry) => {
                     let wait = retry.wait.as_secs_f64();
                     let what = format!(
@@ -1329,6 +1336,11 @@ impl Flow<'_> {
                 started_at: &started_at,
                 text: attempt.result.as_deref().unwrap_or_default(),
                 error: error.as_deref(),
+                status: match &attempt.result {
+                    Ok(_) => "completed",
+                    Err(Error::CancelRequested) => "cancelled",
+                    Err(_) => "failed",
+                },
                 timed_out: matches!(attempt.result, Err(Error::AgentDeadline(_))),
                 changed_files: &attempt.changed_files,
             },
@@ -1394,7 +1406,145 @@ impl Flow<'_> {
             _ => "task_incomplete",
         };
         self.event(run, kind, None, json!({"reason": reason}))?;
-        self.repo.add_episode(&run.task, STRATEGY)
+        self.remember(run);
+        Ok(())
+    }
+
+    fn remember(&mut self, run: &mut Run) {
+        let token = Some(self.host.token());
+        let safe = |s: &str| crate::redact::multiline(s, token);
+        let line = |s: &str| safe(s).split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut episode = run.task.clone();
+        episode.prompt = safe(&episode.prompt);
+        if let Some(doc) = episode.documentation_review.as_mut() {
+            crate::redact::value(doc, token);
+        }
+        if let Err(error) = self.repo.add_episode(&episode, STRATEGY) {
+            run.done.warnings.insert(line(&format!(
+                "Não foi possível gravar o episódio: {error}"
+            )));
+        }
+        if !self.policies.context_compaction_enabled {
+            return;
+        }
+        let result = (|| -> Result<()> {
+            let roles: std::collections::BTreeMap<_, _> = self
+                .repo
+                .learning_roles(&run.task.id)?
+                .into_iter()
+                .map(|(role, model)| (line(&role), line(&model)))
+                .collect();
+            let mut decisions = Vec::new();
+            if !roles.is_empty() {
+                decisions.push(format!(
+                    "roles={}",
+                    roles
+                        .iter()
+                        .map(|(r, m)| format!("{r}:{m}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            decisions.push(format!("strategy={STRATEGY}"));
+            let skills_used: BTreeSet<_> = self
+                .repo
+                .list_events(&run.task.id)?
+                .iter()
+                .filter(|event| event.kind == "routing_decided")
+                .flat_map(|event| {
+                    event.data["selected_skills"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                })
+                .filter_map(Value::as_str)
+                .map(line)
+                .collect();
+            let tests: Vec<_> = run
+                .done
+                .tests
+                .iter()
+                .map(|test| crate::learnings::TestSummary {
+                    command: line(&test.label()),
+                    status: test.status.to_owned(),
+                })
+                .collect();
+            let mut blockers: Vec<_> = run
+                .done
+                .verdict
+                .iter()
+                .flat_map(|v| &v.blocking_issues)
+                .filter(|issue| {
+                    !["Teste falhou: ", "Falhas novas em ", validation::SUITE_CUT]
+                        .iter()
+                        .any(|prefix| issue.description.starts_with(prefix))
+                        && !run.done.tests.iter().any(|test| {
+                            test.failure_kind == Some("not_compared")
+                                && issue
+                                    .description
+                                    .starts_with(&format!("{}: ", test.label()))
+                        })
+                })
+                .map(|issue| {
+                    line(&format!("{}: {}", issue.id, issue.description))
+                        .chars()
+                        .take(400)
+                        .collect()
+                })
+                .collect();
+            blockers.extend(
+                run.done
+                    .tests
+                    .iter()
+                    .zip(&tests)
+                    .filter(|(test, _)| test.is_blocking())
+                    .map(|(_, test)| format!("{}: {}", test.command, test.status)),
+            );
+            let mut learning = crate::learnings::Learning {
+                task_id: run.task.id.clone(),
+                objective: episode.prompt,
+                status: run.task.status.as_str().into(),
+                success: run.task.status == TaskState::Completed,
+                score: run.task.last_score,
+                task_type: line(&run.task.task_type),
+                strategy: Some(STRATEGY.into()),
+                roles,
+                decisions,
+                skills_used: skills_used.into_iter().collect(),
+                files_touched: run
+                    .done
+                    .changed
+                    .iter()
+                    .filter(|path| !agent::is_runtime_state(path))
+                    .map(|path| line(path))
+                    .collect(),
+                tests,
+                blockers,
+                recommendations: vec![],
+                documentation: episode.documentation_review.unwrap_or_else(|| json!({})),
+            };
+            learning.recommend();
+            let save = self.policies.save_learning_before_compact;
+            let digest = learning.digest(self.policies.digest_max_chars);
+            run.task = self
+                .repo
+                .save_learning(&run.task.id, &digest, save.then_some(&learning))?;
+            if save {
+                learning.export(self.project, &digest)?;
+                let _ = self.event(
+                    run,
+                    "memory_updated",
+                    None,
+                    json!({"learning_path": crate::learnings::relative_path(&run.task.id)}),
+                );
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            run.done.warnings.insert(line(&format!(
+                "Não foi possível gravar o aprendizado: {error}"
+            )));
+        }
     }
 
     fn model(&self, role: Role) -> &str {

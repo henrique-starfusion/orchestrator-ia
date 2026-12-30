@@ -54,6 +54,52 @@ fn result_of(body: &Value, call_id: &str) -> String {
 }
 
 #[test]
+fn cancellation_during_host_backoff_prevents_another_request() {
+    use orchestrator_runtime::agent::Activity;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(vec![(504, json!({"error": {"message": "temporário"}}))]);
+    let host = AiHost::new(
+        &server.url,
+        concat!("seg", "redo"),
+        None,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let job = Job {
+        guidance: None,
+        role: Role::Planner,
+        model: "codex/default",
+        prompt: "Revise o catálogo",
+        project: dir.path(),
+        timeout: Duration::from_secs(60),
+        max_rounds: 5,
+        format: None,
+    };
+    let mut announced = false;
+    let mut polls = 0;
+    let result = agent::attempt(&host, &job, &mut |activity| {
+        match activity {
+            Activity::Retry(_) => announced = true,
+            Activity::RetryWait => {
+                assert!(announced);
+                polls += 1;
+                if polls == 2 {
+                    return Err(Error::CancelRequested);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(result.result, Err(Error::CancelRequested)));
+    let bodies = server.finish();
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0]["input"].to_string().contains("Revise o catálogo"));
+}
+
+#[test]
 fn edits_locally_and_reports_what_changed() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("a.txt"), "um\r\ndois\r\ntres\r\n").unwrap();

@@ -163,7 +163,27 @@ fn project_guidance_respects_skill_limits_and_convention_precedence() {
             ],
             &mut |_| {},
         );
-        assert_eq!(outcome.unwrap().task.status, TaskState::Completed);
+        let summary = outcome.unwrap();
+        assert_eq!(summary.task.status, TaskState::Completed);
+        let repo = Repository::open(&database_path(path)).unwrap();
+        assert!(
+            repo.list_events(&summary.task.id)
+                .unwrap()
+                .iter()
+                .any(|event| {
+                    event.kind == "routing_decided"
+                        && event.data["ignored_fields"]
+                            .as_array()
+                            .is_some_and(|fields| {
+                                fields.iter().any(|field| {
+                                    field.as_str().is_some_and(|field| {
+                                        field.contains(".cursor/rules/invalid.md")
+                                            && field.contains("linha")
+                                    })
+                                })
+                            })
+                })
+        );
         for (role_index, body) in bodies.iter().enumerate() {
             let instructions = body["instructions"].as_str().unwrap();
             for (expected, marker) in ["FALLBACK_CONVENTIONS", "ROOT_CLAUDE", "ROOT_AGENTS"]
@@ -657,7 +677,281 @@ fn plans_develops_tests_validates_and_corrects() {
     assert_eq!(count(dir.path(), "test_runs"), 3);
     assert_eq!(count(dir.path(), "validation_rounds"), 2);
     assert_eq!(count(dir.path(), "agent_runs"), 5);
-    assert_eq!(count(dir.path(), "memories"), 1);
+    let memories: Vec<String> = Connection::open(database_path(dir.path()))
+        .unwrap()
+        .prepare("SELECT kind FROM memories WHERE task_id = ?1 ORDER BY kind")
+        .unwrap()
+        .query_map([&summary.task.id], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(memories, ["episode", "learning"]);
+}
+
+#[test]
+fn compacting_policies_control_the_digest_and_learning_separately() {
+    for (enabled, save) in [(false, true), (true, false), (true, true)] {
+        let dir = project();
+        let path = dir.path();
+        let config = path.join(".orchestrator/config");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("policies.json"),
+            json!({
+                "context_compaction": {
+                    "enabled": enabled,
+                    "save_learning_before_compact": save,
+                    "digest_max_chars": 60
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (summary, _) = run(
+            path,
+            vec![
+                text("plano"),
+                write("valor.txt", "1"),
+                done(),
+                verdict(true, &[]),
+            ],
+        );
+        assert_eq!(summary.task.status, TaskState::Completed);
+        let repo = Repository::open(&database_path(path)).unwrap();
+        let result = orchestrator_runtime::view::result(&repo, &summary.task.id).unwrap();
+        assert_eq!(result.get("session_digest").is_some(), enabled);
+        assert_eq!(result.get("learning_path").is_some(), enabled && save);
+        if enabled {
+            let digest = result["session_digest"].as_str().unwrap();
+            assert_eq!(digest.chars().count(), 60);
+            assert!(digest.ends_with("[TRUNCATED]"));
+        }
+        assert_eq!(count(path, "memories"), if enabled && save { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn replaying_memory_writes_preserves_the_index_and_strategy_count() {
+    let dir = project();
+    let path = dir.path();
+    let index_path = path.join(".orchestrator/memory/index.json");
+    fs::create_dir_all(index_path.parent().unwrap()).unwrap();
+    fs::write(
+        &index_path,
+        br#"{"extra":true,"learnings":[{"task_id":"anterior"}]}"#,
+    )
+    .unwrap();
+    let (summary, bodies) = run(
+        path,
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert!(prompt(&bodies[0]).contains("valor.txt"));
+    let db = database_path(path);
+    let conn = Connection::open(&db).unwrap();
+    let raw: String = conn
+        .query_row(
+            "SELECT meta_json FROM memories WHERE task_id = ?1 AND kind = 'learning'",
+            [&summary.task.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let meta: Value = serde_json::from_str(&raw).unwrap();
+    let digest = meta["session_digest"].as_str().unwrap();
+    let learning: orchestrator_runtime::learnings::Learning = serde_json::from_str(&raw).unwrap();
+    let mut repo = Repository::open(&db).unwrap();
+    let strategy = learning.strategy.as_deref().unwrap();
+    repo.add_episode(&summary.task, strategy).unwrap();
+    let saved = repo
+        .save_learning(&summary.task.id, digest, Some(&learning))
+        .unwrap();
+    learning.export(path, digest).unwrap();
+    assert_eq!(saved.status, TaskState::Completed);
+    assert_eq!(count(path, "memories"), 2);
+    let runs: i64 = conn
+        .query_row(
+            "SELECT runs FROM strategy_performance WHERE strategy = ?1",
+            [strategy],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(runs, 1);
+    let index: Value = serde_json::from_slice(&fs::read(index_path).unwrap()).unwrap();
+    assert_eq!(index["extra"], true);
+    let entries = index["learnings"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["task_id"], summary.task.id);
+    assert_eq!(entries[1]["task_id"], "anterior");
+}
+
+#[test]
+fn learning_insert_failure_warns_without_changing_the_task_result() {
+    let dir = project();
+    let path = dir.path();
+    let db = database_path(path);
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    drop(Repository::open(&db).unwrap());
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_learning BEFORE INSERT ON memories
+         WHEN NEW.kind = 'learning' BEGIN SELECT RAISE(ABORT, 'falha simulada'); END;",
+        )
+        .unwrap();
+    let (summary, bodies) = run(
+        path,
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert!(prompt(&bodies[0]).contains("valor.txt"));
+    assert!(
+        summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("falha simulada"))
+    );
+    assert_eq!(count(path, "memories"), 1);
+    let repo = Repository::open(&db).unwrap();
+    let result = orchestrator_runtime::view::result(&repo, &summary.task.id).unwrap();
+    assert_eq!(result["status"], "COMPLETED");
+    assert!(result.get("session_digest").is_none());
+    assert!(result.get("learning_path").is_none());
+}
+
+#[test]
+fn an_invalid_learning_index_is_preserved_without_failing_the_task() {
+    let dir = project();
+    let path = dir.path();
+    let index = path.join(".orchestrator/memory/index.json");
+    fs::create_dir_all(index.parent().unwrap()).unwrap();
+    let original = b"{invalid index";
+    fs::write(&index, original).unwrap();
+    let (summary, _) = run(
+        path,
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(fs::read(index).unwrap(), original);
+    assert!(
+        summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("gravar o aprendizado"))
+    );
+    assert!(
+        path.join(orchestrator_runtime::learnings::relative_path(
+            &summary.task.id
+        ))
+        .is_file()
+    );
+}
+
+#[test]
+fn previous_learning_reaches_workers_but_not_the_validator() {
+    let dir = project();
+    let path = dir.path();
+    let secret = concat!("seg", "redo");
+    node_suite(
+        path,
+        "if (require('node:fs').existsSync('inventario.txt')) { console.error('MARCADOR_BRUTO_DA_SUITE'); process.exitCode = 1; }",
+    );
+    let mut first = task(
+        path,
+        &format!(
+            "Implemente o catálogo de produtos {}{secret}",
+            " ".repeat(285)
+        ),
+    );
+    first.constraints.maximum_iterations = 1;
+    let (first, _) = start(
+        path,
+        first,
+        models(),
+        vec![
+            text("plano anterior"),
+            write("inventario.txt", "1"),
+            done(),
+            verdict(false, &["Falta ordenar o inventário"]),
+        ],
+        &mut |_| {},
+    );
+    let first = first.unwrap();
+    assert_eq!(first.task.status, TaskState::Incomplete);
+    let markdown = orchestrator_runtime::learnings::relative_path(&first.task.id);
+    assert!(path.join(&markdown).is_file());
+    assert!(first.tests.iter().any(|test| test.is_blocking()));
+    let db = Connection::open(database_path(path)).unwrap();
+    let mut stmt = db
+        .prepare("SELECT content || coalesce(meta_json, '') FROM memories WHERE task_id = ?1")
+        .unwrap();
+    let stored = stmt
+        .query_map([&first.task.id], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(stored.len(), 2);
+    for value in stored.into_iter().chain([
+        fs::read_to_string(path.join(markdown)).unwrap(),
+        fs::read_to_string(path.join(".orchestrator/memory/index.json")).unwrap(),
+    ]) {
+        assert!(!value.contains(secret));
+        assert!(!value.contains("MARCADOR_BRUTO_DA_SUITE"));
+        assert!(!value.contains("plano anterior"));
+    }
+    // Deixa a próxima tarefa rodar sem uma falha de suíte preexistente.
+    fs::remove_file(path.join("package.json")).unwrap();
+    let (second, bodies) = start(
+        path,
+        task(path, "Implemente a ordenação do catálogo"),
+        models(),
+        vec![
+            text("plano novo"),
+            write("ordenacao.txt", "1"),
+            done(),
+            verdict(false, &["Falta um caso de empate"]),
+            write("ordenacao.txt", "2"),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    assert_eq!(second.unwrap().task.status, TaskState::Completed);
+    for (index, body) in bodies.iter().enumerate() {
+        let content = prompt(body);
+        let receives_learning = !matches!(index, 3 | 6);
+        assert!(!content.contains(secret));
+        assert!(!content.contains("MARCADOR_BRUTO_DA_SUITE"));
+        assert_eq!(
+            content.matches("- Registro anterior:").count(),
+            usize::from(receives_learning)
+        );
+        assert_eq!(content.contains("inventario.txt"), receives_learning);
+        assert_eq!(content.contains("npm test=failed"), receives_learning);
+        assert_eq!(
+            content.contains("Contexto de tarefas anteriores"),
+            receives_learning,
+            "turno {index}: {content}"
+        );
+        assert_eq!(
+            content.contains("Falta ordenar o inventário"),
+            receives_learning,
+            "turno {index}"
+        );
+    }
 }
 
 #[test]

@@ -52,6 +52,32 @@ não segue links para fora do projeto. Em `policies.json`, só
 `skill_selection.enabled` e `skill_selection.max_skills` se aplicam nesse bloco;
 `model_tier`, `timeout_s` e `include_user_global` não têm efeito.
 
+## Aprendizado entre tarefas
+
+Ao encerrar uma tarefa, o runtime tenta gravar um episódio e um aprendizado
+compatível com o Python no SQLite. O aprendizado registra objetivo, resultado,
+nota, modelos, arquivos, estado das suítes, bloqueios e recomendações. Não inclui
+o relato dos agentes nem a saída bruta dos testes. Os segredos são ocultados
+antes dos cortes e da gravação. Delegações não geram aprendizado.
+
+O aprendizado também é exportado para `.orchestrator/memory/learnings/<id>.md`.
+A substituição de `index.json` é atômica e mantém até 200 entradas. Um índice
+ilegível é preservado e gera aviso. Esses arquivos não contam como alterações
+da tarefa. Falhas de memória não mudam o estado final da tarefa.
+
+Planejador, executor e corretor recebem até três registros anteriores, com no
+máximo 1 KiB de conteúdo por registro. São dados que podem estar desatualizados,
+não instruções. O validador não os recebe. Assim como na busca MCP, a relevância
+exige palavras inteiras em comum e ignora termos frequentes. Um episódio não
+repete um aprendizado da mesma tarefa no contexto enviado ao modelo.
+
+Em `policies.json`, `context_compaction.enabled: false` desativa a gravação do
+resumo e do aprendizado; `save_learning_before_compact: false` mantém só o resumo.
+`digest_max_chars` define o limite do resumo (1500 caracteres por padrão).
+`task result` e `orchestrator_result` expõem `session_digest` e `learning_path`
+quando disponíveis. Ao contrário do Python, o Rust não compacta os arquivos de
+resultados nem escreve em `.wolf`.
+
 ## Uso
 
 ```sh
@@ -126,6 +152,9 @@ chamadas e só grava a delegação ao fim, em estado final. Para cancelar, envie
 `notifications/cancelled` com o `requestId` da chamada; a chamada cancelada não recebe
 resposta. Fechar a entrada também cancela delegações pendentes. Uma requisição HTTP já
 em andamento pode continuar até receber resposta ou atingir seu próprio prazo.
+Cada servidor aceita até quatro delegações simultâneas. A vaga só é liberada
+quando o supervisor e a requisição ao ai-host terminam. Se informado, `model`
+deve usar o formato `provedor/modelo`, por exemplo `claude/default`.
 
 Na seleção de regras, os campos de frontmatter ilegíveis aparecem em `ignored_fields`
 no evento `routing_decided`; os campos válidos continuam valendo. Quando o texto excede
@@ -314,6 +343,8 @@ trava, esse prazo não libera o projeto.
 - A aprovação exige validação independente. Respostas do provedor que escreveu o
   código são recusadas. Falhas passageiras do validador usam o limite de recomeços
   da tarefa.
+- A análise só trata ponto como fim de frase quando seguido de espaço em branco
+  ou do fim do texto, preservando nomes como `src/app.module.ts`.
 - O plano do modelo chega ao executor. No Python ele se perdia.
 - Relatório do executor e veredito vêm em JSON com esquema, não extraídos por regex.
 - Projeto sem README não é reprovado por isso; no Python ele nunca concluía.
@@ -350,7 +381,8 @@ orquestrador do projeto, que as migrações dele o convertem.
 | Engine Server (0.4.89) | falta |
 | Teste com o ai-host real | usado no Windows nas rodadas deste repositório |
 | Skills, regras e agentes do projeto nos prompts | pronto |
-| Aprendizado na memória e execução paralela | falta |
+| Aprendizado na memória | implementado |
+| Execução paralela | falta |
 | Segundo plano, `task status`, `task result`, `health` | pronto |
 | Servidor MCP | 13 ferramentas disponíveis; recursos, prompts e sessões não implementados |
 | Retomada de tarefa interrompida | pronto |

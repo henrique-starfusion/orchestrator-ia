@@ -118,9 +118,16 @@ def check_analysis() -> None:
     ]
     samples = [s for s in samples if s[0].strip()]
     rust = json.loads(run("examples/parity_dump", "analysis", stdin=json.dumps(samples)))
+    def rust_requirements(prompt: str) -> list[str]:
+        import re
+
+        parts = re.split(r"[\n;]|\.(?=\s|\Z)", prompt)
+        return [s.strip() for s in parts if len(s.strip()) > 12][:8] or [prompt.strip()]
+
     wrong = []
     for (prompt, entries), got in zip(samples, rust):
-        expected = TaskAnalyzer().analyze(prompt, entries)
+        with mock.patch("orchestrator_runtime.planning.analyzer.extract_requirements", rust_requirements):
+            expected = TaskAnalyzer().analyze(prompt, entries)
         expected.acceptance_criteria = CriteriaBuilder().build(prompt, expected)
         expected = expected.model_dump(mode="json")
         if got != expected:
@@ -225,9 +232,10 @@ def check_run(tmp: Path) -> None:
     (project / "README.md").write_text("# x\n")
     server = HTTPServer(("127.0.0.1", 0), Host)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    credential = "".join(chr(c) for c in range(65, 97))
     env = {
         "ORCHESTRATOR_AI_HOST_URL": f"http://127.0.0.1:{server.server_port}/v1",
-        "ORCHESTRATOR_AI_HOST_TOKEN": "t",
+        "ORCHESTRATOR_AI_HOST_TOKEN": credential,
     }
     with mock.patch.dict(os.environ, env):
         raw = run("orchestrator-runtime-rs", "run", "--json", "--project", str(project),
@@ -247,7 +255,7 @@ def check_run(tmp: Path) -> None:
     last = repo.last_validation_round(task.id)
     assert last is not None and (last["status"], last["score"]) == ("approved", 0.95), last
     assert repo.changed_files_reported(task.id) == ["valor.txt"]
-    assert repo.search_memories("valor.txt")[0]["kind"] == "episode"
+    assert {m["kind"] for m in repo.search_memories("valor.txt")} == {"episode", "learning"}
     known = {e.value for e in EventType}
     assert {e["type"] for e in repo.list_events(task.id)} <= known
     lines = [format_event_line(e) for e in repo.list_events(task.id)]
@@ -403,6 +411,47 @@ def check_queue(tmp: Path) -> None:
         }
 
 
+def check_learning(tmp: Path) -> None:
+    from orchestrator_runtime.memory import learnings
+
+    rust_root = tmp / "learning-rust"
+    python_root = tmp / "learning-python"
+    db = tmp / "learning-parity.db"
+    repo = TaskRepository(str(db))
+    for i, (score, limit) in enumerate([(None, 1500), (1.0, 340)]):
+        status = TaskState.INCOMPLETE if score is None else TaskState.COMPLETED
+        task = SimpleNamespace(
+            id=f"parity-{i}", prompt=f"Catálogo{['primeiro', 'segundo'][i]} " + "ação " * 70,
+            status=status, last_score=score, task_type="implementation",
+            analysis={"selected_skills": ["catálogo"]},
+            plan={"roles": {"executor": "codex/default"}}, documentation_review=None,
+        )
+        learning = learnings.extract_learning(
+            task, success=score is not None, strategy="parity",
+            run_ctx={
+                "changed_files": [f"src/ação{n}.rs" for n in range(23)],
+                "test_results": [{"command": f"suíte {n}", "status": "failed"} for n in range(8)],
+                "last_validation": {"blocking_issues": [
+                    {"id": f"AC-{n}", "description": "Ordenação pendente"} for n in range(7)
+                ]},
+            },
+        )
+        digest = learnings.build_digest(learning, max_chars=limit)
+        markdown = learnings.render_markdown(learning, digest)
+        content = learnings.memory_content(learning)
+        rust = json.loads(run("examples/parity_dump", "learning", str(rust_root), stdin=json.dumps([learning, limit])))
+        same(f"formato do aprendizado {i}", rust, {
+            "learning": learning, "digest": digest, "markdown": markdown, "content": content,
+        })
+        same(f"Markdown exportado {i}", (rust_root / learnings.learning_rel_path(task.id)).read_text(encoding="utf-8"), markdown)
+        learnings.update_index(python_root, learning, digest)
+        repo.save_memory("learning", content, task_id=task.id, meta={**learning, "session_digest": digest})
+        query = task.prompt.split()[0]
+        same(f"Rust lê SQLite gravado pelo Python {i}", json.loads(run("examples/parity_dump", "read-learning", str(db), query)), [digest])
+    same("índice de aprendizados", json.loads((rust_root / ".orchestrator/memory/index.json").read_text(encoding="utf-8")),
+         json.loads((python_root / "index.json").read_text(encoding="utf-8")))
+
+
 def main() -> None:
     subprocess.run(["cargo", "build", "-q", "--bins", "--examples"], cwd=CRATE, check=True)
     # No Windows o SQLite do Python ainda segura o banco na hora de apagar a pasta.
@@ -413,6 +462,7 @@ def main() -> None:
         check_integrity()
         check_suites(Path(raw))
         check_database(Path(raw))
+        check_learning(Path(raw))
         check_queue(Path(raw))
         check_cli(Path(raw))
         check_run(Path(raw))

@@ -14,6 +14,9 @@ pub struct Policies {
     pub minimum_validation_score: f64,
     pub maximum_duration_seconds: i64,
     pub restart_pause: Duration,
+    pub context_compaction_enabled: bool,
+    pub save_learning_before_compact: bool,
+    pub digest_max_chars: usize,
     /// Intervalo do sinal de vida, que também diz o passo em andamento. O runtime Python o usa
     /// para saber que a tarefa tem dono vivo.
     pub heartbeat: Duration,
@@ -32,6 +35,9 @@ impl Default for Policies {
             minimum_validation_score: 0.9,
             maximum_duration_seconds: 3600,
             restart_pause: Duration::from_secs(15),
+            context_compaction_enabled: true,
+            save_learning_before_compact: true,
+            digest_max_chars: 1500,
             heartbeat: Duration::from_secs(30),
             timeouts: [
                 ("planner", 900),
@@ -69,6 +75,20 @@ impl Policies {
     }
 
     fn apply(&mut self, raw: &Value) {
+        let compact = &raw["context_compaction"];
+        if let Some(enabled) = compact["enabled"].as_bool() {
+            self.context_compaction_enabled = enabled;
+        }
+        if let Some(save) = compact["save_learning_before_compact"].as_bool() {
+            self.save_learning_before_compact = save;
+        }
+        if let Some(max) = compact["digest_max_chars"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+        {
+            self.digest_max_chars = max;
+        }
         let skills = &raw["skill_selection"];
         if let Some(enabled) = skills["enabled"].as_bool() {
             self.skill_selection_enabled = enabled;

@@ -119,6 +119,7 @@ pub enum Activity<'a> {
     },
     /// O turno vai ser repetido.
     Retry(&'a Retry),
+    RetryWait,
     ToolStarted(&'a FunctionCall),
     ToolFinished {
         call: &'a FunctionCall,
@@ -180,9 +181,12 @@ pub fn attempt(host: &AiHost, job: &Job<'_>, observe: &mut Watcher<'_>) -> Resul
 
 /// O próprio orquestrador grava aqui durante a tarefa.
 pub(crate) fn is_runtime_state(path: &str) -> bool {
-    ["data", "runtime", "logs"]
-        .iter()
-        .any(|dir| path.starts_with(&format!(".orchestrator/{dir}/")))
+    path.starts_with(".orchestrator/memory/learnings/")
+        || path == ".orchestrator/memory/index.json"
+        || path.starts_with(".orchestrator/memory/.index-")
+        || ["data", "runtime", "logs"]
+            .iter()
+            .any(|dir| path.starts_with(&format!(".orchestrator/{dir}/")))
 }
 
 fn instructions(job: &Job<'_>) -> String {
@@ -248,7 +252,8 @@ fn converse(
             observe(Activity::Waiting { round })?;
             let mut stopped = None;
             let answer = host.respond(&turn, deadline, &mut |retry| {
-                stopped = observe(Activity::Retry(retry)).err();
+                let activity = retry.map_or(Activity::RetryWait, Activity::Retry);
+                stopped = observe(activity).err();
                 stopped.is_none()
             });
             if let Some(error) = stopped {

@@ -209,15 +209,11 @@ fn languages(lowered: &str, root_entries: &[String]) -> Vec<String> {
 /// Uma frase por requisito, sem partir versões como "0.4.1".
 fn requirements(prompt: &str) -> Vec<String> {
     let chars: Vec<char> = prompt.chars().collect();
-    let digit = |i: Option<usize>| {
-        i.and_then(|i| chars.get(i))
-            .is_some_and(char::is_ascii_digit)
-    };
     let mut parts = vec![String::new()];
     for (i, &c) in chars.iter().enumerate() {
         let cut = match c {
             '\n' | ';' => true,
-            '.' => !digit(i.checked_sub(1)) && !digit(Some(i + 1)),
+            '.' => chars.get(i + 1).is_none_or(|next| next.is_whitespace()),
             _ => false,
         };
         if cut {
@@ -445,4 +441,22 @@ fn project_path(raw: &str) -> Option<String> {
         .collect();
     let path = parts.join("/");
     (!path.is_empty() && !parts.contains(&"..")).then_some(path)
+}
+
+#[cfg(test)]
+mod requirement_tests {
+    use super::requirements;
+
+    #[test]
+    fn filenames_and_versions_stay_inside_requirements() {
+        let filename = "Crie o arquivo mcp-teste.txt com a palavra pera";
+        assert_eq!(requirements(filename), [filename]);
+        assert_eq!(
+            requirements("Atualize src/app.module.ts na versão 0.4.1. Depois atualize o guia."),
+            [
+                "Atualize src/app.module.ts na versão 0.4.1",
+                "Depois atualize o guia"
+            ]
+        );
+    }
 }
