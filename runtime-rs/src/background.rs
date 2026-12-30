@@ -41,6 +41,15 @@ pub(crate) fn submit(
     request: NewTask,
     when_busy: WhenBusy,
 ) -> std::result::Result<Submission, SubmitError> {
+    submit_with_admission(project, request, when_busy, true)
+}
+
+pub(crate) fn submit_with_admission(
+    project: &Path,
+    request: NewTask,
+    when_busy: WhenBusy,
+    direct: bool,
+) -> std::result::Result<Submission, SubmitError> {
     AiHost::from_env().map_err(SubmitError::Host)?;
     let policies = Policies::load(project).map_err(SubmitError::Policies)?;
     let task = request
@@ -48,7 +57,9 @@ pub(crate) fn submit(
         .map_err(SubmitError::InvalidTask)?;
     let mut repo = request::open(project).map_err(SubmitError::Storage)?;
     let registered = repo.register(&task, when_busy);
-    advance(project, "");
+    if direct {
+        advance(project, "");
+    }
     let after_registration = |error| SubmitError::AfterRegistration {
         task_id: task.id.clone(),
         error,
@@ -138,6 +149,54 @@ pub fn start(
 /// Tenta avançar a fila sem esperar o primeiro evento do executor.
 /// Erros de disparo não mudam o resultado da tarefa que liberou o projeto.
 pub fn advance(project: &Path, ignore: &str) {
+    if crate::server::queue_owner(project).is_some_and(|owner| owner.manages_queue) {
+        return;
+    }
+    advance_unmanaged(project, ignore);
+}
+
+/// Keep the last executor available for failover until the server has taken a head.
+pub fn hand_over(project: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(35);
+    let mut last_projects = vec![project.to_owned()];
+    loop {
+        let manages_queue = if let Some(owner) = crate::server::queue_owner(project) {
+            last_projects = owner.projects;
+            owner.manages_queue
+        } else {
+            false
+        };
+        if !manages_queue {
+            for root in last_projects {
+                advance(&root, "");
+            }
+            return;
+        }
+        let mut queued = false;
+        for root in &last_projects {
+            let Ok(repo) = Repository::open_read_only_with_timeout(
+                &database_path(root),
+                Duration::from_millis(50),
+            ) else {
+                queued = true;
+                continue;
+            };
+            if let Some(repo) = repo {
+                match repo.activity(&root.to_string_lossy()) {
+                    Ok((running, _, _, _)) if running > 0 => return,
+                    Ok((_, _, free, count)) => queued |= free && count > 0,
+                    Err(_) => queued = true,
+                }
+            }
+        }
+        if !queued || Instant::now() >= deadline {
+            return;
+        }
+        sleep(Duration::from_millis(250));
+    }
+}
+
+fn advance_unmanaged(project: &Path, ignore: &str) {
     let host = match AiHost::from_env() {
         Ok(host) => host,
         Err(error) => {
@@ -158,7 +217,7 @@ pub fn advance(project: &Path, ignore: &str) {
     }
 }
 
-fn advance_queue(project: &Path, ignore: &str) -> Result<()> {
+pub(crate) fn advance_queue(project: &Path, ignore: &str) -> Result<()> {
     let mut repo = Repository::open(&database_path(project))?;
     let Some(task) = repo.claim_next(&project.to_string_lossy(), ignore)? else {
         return Ok(());

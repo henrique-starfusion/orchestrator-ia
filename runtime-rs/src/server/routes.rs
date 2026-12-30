@@ -42,10 +42,14 @@ impl Engine {
             ready: Vec::new(),
             queued: 0,
         };
+        let mut waiting_for_capacity = 0;
         for workspace in workspaces {
             let path = workspace.root.to_string_lossy();
             let snapshot = (|| -> Result<_> {
-                let Some(repo) = Repository::open_read_only(&database_path(&workspace.root))?
+                let Some(repo) = Repository::open_read_only_with_timeout(
+                    &database_path(&workspace.root),
+                    std::time::Duration::from_millis(50),
+                )?
                 else {
                     return Ok((0, 0, None, 0));
                 };
@@ -57,20 +61,39 @@ impl Engine {
                 };
                 Ok((running, pending, ready, queued))
             })();
-            let (running, pending, ready, queued) = snapshot.unwrap_or_else(|_| {
-                (
-                    crate::checkpoint::held_task_ids(&workspace.root).map_or(0, |ids| ids.len()),
-                    0,
-                    None,
-                    0,
-                )
-            });
+            let (running, pending, ready, queued) = match snapshot {
+                Ok((running, pending, ready, queued)) => {
+                    self.activity_cache
+                        .lock()
+                        .unwrap()
+                        .insert(workspace.id.clone(), (running, pending, queued));
+                    (running, pending, ready, queued)
+                }
+                Err(_) => {
+                    let held = crate::checkpoint::held_task_ids(&workspace.root)
+                        .map_or(0, |ids| ids.len());
+                    let (running, pending, queued) = self
+                        .activity_cache
+                        .lock()
+                        .unwrap()
+                        .get(&workspace.id)
+                        .copied()
+                        .unwrap_or_default();
+                    (held.max(running), pending, None, queued)
+                }
+            };
             activity.running.insert(workspace.id.clone(), running);
             activity.pending += pending;
             activity.queued += queued;
             if let Some(id) = ready {
+                waiting_for_capacity += queued;
                 activity.ready.push((workspace, id));
             }
+        }
+        // A ready queue is pending when another project occupies the last slot.
+        // With a free slot, try_stop still attempts the head and can stop after a launch failure.
+        if activity.running.values().sum::<usize>() >= self.global_limit {
+            activity.pending += waiting_for_capacity;
         }
         activity
     }
@@ -161,6 +184,9 @@ impl Engine {
             return Response(201, existing.registration());
         }
         projects.insert(id, Arc::new(project));
+        drop(projects);
+        self.publish_queue(AiHost::from_env().is_ok());
+        self.scheduler.wake();
         Response(201, registration)
     }
 
@@ -247,7 +273,7 @@ impl Engine {
                     ..
                 } = self.activity();
                 let mut activity = json!({"running_global": running.values().sum::<usize>(),
-                    "pending": pending + operations, "workspaces": running.len()});
+                    "pending": pending + operations, "workspaces": running.len(), "global_limit": self.global_limit});
                 if !control && let Some(project) = &project {
                     running.retain(|id, _| id == &project.id);
                 }

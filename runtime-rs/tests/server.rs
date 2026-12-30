@@ -650,6 +650,103 @@ fn websocket_waits_for_first_database_and_closes_on_shutdown() {
 }
 
 #[test]
+fn websocket_waits_while_first_database_is_exclusively_locked() {
+    use orchestrator_runtime::{
+        models::TaskRecord,
+        repository::{Event, Repository},
+        workspace::database_path,
+    };
+    use tungstenite::Message;
+
+    let dir = project();
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let database = database_path(&root);
+    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let credential = wait_credential(&mut engine, &token_file(&root));
+    let mut socket = connect_events(&credential, 0);
+    assert!(!database.exists());
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&database).unwrap();
+    conn.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")
+        .unwrap();
+    // Wait for a server heartbeat while the database is still locked.
+    match socket.read().unwrap() {
+        Message::Ping(_) => socket.flush().unwrap(),
+        other => panic!("esperava ping com banco ocupado, recebi {other:?}"),
+    }
+    let ping = Message::Ping(vec![1, 2, 3].into());
+    socket.send(ping.clone()).unwrap();
+    assert_eq!(socket.read().unwrap(), Message::Pong(ping.into_data()));
+    conn.execute_batch("COMMIT").unwrap();
+    drop(conn);
+
+    let mut repo = Repository::open(&database).unwrap();
+    let task = TaskRecord::new(
+        "Primeira tarefa após liberar o banco",
+        &root.to_string_lossy(),
+    );
+    repo.create(&task).unwrap();
+    repo.add_event(&task.id, &Event::new("fixture", serde_json::json!({})))
+        .unwrap();
+    assert_eq!(next_stream_event(&mut socket)["task_id"], task.id);
+}
+
+#[test]
+fn websocket_keeps_its_cursor_when_an_open_database_is_locked() {
+    use orchestrator_runtime::{
+        models::TaskRecord,
+        repository::{Event, Repository},
+        state::TaskState,
+        workspace::database_path,
+    };
+    use tungstenite::{Message, protocol::frame::coding::CloseCode};
+
+    let dir = project();
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let database = database_path(&root);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut task = TaskRecord::new(
+        "Cursor durante uma trava exclusiva",
+        &root.to_string_lossy(),
+    );
+    task.status = TaskState::Completed;
+    let mut repo = Repository::open(&database).unwrap();
+    repo.create(&task).unwrap();
+    repo.add_event(&task.id, &Event::new("before_lock", serde_json::json!({})))
+        .unwrap();
+    drop(repo);
+    let writer = rusqlite::Connection::open(&database).unwrap();
+    writer.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
+
+    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let credential = wait_credential(&mut engine, &token_file(&root));
+    let mut socket = connect_events(&credential, 0);
+    let first = next_stream_event(&mut socket)["sequence"].as_i64().unwrap();
+    writer.busy_timeout(Duration::from_secs(10)).unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    // A heartbeat after acquiring the lock proves the existing reader survived polling.
+    match socket.read().unwrap() {
+        Message::Ping(_) => socket.flush().unwrap(),
+        other => panic!("esperava ping com o leitor já aberto: {other:?}"),
+    }
+    writer.execute_batch("COMMIT").unwrap();
+    drop(writer);
+    let mut repo = Repository::open(&database).unwrap();
+    repo.add_event(&task.id, &Event::new("after_lock", serde_json::json!({})))
+        .unwrap();
+    assert_eq!(next_stream_event(&mut socket)["sequence"], first + 1);
+    socket.close(None).unwrap();
+    loop {
+        match socket.read().unwrap() {
+            Message::Close(None) => break,
+            Message::Close(Some(frame)) if frame.code == CloseCode::Normal => break,
+            Message::Ping(_) => socket.flush().unwrap(),
+            other => panic!("esperava confirmação do fechamento: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn websocket_checks_credentials_and_handshake_before_upgrade() {
     let dir = project();
     let other = project();
@@ -942,6 +1039,138 @@ fn websocket_has_its_own_connection_limit_and_releases_slots() {
         }
         assert!(Instant::now() < deadline, "WebSocket não liberou vaga");
         sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn websocket_write_deadline_releases_slot_and_replay_resumes_without_gaps() {
+    use orchestrator_runtime::{
+        models::TaskRecord,
+        repository::{Event, Repository},
+        workspace::database_path,
+    };
+    use serde_json::json;
+    use tungstenite::{HandshakeError, Message, client::IntoClientRequest};
+
+    let dir = project();
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let database = database_path(&root);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&database).unwrap();
+    let mut task = TaskRecord::new(
+        "Replay depois de uma conexão lenta",
+        &root.to_string_lossy(),
+    );
+    task.status = orchestrator_runtime::state::TaskState::Completed;
+    repo.create(&task).unwrap();
+    repo.add_event(&task.id, &Event::new("fixture", json!({"index": 1})))
+        .unwrap();
+
+    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let credential = wait_credential(&mut engine, &token_file(&root));
+    let addr = authority(&credential);
+    let mut slow = connect_events(&credential, 0);
+    let cursor = next_stream_event(&mut slow)["sequence"].as_i64().unwrap();
+    let peers: Vec<_> = (0..15)
+        .map(|_| {
+            let mut peer = connect_events(&credential, 10_000);
+            std::thread::spawn(move || {
+                loop {
+                    match peer.read().unwrap() {
+                        Message::Ping(_) => peer.flush().unwrap(),
+                        Message::Close(Some(frame)) => {
+                            assert_eq!(
+                                frame.code,
+                                tungstenite::protocol::frame::coding::CloseCode::Away
+                            );
+                            break;
+                        }
+                        other => panic!("mensagem inesperada para cliente saudável: {other:?}"),
+                    }
+                }
+            })
+        })
+        .collect();
+    let try_resume = || {
+        let mut request = format!("ws://{addr}/v1/events?since_sequence={cursor}")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            "x-orchestrator-workspace",
+            credential["workspace_id"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
+        );
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", credential["token"].as_str().unwrap())
+                .parse()
+                .unwrap(),
+        );
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        match tungstenite::client(request, stream) {
+            Ok((socket, _)) => Some(socket),
+            Err(HandshakeError::Failure(tungstenite::Error::Http(response))) => {
+                assert_eq!(response.status().as_u16(), 503);
+                None
+            }
+            Err(other) => panic!("upgrade inesperado: {other}"),
+        }
+    };
+    assert!(
+        try_resume().is_none(),
+        "a 17ª conexão não deveria ser aceita"
+    );
+
+    let end = cursor + 64;
+    let payload = "a".repeat(512 * 1024);
+    for index in cursor + 1..=end {
+        repo.add_event(
+            &task.id,
+            &Event::new("fixture", json!({"index": index, "payload": payload})),
+        )
+        .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(24);
+    let mut resumed = loop {
+        if let Some(socket) = try_resume() {
+            break socket;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "o prazo de escrita não devolveu a vaga"
+        );
+        sleep(Duration::from_millis(50));
+    };
+    // Só o cliente que parou de ler pode ter devolvido a vaga.
+    assert!(peers.iter().all(|peer| !peer.is_finished()));
+    for sequence in cursor + 1..=end {
+        let event = next_stream_event(&mut resumed);
+        assert_eq!(event["sequence"], sequence);
+        assert_eq!(event["data"]["index"], sequence);
+        assert_eq!(
+            event["data"]["payload"].as_str().unwrap().len(),
+            payload.len()
+        );
+    }
+    drop(slow);
+    drop(resumed);
+    let control = wait_credential(
+        &mut engine,
+        &token_file(&root).with_file_name("engine-server-control.json"),
+    );
+    let auth = format!(
+        "X-Orchestrator-Control-Token: {}\r\n",
+        control["token"].as_str().unwrap()
+    );
+    assert_eq!(post_json(addr, "/v1/shutdown", &auth, "").0, 202);
+    for peer in peers {
+        peer.join().unwrap();
     }
 }
 
@@ -1365,6 +1594,10 @@ fn http_create_queues_and_workers_survive_server_exit() {
 }
 
 fn start_with_ai(root: &std::path::Path, ai: &common::Server) -> Engine {
+    Engine(command_with_ai(root, ai).spawn().unwrap())
+}
+
+fn command_with_ai(root: &std::path::Path, ai: &common::Server) -> Command {
     let config = root.join(".orchestrator/test-ai-host.env");
     let fixture_token = ["se", "gredo"].concat();
     fs::write(
@@ -1375,7 +1608,435 @@ fn start_with_ai(root: &std::path::Path, ai: &common::Server) -> Engine {
         ),
     )
     .unwrap();
-    Engine(server_command(root).spawn().unwrap())
+    server_command(root)
+}
+
+#[test]
+fn global_limit_queues_a_free_workspace_and_dispatches_it() {
+    exercise_global_queue(false, false, false);
+}
+
+#[test]
+fn queued_status_tracks_the_current_blocker_and_cancel_returns() {
+    use common::{Server, TestProject, calls, text};
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+    use serde_json::json;
+
+    let first = TestProject(project());
+    let second = TestProject(project());
+    let config = first.path().join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("policies.json"),
+        r#"{"engine_server_global_max_parallel_tasks":1}"#,
+    )
+    .unwrap();
+    let first_objective = "Grave o resultado no primeiro projeto";
+    let question_objective = "Pergunte qual formato usar no segundo projeto";
+    let ai = Server::holding(
+        vec![
+            text("1. Gravar o resultado"),
+            calls(&[("write_file", json!({"path":"resultado.txt","content":"certo"}))]),
+            text(&json!({"status":"done","summary":"gravei","remaining":[],"question":"","options":[]}).to_string()),
+            text(&json!({"approved":true,"score":1.0,"blocking_issues":[],"non_blocking_issues":[],"summary":"conferi"}).to_string()),
+            text("1. Confirmar o formato"),
+            text(&json!({"status":"needs_decision","summary":"há duas formas","remaining":[],"question":"Qual formato?","options":["txt","json"]}).to_string()),
+        ],
+        0,
+    );
+    let mut engine = Engine(
+        command_with_ai(first.path(), &ai)
+            .arg("--workspace")
+            .arg(second.path())
+            .spawn()
+            .unwrap(),
+    );
+    let a = wait_credential(&mut engine, &token_file(first.path()));
+    let b = wait_credential(&mut engine, &token_file(second.path()));
+    let submit = |credential: &Value, objective: &str| {
+        let (code, task) = post_json(
+            authority(credential),
+            "/v1/tasks",
+            &workspace_auth(credential),
+            &json!({"objective":objective}).to_string(),
+        );
+        assert_eq!(code, 202, "{task}");
+        task
+    };
+    let status = |id: &str| {
+        let addr = authority(&b);
+        let (code, body) = exchange(
+            addr,
+            &format!("GET /v1/tasks/{id}"),
+            addr,
+            &workspace_auth(&b),
+        );
+        assert_eq!(code, 200, "{body}");
+        body
+    };
+    submit(&a, first_objective);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ai.is_holding() {
+        assert!(
+            Instant::now() < deadline,
+            "a primeira tarefa não chegou ao modelo"
+        );
+        sleep(Duration::from_millis(25));
+    }
+    let front = submit(&b, question_objective);
+    let tail = submit(&b, "Grave o resultado depois da resposta");
+    let extra = submit(&b, "Tarefa extra a cancelar");
+    let front = front["id"].as_str().unwrap();
+    let tail = tail["id"].as_str().unwrap();
+    let extra = extra["id"].as_str().unwrap();
+    assert_eq!(status(front)["blocked_reason"], "global_limit");
+    ai.release();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while status(front)["status"] != "WAITING_FOR_USER" {
+        assert!(
+            Instant::now() < deadline,
+            "a tarefa da frente não pediu resposta"
+        );
+        sleep(Duration::from_millis(25));
+    }
+    let mut cancel = Engine(
+        Command::new(env!("CARGO_BIN_EXE_orchestrator-runtime-rs"))
+            .args(["cancel", extra, "--project"])
+            .arg(second.path())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(exit) = cancel.0.try_wait().unwrap() {
+            assert!(exit.success(), "{exit}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cancel ficou esperando uma fila bloqueada"
+        );
+        sleep(Duration::from_millis(25));
+    }
+    let blocked = status(tail);
+    assert_eq!(blocked["blocked_reason"], "waiting_for_user", "{blocked}");
+    assert_eq!(blocked["blocked_by"], front);
+    assert!(
+        blocked["message"]
+            .as_str()
+            .unwrap()
+            .contains("orchestrator_message")
+    );
+
+    engine.0.kill().unwrap();
+    engine.0.wait().unwrap();
+    let root = dunce::canonicalize(second.path()).unwrap();
+    let mut repo = Repository::open(&database_path(&root)).unwrap();
+    repo.cancel(front, "fim da espera").unwrap();
+    let stalled = orchestrator_runtime::view::status(&repo, &root, tail).unwrap();
+    assert!(stalled["blocked_reason"].is_null(), "{stalled}");
+    assert!(
+        stalled["message"]
+            .as_str()
+            .unwrap()
+            .contains("orchestrator_status")
+    );
+    let requests = ai.finish();
+    assert_eq!(requests.len(), 6);
+    assert!(requests[0]["input"].to_string().contains(first_objective));
+    assert!(
+        requests[4]["input"]
+            .to_string()
+            .contains(question_objective)
+    );
+}
+
+#[test]
+fn global_limit_rotates_between_workspaces_and_keeps_local_fifo() {
+    exercise_global_queue(true, false, false);
+}
+
+#[test]
+fn queued_workspace_recovers_when_the_server_is_killed() {
+    exercise_global_queue(false, true, false);
+}
+
+#[test]
+fn global_limit_counts_a_task_started_by_cli() {
+    exercise_global_queue(false, false, true);
+}
+
+#[test]
+fn global_limit_reserves_one_slot_for_simultaneous_posts() {
+    use common::{Server, TestProject, calls, text};
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+    use serde_json::json;
+    use std::sync::Barrier;
+
+    let first = TestProject(project());
+    let second = TestProject(project());
+    let config = first.path().join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("policies.json"),
+        r#"{"engine_server_global_max_parallel_tasks":1}"#,
+    )
+    .unwrap();
+    let replies = || {
+        [
+        text("1. Gravar o resultado"),
+        calls(&[("write_file", json!({"path":"resultado.txt","content":"certo"}))]),
+        text(&json!({"status":"done","summary":"gravei","remaining":[],"question":"","options":[]}).to_string()),
+        text(&json!({"approved":true,"score":1.0,"blocking_issues":[],"non_blocking_issues":[],"summary":"conferi"}).to_string()),
+    ]
+    };
+    let ai = Server::holding(replies().into_iter().chain(replies()).collect(), 0);
+    let mut engine = Engine(
+        command_with_ai(first.path(), &ai)
+            .arg("--workspace")
+            .arg(second.path())
+            .spawn()
+            .unwrap(),
+    );
+    let credentials = [
+        wait_credential(&mut engine, &token_file(first.path())),
+        wait_credential(&mut engine, &token_file(second.path())),
+    ];
+    let objectives = [
+        "Grave o resultado da solicitação simultânea A",
+        "Grave o resultado da solicitação simultânea B",
+    ];
+    let gate = Barrier::new(3);
+    let responses = std::thread::scope(|scope| {
+        let jobs = std::array::from_fn::<_, 2, _>(|index| {
+            let credential = &credentials[index];
+            let gate = &gate;
+            scope.spawn(move || {
+                gate.wait();
+                post_json(
+                    authority(credential),
+                    "/v1/tasks",
+                    &workspace_auth(credential),
+                    &json!({"objective": objectives[index]}).to_string(),
+                )
+            })
+        });
+        gate.wait();
+        jobs.map(|job| job.join().unwrap())
+    });
+    assert!(
+        responses.iter().all(|(status, _)| *status == 202),
+        "{responses:?}"
+    );
+    let queued: Vec<_> = responses
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, task))| task["status"] == "QUEUED")
+        .collect();
+    assert_eq!(queued.len(), 1, "{responses:?}");
+    let (index, (_, task)) = queued[0];
+    assert!(
+        task["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("global_limit:1|")
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ai.is_holding() {
+        assert!(Instant::now() < deadline, "nenhuma tarefa chegou ao modelo");
+        sleep(Duration::from_millis(25));
+    }
+    assert_eq!(ai.received(), 1);
+    ai.release();
+    let db = database_path([first.path(), second.path()][index]);
+    let id = task["id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let row = Repository::open_read_only(&db)
+            .unwrap()
+            .unwrap()
+            .require(id)
+            .unwrap();
+        if row.status.is_terminal() {
+            assert_eq!(row.status.as_str(), "COMPLETED", "{:?}", row.error);
+            break;
+        }
+        assert!(Instant::now() < deadline, "a vaga não foi repassada");
+        sleep(Duration::from_millis(50));
+    }
+    let requests = ai.finish();
+    assert_eq!(requests.len(), 8);
+    assert!(
+        requests[0]["input"]
+            .to_string()
+            .contains(objectives[1 - index])
+    );
+    assert!(requests[4]["input"].to_string().contains(objectives[index]));
+}
+
+fn exercise_global_queue(rotation: bool, kill_server: bool, cli: bool) {
+    use common::{Server, TestProject, calls, text};
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+    use serde_json::json;
+
+    let first = TestProject(project());
+    let second = TestProject(project());
+    let config = first.path().join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("policies.json"),
+        r#"{"engine_server_global_max_parallel_tasks":1}"#,
+    )
+    .unwrap();
+    let replies = || {
+        [
+        text("1. Gravar o resultado"),
+        calls(&[("write_file", json!({"path":"resultado.txt","content":"certo"}))]),
+        text(&json!({"status":"done","summary":"gravei","remaining":[],"question":"","options":[]}).to_string()),
+        text(&json!({"approved":true,"score":1.0,"blocking_issues":[],"non_blocking_issues":[],"summary":"conferi"}).to_string()),
+    ]
+    };
+    let count = if rotation { 4 } else { 2 };
+    let ai = Server::holding((0..count).flat_map(|_| replies()).collect(), 0);
+    let mut engine = Engine(
+        command_with_ai(first.path(), &ai)
+            .arg("--workspace")
+            .arg(second.path())
+            .spawn()
+            .unwrap(),
+    );
+    let a = wait_credential(&mut engine, &token_file(first.path()));
+    let b = wait_credential(&mut engine, &token_file(second.path()));
+    let control = wait_credential(
+        &mut engine,
+        &token_file(first.path()).with_file_name("engine-server-control.json"),
+    );
+    let submit = |credential: &Value, objective: &str| {
+        let (status, task) = post_json(
+            authority(credential),
+            "/v1/tasks",
+            &workspace_auth(credential),
+            &json!({"objective":objective}).to_string(),
+        );
+        assert_eq!(status, 202, "{task}");
+        task
+    };
+    let objective_a = "Grave o resultado no primeiro projeto";
+    let objective_b = "Grave o resultado no segundo projeto";
+    if cli {
+        let output = Command::new(env!("CARGO_BIN_EXE_orchestrator-runtime-rs"))
+            .current_dir(first.path())
+            .env(
+                "ORCHESTRATOR_AI_HOST_CONFIG",
+                first.path().join(".orchestrator/test-ai-host.env"),
+            )
+            .env_remove("ORCHESTRATOR_AI_HOST_URL")
+            .env_remove("ORCHESTRATOR_AI_HOST_TOKEN")
+            .env_remove("ORCHESTRATOR_AI_HOST_TOKEN_FILE")
+            .env_remove("ORCHESTRATOR_AI_HOST_CA_FILE")
+            .env_remove("ORCHESTRATOR_CHILD_AGENT")
+            .args([
+                "run",
+                "--background",
+                "--json",
+                "--prompt",
+                objective_a,
+                "--project",
+            ])
+            .arg(first.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    } else {
+        submit(&a, objective_a);
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ai.is_holding() {
+        assert!(
+            Instant::now() < deadline,
+            "a primeira tarefa não chegou ao modelo"
+        );
+        sleep(Duration::from_millis(25));
+    }
+    let a2 = "Grave o segundo resultado no primeiro projeto";
+    let a3 = "Grave o terceiro resultado no primeiro projeto";
+    let mut expected = vec![objective_a, objective_b];
+    let local_queue = if rotation {
+        expected.extend([a2, a3]);
+        let tasks = [submit(&a, a2), submit(&a, a3)];
+        assert!(tasks.iter().all(|task| task["status"] == "QUEUED"));
+        Some(tasks)
+    } else {
+        None
+    };
+    let queued = submit(&b, objective_b);
+    assert_eq!(queued["status"], "QUEUED", "{queued}");
+    assert!(
+        queued["error"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("global_limit:1|"),
+        "{queued}"
+    );
+    let addr = authority(&a);
+    let activity = exchange(addr, "GET /v1/engine", addr, "").1["activity"].clone();
+    assert_eq!(activity["global_limit"], 1);
+    assert_eq!(
+        activity["pending"],
+        if rotation { 3 } else { 1 },
+        "{activity}"
+    );
+    let control_auth = format!(
+        "X-Orchestrator-Control-Token: {}\r\n",
+        control["token"].as_str().unwrap()
+    );
+    assert_eq!(post_json(addr, "/v1/shutdown", &control_auth, "").0, 409);
+    assert_eq!(ai.received(), 1);
+    if kill_server {
+        engine.0.kill().unwrap();
+        engine.0.wait().unwrap();
+    }
+    ai.release();
+    let wait_completed = |root: &std::path::Path, task: &Value| {
+        let db = database_path(root);
+        let id = task["id"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let row = Repository::open_read_only(&db)
+                .unwrap()
+                .unwrap()
+                .require(id)
+                .unwrap();
+            if row.status.is_terminal() {
+                assert_eq!(row.status.as_str(), "COMPLETED", "{:?}", row.error);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "a tarefa {id} não saiu da fila global"
+            );
+            sleep(Duration::from_millis(50));
+        }
+    };
+    wait_completed(second.path(), &queued);
+    if let Some(tasks) = local_queue {
+        for task in &tasks {
+            wait_completed(first.path(), task);
+        }
+    }
+    let received = ai.finish();
+    assert_eq!(received.len(), expected.len() * 4);
+    for (requests, objective) in received.as_chunks::<4>().0.iter().zip(expected) {
+        assert!(
+            requests[0]["input"].to_string().contains(objective),
+            "fora de ordem: {objective}"
+        );
+    }
 }
 
 #[test]
@@ -2089,7 +2750,7 @@ fn workspace_tokens_are_isolated_and_web_requests_are_checked() {
     assert_eq!(status, 200);
     assert_eq!(
         public["activity"],
-        serde_json::json!({"running_global":0,"pending":0,"workspaces":2})
+        serde_json::json!({"running_global":0,"pending":0,"workspaces":2,"global_limit":4})
     );
     let (status, scoped) = info(&b_auth);
     assert_eq!(status, 200);

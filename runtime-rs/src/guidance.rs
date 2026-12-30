@@ -533,7 +533,53 @@ pub(crate) fn path_tokens(text: &str) -> impl Iterator<Item = &str> {
         token
     }
 
-    text.split(|c: char| c.is_whitespace() || "\"'`()[]<>,;“”‘’".contains(c))
+    const DELIMITERS: &str = "\"'`()[]<>,;“”‘’";
+
+    fn unpaired_words(line: &str) -> Vec<&str> {
+        let mut words: Vec<_> = line.split_whitespace().collect();
+        let mut opening: Option<(usize, &str)> = None;
+        for index in 0..words.len() {
+            // Ignore surrounding punctuation when matching, but preserve unpaired tokens.
+            let word = words[index].trim_start_matches(|ch| DELIMITERS.contains(ch));
+            if let Some((start, marker)) = opening {
+                let end =
+                    word.trim_end_matches(|ch| DELIMITERS.contains(ch) || ".:?!".contains(ch));
+                if let Some(inner) = end.strip_suffix(marker)
+                    && !inner.is_empty()
+                    && !inner.ends_with(['/', '\\', '*', '_'])
+                    && !inner.contains('*')
+                {
+                    let opening_word =
+                        words[start].trim_start_matches(|ch| DELIMITERS.contains(ch));
+                    words[start] = &opening_word[marker.len()..];
+                    words[index] = inner;
+                    opening = None;
+                    continue;
+                }
+            }
+            if let Some(marker) = ["***", "**", "*", "__", "_"]
+                .into_iter()
+                .find(|marker| word.starts_with(marker))
+            {
+                let inner = &word[marker.len()..];
+                if inner
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_alphanumeric() || "\"'`“‘".contains(ch))
+                    && !clean(inner.trim_end_matches(|ch| DELIMITERS.contains(ch)))
+                        .ends_with(marker)
+                    && !(marker.starts_with('_') && Path::new(inner).extension().is_some())
+                {
+                    opening = Some((index, marker));
+                }
+            }
+        }
+        words
+    }
+
+    text.lines()
+        .flat_map(unpaired_words)
+        .flat_map(|word| word.split(|c| DELIMITERS.contains(c)))
         .map(|token| {
             let token = clean(token);
             for marker in ["***", "**", "*", "__", "_"] {

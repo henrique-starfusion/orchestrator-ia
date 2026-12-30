@@ -401,18 +401,21 @@ fn execute(
         owner.after_run_error(&project, &current);
     }
     drop(owner);
-    background::advance(&project, "");
-    let Some(summary) = done? else {
-        return Ok(ExitCode::FAILURE);
-    };
-    if options.json {
-        let mut out = serde_json::to_value(&summary)?;
-        out["task"] = serde_json::to_value(&summary.task)?;
-        print_json(&out)?;
-    } else {
-        print_summary(&summary)?;
-    }
-    Ok(exit_code(&summary))
+    let printed = (|| {
+        let Some(summary) = done? else {
+            return Ok(ExitCode::FAILURE);
+        };
+        if options.json {
+            let mut out = serde_json::to_value(&summary)?;
+            out["task"] = serde_json::to_value(&summary.task)?;
+            print_json(&out)?;
+        } else {
+            print_summary(&summary)?;
+        }
+        Ok(exit_code(&summary))
+    })();
+    background::hand_over(&project);
+    printed
 }
 
 fn workspace_occupied(error: &Error) -> bool {
@@ -495,7 +498,7 @@ fn work(id: &str, project: &str, fresh_only: bool) -> Result<ExitCode> {
         }
     })();
     drop(owner);
-    background::advance(&project, "");
+    background::hand_over(&project);
     done
 }
 
@@ -511,7 +514,7 @@ fn cancel_on_interrupt(project: &Path, id: &str) -> Result<()> {
         {
             Ok(_) | Err(Error::TaskNotFound(_)) => {
                 let _owned = checkpoint::clean_owned_run_for_exit(&project, &id);
-                background::advance(&project, "");
+                background::hand_over(&project);
                 std::process::exit(130);
             }
             Err(error) => {
@@ -680,8 +683,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 let mut repo = Repository::open(&database)?;
                 checkpoint::cancel(&mut repo, &project, &task_id, "cancelada pelo usuário")?
             };
-            background::advance(&project, "");
             writeln!(io::stdout(), "{} {}", task.id, task.status)?;
+            background::hand_over(&project);
             Ok(ExitCode::SUCCESS)
         }
         Command::Task(command) => query(command),

@@ -120,7 +120,16 @@ impl Engine {
         let Some(_work) = self.begin_work() else {
             return Response::error(503, "shutting_down");
         };
-        match background::submit(&project.root, task, WhenBusy::Queue) {
+        let reservation = self.scheduler.admit(self, project);
+        let admission = if reservation.is_some() {
+            WhenBusy::Queue
+        } else {
+            WhenBusy::GlobalLimit(self.global_limit)
+        };
+        let submitted = background::submit_with_admission(&project.root, task, admission, false);
+        drop(reservation);
+        self.scheduler.wake();
+        match submitted {
             Ok(submission) => Response(202, json!(submission.task)),
             Err(SubmitError::Host(_)) => Response(
                 503,
@@ -174,7 +183,10 @@ impl Engine {
             } else {
                 task
             };
-            background::advance(&project.root, "");
+            if crate::ai_host::AiHost::from_env().is_err() {
+                background::advance(&project.root, "");
+            }
+            self.scheduler.wake();
             Ok(task)
         };
         match cancelled() {

@@ -120,6 +120,7 @@ pub struct Repository {
 pub enum WhenBusy {
     Queue,
     Refuse,
+    GlobalLimit(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +133,7 @@ pub enum Registration {
 pub struct QueuePlace {
     pub position: usize,
     pub front: Option<QueueBlocker>,
+    pub global_limit: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,11 +181,18 @@ impl Repository {
 
     /// Abre sem permissão de escrita. `None` quando o banco ainda não existe.
     pub fn open_read_only(path: &Path) -> Result<Option<Self>> {
+        Self::open_read_only_with_timeout(path, BUSY_TIMEOUT)
+    }
+
+    pub(crate) fn open_read_only_with_timeout(
+        path: &Path,
+        timeout: Duration,
+    ) -> Result<Option<Self>> {
         if !path.is_file() {
             return Ok(None);
         }
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.busy_timeout(timeout)?;
         check_schema(&conn, path)?;
         Ok(Some(Self { conn }))
     }
@@ -271,7 +280,7 @@ impl Repository {
         )?;
         let orphan_count = usize::try_from(orphan_count).unwrap_or(usize::MAX);
         Ok((
-            running,
+            running + usize::from(launching),
             pending,
             !occupied && !launching,
             queued.len().saturating_add(orphan_count),
@@ -413,6 +422,10 @@ impl Repository {
         adopt_orphans(&tx, &task.project_path, &task.id, &cutoff)?;
         let (occupant, abandoned) = occupancy(&tx, &task.project_path, &task.id, &cutoff)?;
         let queued = queued_tasks(&tx, &task.project_path)?;
+        let global_limit = match when_busy {
+            WhenBusy::GlobalLimit(limit) if occupant.is_none() => Some(limit),
+            _ => None,
+        };
         let front = occupant.or_else(|| queued.first().map(queued_blocker));
         if when_busy == WhenBusy::Refuse
             && let Some(front) = front
@@ -421,31 +434,46 @@ impl Repository {
         }
         end_abandoned_tasks(&tx, &abandoned)?;
         insert_new(&tx, task)?;
-        let registration = if let Some(front) = front {
+        let registration = if front.is_some() || global_limit.is_some() {
             let position = queued.len() + 1;
-            let marker = format!("queued_behind:{}|pos={position}", front.id);
+            let blocked_by = front.as_ref().map(|blocker| blocker.id.as_str());
+            let (reason, marker, summary) = if let Some(limit) = global_limit {
+                (
+                    "global_limit",
+                    format!("global_limit:{limit}|pos={position}"),
+                    format!("QUEUED global_limit={limit} pos={position}"),
+                )
+            } else {
+                let id = blocked_by.expect("workspace blocker");
+                (
+                    "workspace_busy",
+                    format!("queued_behind:{id}|pos={position}"),
+                    format!("QUEUED behind {id} pos={position}"),
+                )
+            };
             let mut task = task.clone();
             task.error = Some(marker);
             let note = TransitionNote {
                 agent: Some("runtime"),
-                ..TransitionNote::new("workspace_busy")
+                ..TransitionNote::new(reason)
             };
             transition(&tx, &mut task, TaskState::Queued, note)?;
             let mut event = Event::new(
                 "task_queued",
                 json!({
                     "to": TaskState::Queued,
-                    "summary": format!("QUEUED behind {} pos={position}", front.id),
-                    "blocked_by": front.id,
+                    "summary": summary,
+                    "blocked_by": blocked_by,
                     "queue_position": position,
-                    "reason": "workspace_busy",
+                    "reason": reason,
                 }),
             );
             event.agent = Some("runtime".into());
             insert_event(&tx, &task.id, &event)?;
             Registration::Queued(QueuePlace {
                 position,
-                front: Some(front),
+                front,
+                global_limit,
             })
         } else {
             Registration::Ready
@@ -546,9 +574,38 @@ impl Repository {
             return Ok(None);
         };
         let (occupant, _) = occupancy(&self.conn, &task.project_path, id, &adoption_cutoff())?;
+        let global_limit = task
+            .error
+            .as_deref()
+            .and_then(|error| error.strip_prefix("global_limit:"))
+            .and_then(|marker| marker.split_once('|'))
+            .and_then(|(limit, _)| limit.parse().ok())
+            .filter(|&limit| {
+                occupant.is_none()
+                    && crate::server::queue_owner(Path::new(&task.project_path))
+                        .filter(|owner| owner.manages_queue)
+                        .is_some_and(|owner| {
+                            owner
+                                .projects
+                                .iter()
+                                .filter_map(|root| {
+                                    let repo = Self::open_read_only_with_timeout(
+                                        &crate::workspace::database_path(root),
+                                        Duration::from_millis(50),
+                                    )
+                                    .ok()??;
+                                    repo.activity(&root.to_string_lossy())
+                                        .ok()
+                                        .map(|(running, _, _, _)| running)
+                                })
+                                .sum::<usize>()
+                                >= limit
+                        })
+            });
         Ok(Some(QueuePlace {
             position: index + 1,
             front: occupant.or_else(|| (index > 0).then(|| queued_blocker(&queued[0]))),
+            global_limit,
         }))
     }
 

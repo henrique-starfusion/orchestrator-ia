@@ -8,6 +8,7 @@ use std::{fs, path::Path, time::Duration};
 pub struct Policies {
     pub maximum_iterations: i64,
     pub engine_server_idle_timeout_seconds: i64,
+    pub engine_server_global_max_parallel_tasks: usize,
     pub skill_selection_enabled: bool,
     pub max_skills: usize,
     pub same_issue_repeat_limit: usize,
@@ -30,6 +31,7 @@ impl Default for Policies {
         Self {
             maximum_iterations: 3,
             engine_server_idle_timeout_seconds: 1800,
+            engine_server_global_max_parallel_tasks: 4,
             skill_selection_enabled: true,
             max_skills: 5,
             same_issue_repeat_limit: 2,
@@ -52,6 +54,33 @@ impl Default for Policies {
     }
 }
 
+fn global_limit(value: &Value) -> Result<usize> {
+    let limit = match value {
+        Value::Null | Value::Bool(false) => 4,
+        Value::Bool(true) => 1,
+        Value::Number(n) => {
+            let n = n.as_f64().ok_or_else(invalid_global_limit)?;
+            if n == 0.0 { 4 } else { n as usize }
+        }
+        Value::String(s) if s.is_empty() => 4,
+        Value::String(s) => s
+            .trim()
+            .parse::<i128>()
+            .map_err(|_| invalid_global_limit())?
+            .clamp(1, usize::MAX as i128) as usize,
+        Value::Array(items) if items.is_empty() => 4,
+        Value::Object(items) if items.is_empty() => 4,
+        _ => return Err(invalid_global_limit()),
+    };
+    Ok(limit.max(1))
+}
+
+fn invalid_global_limit() -> Error {
+    Error::Workspace(
+        "engine_server_global_max_parallel_tasks precisa ser conversível para inteiro".into(),
+    )
+}
+
 impl Policies {
     /// Arquivo ausente vale o padrão. Arquivo ilegível é erro: ignorá-lo trocaria
     /// em silêncio os limites que o dono escolheu.
@@ -63,7 +92,7 @@ impl Policies {
             let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
             let raw: Value = serde_json::from_slice(text)
                 .map_err(|e| Error::Workspace(format!("{}: {e}", path.display())))?;
-            policies.apply(&raw);
+            policies.apply(&raw)?;
         }
         // Uma volta com correção precisa caber no prazo da tarefa (bug-104).
         let time = |name| policies.seconds(name) as i64;
@@ -76,7 +105,9 @@ impl Policies {
         Ok(policies)
     }
 
-    fn apply(&mut self, raw: &Value) {
+    fn apply(&mut self, raw: &Value) -> Result<()> {
+        self.engine_server_global_max_parallel_tasks =
+            global_limit(&raw["engine_server_global_max_parallel_tasks"])?;
         let compact = &raw["context_compaction"];
         if let Some(enabled) = compact["enabled"].as_bool() {
             self.context_compaction_enabled = enabled;
@@ -128,6 +159,7 @@ impl Policies {
                 *seconds = n;
             }
         }
+        Ok(())
     }
 
     fn seconds(&self, name: &str) -> u64 {
@@ -149,5 +181,42 @@ impl Policies {
 
     pub fn timeout(&self, role: Role) -> Duration {
         Duration::from_secs(self.seconds(role.name()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn engine_global_limit_uses_python_defaults_and_conversion() {
+        assert_eq!(
+            Policies::default().engine_server_global_max_parallel_tasks,
+            4
+        );
+        for (value, expected) in [
+            (Value::Null, 4),
+            (json!(false), 4),
+            (json!(true), 1),
+            (json!(0), 4),
+            (json!(0.0), 4),
+            (json!(""), 4),
+            (json!(-3), 1),
+            (json!(2.9), 2),
+            (json!(0.9), 1),
+            (json!(" 12 "), 12),
+            (json!("0"), 1),
+        ] {
+            assert_eq!(global_limit(&value).unwrap(), expected, "{value}");
+        }
+        for value in [json!("abc"), json!("2.9"), json!([1])] {
+            let mut policies = Policies::default();
+            assert!(
+                policies
+                    .apply(&json!({"engine_server_global_max_parallel_tasks": value}))
+                    .is_err()
+            );
+        }
     }
 }

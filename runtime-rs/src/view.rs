@@ -136,6 +136,11 @@ fn is_progress(event: &StoredEvent) -> bool {
 
 pub fn queue_message(place: &QueuePlace) -> String {
     let position = place.position;
+    if let Some(limit) = place.global_limit {
+        return format!(
+            "Na fila: posição {position}, aguardando vaga no teto global de {limit} tarefas."
+        );
+    }
     let Some(front) = &place.front else {
         return format!(
             "Na fila: posição {position}, sem tarefa na frente. Se não iniciar, um novo `run` ou `orchestrator_status` põe a fila para andar."
@@ -169,7 +174,7 @@ pub fn queued_status(id: &str, place: &QueuePlace) -> Value {
         "queue_position": place.position,
         "blocked_by": place.front.as_ref().map(|front| &front.id),
         "blocked_by_status": place.front.as_ref().map(|front| front.status),
-        "blocked_reason": place.front.as_ref().map(|front| front.reason),
+        "blocked_reason": place.global_limit.map(|_| "global_limit").or_else(|| place.front.as_ref().map(|front| front.reason)),
         "message": queue_message(place), "error": null,
         "current_step": null, "current_suite_step": null,
         "chain": [], "current_stage": null,

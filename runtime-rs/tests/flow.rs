@@ -171,6 +171,13 @@ fn project_guidance_selects_paths_with_punctuation_and_bold_markup() {
         "‘cores.txt’",
         "*cores.txt*",
         "_cores.txt_",
+        "*veja cores.txt*",
+        "**veja cores.txt**",
+        "_veja cores.txt_",
+        "*veja cores.txt*, e ajuste",
+        "**veja cores.txt**; e ajuste",
+        "(*veja cores.txt*)",
+        "(**veja cores.txt**)",
         "cores.txt:10-20",
         "**cores.txt:10-20**",
         "*cores.txt*:10-20",
@@ -2026,9 +2033,11 @@ fn status_shows_the_running_suite_in_both_phases() {
 
 #[test]
 fn the_validator_only_sees_a_skip_warning_for_a_test_api() {
-    for (line, expected) in [
-        ("itens.Skip(1);", false),
-        ("Assert.Skip(\"motivo\");", true),
+    for (file, line, expected) in [
+        ("tests/Values.cs", "itens.Skip(1);", false),
+        ("tests/Values.cs", "Assert.Skip(\"motivo\");", true),
+        ("tests/Values.cs", "[Fact(Skip = \"motivo\")]", true),
+        ("tests/values.rs", "let skip = 1;", false),
     ] {
         let dir = project();
         let path = dir.path();
@@ -2045,10 +2054,10 @@ fn the_validator_only_sees_a_skip_warning_for_a_test_api() {
             path,
             vec![
                 text("plano"),
-                write("tests/Values.cs", &format!("{line}\n")),
+                write(file, &format!("{line}\n")),
                 calls(&[(
                     "run_command",
-                    json!({"command": "git add -- tests/Values.cs"}),
+                    json!({"command": format!("git add -- {file}")}),
                 )]),
                 done(),
                 verdict(true, &[]),

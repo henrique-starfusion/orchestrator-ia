@@ -129,6 +129,10 @@ impl Session<'_> {
             if repo.is_none() {
                 repo = match Repository::open_event_reader(&path) {
                     Ok(repo) => repo,
+                    Err(error) if error.is_busy() => {
+                        thread::sleep(POLL);
+                        continue;
+                    }
                     Err(_) => return Some(CloseCode::Error),
                 };
             }
@@ -138,6 +142,10 @@ impl Session<'_> {
             {
                 Some(Ok(events)) => events,
                 None => Vec::new(),
+                Some(Err(error)) if error.is_busy() => {
+                    thread::sleep(POLL);
+                    continue;
+                }
                 Some(Err(_)) => return Some(CloseCode::Error),
             };
             let full = events.len() == 500;

@@ -87,3 +87,12 @@ pub enum Error {
     #[error("E/S: {0}")]
     Io(#[from] std::io::Error),
 }
+
+impl Error {
+    pub(crate) fn is_busy(&self) -> bool {
+        matches!(self, Self::Database(error) if matches!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        ))
+    }
+}

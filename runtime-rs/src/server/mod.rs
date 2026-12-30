@@ -4,8 +4,11 @@ mod host;
 mod http;
 mod private_file;
 mod routes;
+mod scheduler;
 mod tasks;
 mod websocket;
+
+pub(crate) use host::queue_owner;
 
 use crate::{
     Error, Result, handshake::binary_fingerprint, policies::Policies, repository::workspace_id,
@@ -13,7 +16,7 @@ use crate::{
 };
 use host::{RegistrationError, ReservedWorkspace, Workspace, endpoint};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::File,
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
@@ -33,7 +36,10 @@ struct Engine {
     registration: Mutex<()>,
     stopping: Arc<AtomicBool>,
     work: Mutex<usize>,
-    stop_attempted: Mutex<BTreeSet<(String, String)>>,
+    global_limit: usize,
+    scheduler: scheduler::Scheduler,
+    activity_cache: Mutex<BTreeMap<String, (usize, usize, usize)>>,
+    queue_publication: Mutex<Option<(bool, Vec<std::path::PathBuf>)>>,
     websockets: AtomicUsize,
     last_request: Mutex<Instant>,
 }
@@ -88,6 +94,39 @@ impl Drop for WebSocketSlot<'_> {
 }
 
 impl Engine {
+    fn publish_queue(&self, manages_queue: bool) -> bool {
+        let mut publication = self.queue_publication.lock().unwrap();
+        let manages_queue = manages_queue && !self.stopping.load(Ordering::Acquire);
+        let projects: Vec<_> = self
+            .workspaces
+            .lock()
+            .unwrap()
+            .values()
+            .map(|workspace| workspace.root.clone())
+            .collect();
+        if publication
+            .as_ref()
+            .is_some_and(|(enabled, roots)| *enabled == manages_queue && *roots == projects)
+        {
+            return true;
+        }
+        let owner = host::QueueOwner {
+            manages_queue,
+            projects,
+        };
+        for root in &owner.projects {
+            if host::publish_queue(root, &owner).is_err() {
+                for root in &owner.projects {
+                    host::remove_queue(root);
+                }
+                *publication = None;
+                return false;
+            }
+        }
+        *publication = Some((manages_queue, owner.projects));
+        true
+    }
+
     fn websocket_slot(&self) -> std::result::Result<WebSocketSlot<'_>, http::Response> {
         let _last = self.last_request.lock().unwrap();
         if self.stopping.load(Ordering::Acquire) {
@@ -111,44 +150,7 @@ impl Engine {
     }
 
     fn try_stop(&self, idle: Option<Duration>) -> Stop {
-        loop {
-            let mut operations = self.work.lock().unwrap();
-            if *operations != 0 {
-                return Stop::Active;
-            }
-            let activity = self.activity();
-            let last = self.last_request.lock().unwrap();
-            if activity.has_work()
-                || idle.is_some_and(|timeout| {
-                    self.websockets.load(Ordering::Acquire) != 0 || last.elapsed() < timeout
-                })
-            {
-                return Stop::Active;
-            }
-            let next = if !activity.ready.is_empty() && crate::ai_host::AiHost::from_env().is_ok() {
-                let mut attempted = self.stop_attempted.lock().unwrap();
-                activity.ready.into_iter().find_map(|(workspace, id)| {
-                    attempted
-                        .insert((workspace.id.clone(), id))
-                        .then_some(workspace)
-                })
-            } else {
-                None
-            };
-            if let Some(workspace) = next {
-                *operations += 1;
-                let work = Work(&self.work);
-                drop(last);
-                drop(operations);
-                crate::background::advance(&workspace.root, "");
-                drop(work);
-                continue;
-            }
-            self.stopping.store(true, Ordering::Release);
-            return Stop::Stopping {
-                queued: activity.queued,
-            };
-        }
+        self.scheduler.try_stop(self, idle)
     }
 }
 
@@ -179,9 +181,9 @@ pub fn serve(paths: &[String], port: u16) -> Result<()> {
             .collect::<Result<Vec<_>>>()?
     };
     let primary = workspace_id(&roots[0].to_string_lossy());
-    let idle = Policies::load(&roots[0])
-        .map_err(|_| Error::Usage("políticas do workspace inicial inválidas".into()))?
-        .engine_server_idle_timeout_seconds;
+    let policies = Policies::load(&roots[0])
+        .map_err(|_| Error::Usage("políticas do workspace inicial inválidas".into()))?;
+    let idle = policies.engine_server_idle_timeout_seconds;
     let idle = u64::try_from(idle).ok().map(Duration::from_secs);
     let stopping = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stopping);
@@ -211,7 +213,10 @@ pub fn serve(paths: &[String], port: u16) -> Result<()> {
         registration: Mutex::new(()),
         stopping,
         work: Mutex::new(0),
-        stop_attempted: Mutex::new(BTreeSet::new()),
+        global_limit: policies.engine_server_global_max_parallel_tasks,
+        scheduler: scheduler::Scheduler::default(),
+        activity_cache: Mutex::new(BTreeMap::new()),
+        queue_publication: Mutex::new(None),
         websockets: AtomicUsize::new(0),
         last_request: Mutex::new(Instant::now()),
     });
@@ -220,6 +225,15 @@ pub fn serve(paths: &[String], port: u16) -> Result<()> {
         writeln!(out, "{}", endpoint(address))?;
         out.flush()?;
     }
+    if !engine.publish_queue(crate::ai_host::AiHost::from_env().is_ok()) {
+        return Err(Error::Workspace(
+            "não foi possível publicar a posse da fila".into(),
+        ));
+    }
+    let dispatcher = {
+        let engine = Arc::clone(&engine);
+        thread::spawn(move || engine.scheduler.run(&engine))
+    };
     let monitor = idle.map(|idle| {
         let engine = Arc::clone(&engine);
         thread::spawn(move || {
@@ -246,10 +260,14 @@ pub fn serve(paths: &[String], port: u16) -> Result<()> {
     });
     let result = accept(&listener, &engine);
     engine.stopping.store(true, Ordering::Release);
+    engine.scheduler.wake();
+    let _ = dispatcher.join();
+    engine.publish_queue(false);
     drop(listener);
     if let Some(monitor) = monitor {
         let _ = monitor.join();
     }
+    engine.scheduler.handoff_on_exit(&engine);
     result.map_err(Into::into)
 }
 

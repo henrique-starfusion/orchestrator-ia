@@ -19,9 +19,10 @@ static SKIP: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
         r"(?i)(@pytest\.mark\.skip|@unittest\.skip|pytest\.skip\(|",
         r"\b(it|test|describe)\.skip\s*\(|\bxit\s*\(|\bxdescribe\s*\(|",
-        r"\[Ignore|\[Skip|Skip\s*=|@Ignore|#\[ignore)",
+        r"\[Ignore|@Ignore|#\[ignore)",
     ))
 });
+static DOTNET_SKIP: LazyLock<Regex> = LazyLock::new(|| regex(r"\[Skip|\bSkip\s*="));
 static XUNIT_SKIP: LazyLock<Regex> = LazyLock::new(|| regex(r"\bAssert\.Skip\s*\("));
 static GO_SKIP: LazyLock<Regex> = LazyLock::new(|| regex(r"\b(?:(?:t|b|f|tb)|T\(\))\.Skip\s*\("));
 static JS_SKIP: LazyLock<Regex> =
@@ -30,7 +31,8 @@ static JS_SKIP: LazyLock<Regex> =
 fn skips_test(path: &str, line: &str) -> bool {
     SKIP.is_match(line)
         || match path.rsplit_once('.').map(|(_, ext)| ext) {
-            Some("cs") => XUNIT_SKIP.is_match(line),
+            Some("cs") => DOTNET_SKIP.is_match(line) || XUNIT_SKIP.is_match(line),
+            Some("fs" | "vb") => DOTNET_SKIP.is_match(line),
             Some("go") => GO_SKIP.is_match(line),
             Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts") => {
                 JS_SKIP.is_match(line)

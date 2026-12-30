@@ -549,7 +549,8 @@ fn call(project: Option<&str>, name: &str, arguments: &Value) -> Option<Result<V
                 reason => reason,
             };
             let task = checkpoint::cancel(repo, project, &a.task_id, reason)?;
-            background::advance(project, "");
+            let root = project.to_owned();
+            thread::spawn(move || background::hand_over(&root));
             Ok(json!({"task_id": task.id, "status": task.status}))
         }),
         _ => return None,

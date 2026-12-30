@@ -16,6 +16,34 @@ use subtle::ConstantTimeEq;
 
 const WORKSPACE_FILE: &str = "engine-server.json";
 const CONTROL_FILE: &str = "engine-server-control.json";
+const QUEUE_FILE: &str = "engine-server-queue.json";
+const LOCK_FILE: &str = "engine-server.lock";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct QueueOwner {
+    pub manages_queue: bool,
+    pub projects: Vec<PathBuf>,
+}
+
+pub(super) fn publish_queue(root: &Path, owner: &QueueOwner) -> io::Result<()> {
+    private_file::publish(
+        &root.join(".orchestrator/runtime").join(QUEUE_FILE),
+        &serde_json::to_vec(owner)?,
+    )
+}
+
+pub(super) fn remove_queue(root: &Path) {
+    let _ = fs::remove_file(root.join(".orchestrator/runtime").join(QUEUE_FILE));
+}
+
+pub(crate) fn queue_owner(root: &Path) -> Option<QueueOwner> {
+    let directory = root.join(".orchestrator/runtime");
+    let mut owner: QueueOwner =
+        serde_json::from_value(metadata(&directory.join(QUEUE_FILE)).ok()??).ok()?;
+    owner.manages_queue &= File::open(directory.join(LOCK_FILE))
+        .is_ok_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)));
+    Some(owner)
+}
 const PROBE_LIMIT: Duration = Duration::from_secs(2);
 
 pub(super) enum RegistrationError {
@@ -160,19 +188,19 @@ impl ReservedWorkspace {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(directory.join("engine-server.lock"))?;
-        match lock.try_lock() {
-            Ok(()) => (),
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-            Err(TryLockError::WouldBlock) => {
-                let deadline = Instant::now() + PROBE_LIMIT;
-                loop {
+            .open(directory.join(LOCK_FILE))?;
+        let deadline = Instant::now() + PROBE_LIMIT;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+                Err(TryLockError::WouldBlock) => {
                     let addr = metadata(&published)
                         .ok()
                         .flatten()
                         .as_ref()
                         .and_then(address);
-                    if addr.is_some() || Instant::now() >= deadline {
+                    if Instant::now() >= deadline {
                         return Err(RegistrationError::InUse(addr));
                     }
                     thread::sleep(Duration::from_millis(25));
@@ -202,7 +230,7 @@ impl ReservedWorkspace {
         {
             return Err(RegistrationError::InUse(Some(addr)));
         }
-        for name in [WORKSPACE_FILE, CONTROL_FILE] {
+        for name in [WORKSPACE_FILE, CONTROL_FILE, QUEUE_FILE] {
             match fs::remove_file(directory.join(name)) {
                 Ok(()) => (),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => (),
@@ -213,16 +241,17 @@ impl ReservedWorkspace {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if ["engine-server.", "engine-server-control."]
-                .iter()
-                .any(|prefix| {
-                    name.strip_prefix(prefix)
-                        .and_then(|rest| rest.strip_suffix(".tmp"))
-                        .is_some_and(|id| {
-                            id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
-                        })
-                })
-            {
+            if [
+                "engine-server.",
+                "engine-server-control.",
+                "engine-server-queue.",
+            ]
+            .iter()
+            .any(|prefix| {
+                name.strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_suffix(".tmp"))
+                    .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            }) {
                 fs::remove_file(entry.path())?;
             }
         }
