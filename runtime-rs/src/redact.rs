@@ -122,6 +122,21 @@ pub fn value(data: &mut serde_json::Value, token: Option<&str>) {
     }
 }
 
+/// Oculta segredos em valores JSON sem juntar as linhas do texto.
+pub(crate) fn multiline_value(data: &mut serde_json::Value, token: Option<&str>) {
+    use serde_json::Value;
+    match data {
+        Value::String(text) => *text = multiline(text, token),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| multiline_value(item, token)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|item| multiline_value(item, token)),
+        _ => {}
+    }
+}
+
 /// `hide`, com no máximo `max` caracteres.
 pub fn line(text: &str, token: Option<&str>, max: usize) -> String {
     let text = hide(text, token);

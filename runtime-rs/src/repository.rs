@@ -207,6 +207,25 @@ impl Repository {
         self.select_tasks("ORDER BY created_at DESC LIMIT ?1", params![limit])
     }
 
+    pub(crate) fn workspace_tasks(&self, project: &str) -> Result<Vec<TaskRecord>> {
+        self.select_tasks(
+            "WHERE project_path = ?1 ORDER BY created_at DESC LIMIT 50",
+            params![project],
+        )
+    }
+
+    /// Conta trabalho em execução sem avançar a fila nem alterar o banco.
+    pub(crate) fn running_count(&self, project: &str) -> Result<usize> {
+        let mut count = 0;
+        scan_occupancy(&self.conn, project, "", &adoption_cutoff(), |blocker| {
+            if matches!(blocker.reason, "starting" | "running" | "finishing") {
+                count += 1;
+            }
+            false
+        })?;
+        Ok(count)
+    }
+
     /// Fila FIFO do projeto.
     pub fn list_queued(&self, project_path: &str) -> Result<Vec<TaskRecord>> {
         queued_tasks(&self.conn, project_path)
@@ -1174,6 +1193,13 @@ impl Repository {
         self.select_events("WHERE task_id = ?1 ORDER BY sequence", [task_id])
     }
 
+    pub(crate) fn workspace_events(&self, workspace: &str, since: i64) -> Result<Vec<StoredEvent>> {
+        self.select_events(
+            "WHERE workspace_id = ?1 AND sequence > ?2 ORDER BY sequence LIMIT 500",
+            params![workspace, since],
+        )
+    }
+
     pub(crate) fn event_page(
         &self,
         task_id: &str,
@@ -1427,6 +1453,21 @@ fn occupancy(
     ignore: &str,
     cutoff: &str,
 ) -> Result<(Option<QueueBlocker>, Vec<String>)> {
+    let mut first = None;
+    let abandoned = scan_occupancy(conn, project, ignore, cutoff, |blocker| {
+        first = Some(blocker);
+        true
+    })?;
+    Ok((first, abandoned))
+}
+
+fn scan_occupancy(
+    conn: &Connection,
+    project: &str,
+    ignore: &str,
+    cutoff: &str,
+    mut visit: impl FnMut(QueueBlocker) -> bool,
+) -> Result<Vec<String>> {
     let path = Path::new(project);
     let mut stmt = conn.prepare(&format!(
         "SELECT {TASK_COLUMNS}, created_at >= ?3 FROM tasks WHERE project_path = ?1 AND id <> ?2 \
@@ -1461,32 +1502,29 @@ fn occupancy(
             _ if lock == LockState::Released => "stopped",
             _ => "running",
         };
-        return Ok((
-            Some(QueueBlocker {
-                id: task.id,
-                status: task.status,
-                reason,
-            }),
-            abandoned,
-        ));
+        if visit(QueueBlocker {
+            id: task.id,
+            status: task.status,
+            reason,
+        }) {
+            return Ok(abandoned);
+        }
     }
     for id in checkpoint::held_task_ids(path)? {
         if id != ignore
             && let Some(task) = get_task(conn, &id)?
             && task.project_path == project
             && task.status.is_terminal()
+            && visit(QueueBlocker {
+                id,
+                status: task.status,
+                reason: "finishing",
+            })
         {
-            return Ok((
-                Some(QueueBlocker {
-                    id,
-                    status: task.status,
-                    reason: "finishing",
-                }),
-                abandoned,
-            ));
+            return Ok(abandoned);
         }
     }
-    Ok((None, abandoned))
+    Ok(abandoned)
 }
 
 fn end_abandoned_tasks(conn: &Connection, ids: &[String]) -> Result<()> {
@@ -1597,7 +1635,7 @@ fn save_task(conn: &Connection, task: &mut TaskRecord) -> Result<()> {
 }
 
 /// Identidade do workspace, igual à de `workspace_id_from_path` do Python.
-fn workspace_id(project_path: &str) -> String {
+pub(crate) fn workspace_id(project_path: &str) -> String {
     dunce::canonicalize(project_path)
         .map_or_else(
             |_| project_path.to_owned(),

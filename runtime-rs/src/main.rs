@@ -77,6 +77,15 @@ enum Command {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Engine Server HTTP local, somente para consulta de tarefas.
+    Server {
+        #[arg(long)]
+        workspace: Vec<String>,
+        #[arg(long, default_value_t = 8766)]
+        port: u16,
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        pipe: Option<String>,
+    },
     /// Abre `work` em um processo solto e sai.
     #[command(hide = true)]
     Launch {
@@ -628,6 +637,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Mcp { project } => {
             mcp::serve(project.as_deref(), io::stdin().lock(), io::stdout())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Server {
+            workspace,
+            port,
+            pipe,
+        } => {
+            if pipe.is_some() {
+                eprintln!("--pipe está reservado para transporte futuro; use --port");
+                return Ok(ExitCode::from(2));
+            }
+            orchestrator_runtime::server::serve(&workspace, port)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Launch {

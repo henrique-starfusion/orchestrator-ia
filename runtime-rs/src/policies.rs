@@ -7,6 +7,7 @@ use std::{fs, path::Path, time::Duration};
 #[derive(Clone, Debug)]
 pub struct Policies {
     pub maximum_iterations: i64,
+    pub engine_server_idle_timeout_seconds: i64,
     pub skill_selection_enabled: bool,
     pub max_skills: usize,
     pub same_issue_repeat_limit: usize,
@@ -28,6 +29,7 @@ impl Default for Policies {
     fn default() -> Self {
         Self {
             maximum_iterations: 3,
+            engine_server_idle_timeout_seconds: 1800,
             skill_selection_enabled: true,
             max_skills: 5,
             same_issue_repeat_limit: 2,
@@ -98,6 +100,9 @@ impl Policies {
             .and_then(|n| usize::try_from(n).ok())
         {
             self.max_skills = max;
+        }
+        if let Some(n) = raw["engine_server_idle_timeout_seconds"].as_i64() {
+            self.engine_server_idle_timeout_seconds = n;
         }
         let positive = |name: &str| raw[name].as_i64().filter(|n| *n > 0);
         if let Some(n) = positive("maximum_iterations") {

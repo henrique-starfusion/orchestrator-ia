@@ -389,6 +389,20 @@ trava, esse prazo não libera o projeto.
   ambiente do processo que a iniciou.
 - Estado, gravação e evento de uma transição ficam na mesma transação do SQLite.
 
+## Engine Server HTTP local
+
+Use `orchestrator-runtime-rs server --workspace <projeto> --port 0` para deixar o sistema escolher a porta. Repita `--workspace` para servir mais de um projeto. Sem a opção, vale o projeto atual; sem `--port`, a porta é 8766. O servidor escuta somente em loopback IPv4 e imprime o endereço, sem credenciais. `--pipe` está reservado.
+
+- `GET /v1/engine` informa o handshake e a atividade, sem autenticação.
+- `GET /v1/workspaces`, `GET /v1/tasks`, `GET /v1/tasks/{id}` e `GET /v1/events?since_sequence=<posição>` exigem `Authorization: Bearer <credencial>` e `X-Orchestrator-Workspace`. O servidor lê tarefas e eventos sem avançar a fila.
+- `POST /v1/workspaces` registra o projeto indicado pelo campo JSON `path`. `POST /v1/shutdown` pede encerramento e retorna 409 se houver trabalho ativo. Ambos exigem `X-Orchestrator-Control-Token`.
+
+As credenciais ficam em `.orchestrator/runtime/engine-server.json`, uma por projeto, e `engine-server-control.json`, somente no primeiro projeto. Os arquivos são removidos no encerramento normal. O primeiro projeto também fornece a política `engine_server_idle_timeout_seconds`: o padrão é 1800; um valor negativo desliga a parada por ociosidade.
+
+O servidor usa `httparse` com `std::net`: a biblioteca só analisa HTTP, não exige runtime assíncrono e permite que o servidor mantenha o controle do socket para um futuro upgrade WebSocket na mesma porta. Esta versão fecha a conexão após uma requisição e limita o cabeçalho a 16 KiB e 64 campos, o corpo a 64 KiB, a leitura a 10 segundos e as conexões simultâneas a 64.
+
+**Diferenças intencionais em relação ao Python:** o `Host` deve indicar loopback ou `localhost` com a porta do servidor; `Origin`, quando presente, é validado por inteiro em todas as rotas; `POST` exige `Content-Type: application/json`; e o registro exige a credencial de controle. A trava de projeto é respeitada pelas instâncias Rust, mas não por um servidor Python iniciado depois. A atividade não anuncia `global_limit`; criação, cancelamento e WebSocket retornam 501.
+
 ## Situação
 
 Base de comparação: runtime Python 0.4.89. Banco anterior à 0.4.88 é recusado: atualize o
@@ -403,7 +417,7 @@ orquestrador do projeto, que as migrações dele o convertem.
 | Planejar, desenvolver, testar, validar e corrigir: `run` e `resume` | pronto, testado contra servidor simulado |
 | Eventos com sequência e Runs (0.4.87) | pronto |
 | Cadeia de estágios em `subtasks` (0.4.88) | Paridade para conclusão, correção, cancelamento e falha, com e sem roteiro; no Rust, avisos de abertura também aparecem no resultado. Subtarefas paralelas em worktrees ainda faltam |
-| Engine Server (0.4.89) | falta |
+| Engine Server (0.4.89) | HTTP de consulta multiworkspace com registro, replay de eventos e shutdown; faltam criação e cancelamento de tarefas, WebSocket e teto global |
 | Teste com o ai-host real | usado no Windows nas rodadas deste repositório |
 | Skills, regras e agentes do projeto nos prompts | Implementado; exclusões de globs e limite em bytes cobertos por testes de prompt. Skills globais do usuário não são consultadas |
 | Aprendizado na memória | implementado |

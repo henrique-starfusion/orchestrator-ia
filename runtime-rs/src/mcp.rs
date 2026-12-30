@@ -9,6 +9,7 @@ use crate::{
     ai_host::AiHost,
     analysis, background, checkpoint,
     flow::{Models, provider, root_entries},
+    handshake::{binary_fingerprint, handshake},
     policies::Policies,
     redact,
     repository::{Registration, Repository, WhenBusy},
@@ -20,7 +21,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs::File,
-    io::{BufRead, Read, Write},
+    io::{BufRead, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -240,23 +241,6 @@ fn start_delegate<W: Write + Send + 'static>(
     None
 }
 
-fn binary_fingerprint(mut executable: File) -> std::io::Result<String> {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    let mut block = [0_u8; 16 * 1024];
-    loop {
-        let len = executable.read(&mut block)?;
-        if len == 0 {
-            break;
-        }
-        hash.update(&block[..len]);
-    }
-    Ok(hash.finalize()[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
-}
-
 /// `None` para notificação ou resposta, que não se respondem.
 fn handle(
     project: Option<&str>,
@@ -266,82 +250,84 @@ fn handle(
     let id = message.get("id")?;
     let method = message["method"].as_str()?;
     let params = &message["params"];
-    let result =
-        match method {
-            "initialize" => {
-                let asked = params["protocolVersion"].as_str().unwrap_or_default();
-                let revision = REVISIONS.iter().find(|r| **r == asked);
-                json!({
-                    "protocolVersion": revision.unwrap_or(&REVISIONS[0]),
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "orchestrator-ia", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": INSTRUCTIONS,
-                })
-            }
-            "ping" => json!({}),
-            "tools/list" => json!({"tools": tools()}),
-            "tools/call" => {
-                let name = params["name"].as_str().unwrap_or_default();
-                let called =
-                    if name == "orchestrator_handshake" {
-                        Some(fingerprint().map(|code_fingerprint| json!({
-                    "protocol_version": "1.0.0",
-                    "runtime_version": env!("CARGO_PKG_VERSION"),
-                    "code_fingerprint": code_fingerprint,
-                    "capabilities": ["events", "mcp", "messages", "runs", "tasks"],
-                })).map_err(Error::Usage))
-                    } else {
-                        call(project, name, &params["arguments"])
-                    };
-                match called {
-                    // Erro da ferramenta vai no resultado, para o modelo ler e se corrigir.
-                    Some(result) => {
-                        let (text, failed) = if matches!(
-                            name,
-                            "orchestrator_analyze"
-                                | "orchestrator_agents"
-                                | "orchestrator_memory_search"
-                        ) {
-                            let host = AiHost::from_env().ok();
-                            let token = host.as_ref().map(AiHost::token);
-                            match result {
-                                Ok(mut value) => {
-                                    if name == "orchestrator_memory_search" {
-                                        if let Some(query) = value["query"].as_str() {
-                                            value["query"] = redact::hide(query, token).into();
-                                        }
-                                        if let Some(items) = value["results"].as_array_mut() {
-                                            for item in items {
-                                                redact::value(&mut item["kind"], token);
-                                                redact::value(&mut item["task_id"], token);
-                                            }
-                                        }
-                                    } else {
-                                        redact::value(&mut value, token);
+    let result = match method {
+        "initialize" => {
+            let asked = params["protocolVersion"].as_str().unwrap_or_default();
+            let revision = REVISIONS.iter().find(|r| **r == asked);
+            json!({
+                "protocolVersion": revision.unwrap_or(&REVISIONS[0]),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "orchestrator-ia", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": INSTRUCTIONS,
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools": tools()}),
+        "tools/call" => {
+            let name = params["name"].as_str().unwrap_or_default();
+            let called = if name == "orchestrator_handshake" {
+                Some(
+                    fingerprint()
+                        .map(|code_fingerprint| {
+                            handshake(
+                                &code_fingerprint,
+                                &["events", "mcp", "messages", "runs", "tasks"],
+                            )
+                        })
+                        .map_err(Error::Usage),
+                )
+            } else {
+                call(project, name, &params["arguments"])
+            };
+            match called {
+                // Erro da ferramenta vai no resultado, para o modelo ler e se corrigir.
+                Some(result) => {
+                    let (text, failed) = if matches!(
+                        name,
+                        "orchestrator_analyze"
+                            | "orchestrator_agents"
+                            | "orchestrator_memory_search"
+                    ) {
+                        let host = AiHost::from_env().ok();
+                        let token = host.as_ref().map(AiHost::token);
+                        match result {
+                            Ok(mut value) => {
+                                if name == "orchestrator_memory_search" {
+                                    if let Some(query) = value["query"].as_str() {
+                                        value["query"] = redact::hide(query, token).into();
                                     }
-                                    (value.to_string(), false)
+                                    if let Some(items) = value["results"].as_array_mut() {
+                                        for item in items {
+                                            redact::value(&mut item["kind"], token);
+                                            redact::value(&mut item["task_id"], token);
+                                        }
+                                    }
+                                } else {
+                                    redact::value(&mut value, token);
                                 }
-                                Err(error) => (redact::hide(&error.to_string(), token), true),
+                                (value.to_string(), false)
                             }
-                        } else {
-                            match result {
-                                Ok(value) => (value.to_string(), false),
-                                Err(error) => (error.to_string(), true),
-                            }
-                        };
-                        json!({"content": [{"type": "text", "text": text}], "isError": failed})
-                    }
-                    None => {
-                        let text = format!("ferramenta desconhecida: {name}");
-                        return Some(json!({"id": id, "error": {"code": -32602, "message": text}}));
-                    }
+                            Err(error) => (redact::hide(&error.to_string(), token), true),
+                        }
+                    } else {
+                        match result {
+                            Ok(value) => (value.to_string(), false),
+                            Err(error) => (error.to_string(), true),
+                        }
+                    };
+                    json!({"content": [{"type": "text", "text": text}], "isError": failed})
+                }
+                None => {
+                    let text = format!("ferramenta desconhecida: {name}");
+                    return Some(json!({"id": id, "error": {"code": -32602, "message": text}}));
                 }
             }
-            _ => {
-                let text = format!("método desconhecido: {method}");
-                return Some(json!({"id": id, "error": {"code": -32601, "message": text}}));
-            }
-        };
+        }
+        _ => {
+            let text = format!("método desconhecido: {method}");
+            return Some(json!({"id": id, "error": {"code": -32601, "message": text}}));
+        }
+    };
     Some(json!({"id": id, "result": result}))
 }
 
