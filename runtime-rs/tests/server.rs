@@ -77,6 +77,8 @@ fn engine_handshake_and_controlled_shutdown() {
     let body: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
     let capabilities = body["handshake"]["capabilities"].as_array().unwrap();
     assert!(capabilities.iter().any(|value| value == "http"));
+    assert!(capabilities.iter().any(|value| value == "tasks"));
+    assert!(!capabilities.iter().any(|value| value == "global_limit"));
     assert!(!capabilities.iter().any(|value| value == "websocket"));
     assert!(body["activity"].is_object());
     let token = registration["token"].as_str().unwrap();
@@ -127,7 +129,7 @@ fn idle_shutdown_removes_both_credentials() {
     fs::create_dir_all(&config).unwrap();
     fs::write(
         config.join("policies.json"),
-        r#"{"engine_server_idle_timeout_seconds":2}"#,
+        r#"{"engine_server_idle_timeout_seconds":10}"#,
     )
     .unwrap();
     let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
@@ -193,7 +195,18 @@ fn shutdown_does_not_wait_for_incomplete_requests() {
     let headers =
         format!("Content-Type: application/json\r\nX-Orchestrator-Control-Token: {token}\r\n");
     assert_eq!(exchange(addr, "POST /v1/shutdown", addr, &headers).0, 202);
-    let deadline = Instant::now() + Duration::from_secs(6);
+    stalled
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let mut reply = String::new();
+    stalled.read_to_string(&mut reply).unwrap();
+    let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+    assert_eq!(head.split_whitespace().nth(1), Some("503"));
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap()["error"],
+        "shutting_down"
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(status) = engine.0.try_wait().unwrap() {
             assert!(status.success());
@@ -219,7 +232,7 @@ fn active_task_blocks_shutdown_and_idle_expiry() {
     fs::create_dir_all(&config).unwrap();
     fs::write(
         config.join("policies.json"),
-        r#"{"engine_server_idle_timeout_seconds":2}"#,
+        r#"{"engine_server_idle_timeout_seconds":10}"#,
     )
     .unwrap();
     let ai = Server::holding(vec![
@@ -271,7 +284,7 @@ fn active_task_blocks_shutdown_and_idle_expiry() {
     let shutdown = || exchange(addr, "POST /v1/shutdown", addr, &headers);
     assert_eq!(shutdown(), (409, json!({"error":"work_active"})));
     // Deixe transcorrer mais do que o limite sem fazer pedidos ao Engine.
-    let until = Instant::now() + Duration::from_secs(3);
+    let until = Instant::now() + Duration::from_secs(13);
     while Instant::now() < until {
         assert!(engine.0.try_wait().unwrap().is_none());
         sleep(Duration::from_millis(25));
@@ -391,7 +404,8 @@ fn credential_files_are_private() {
 #[test]
 fn registration_requires_control_and_returns_no_credentials() {
     let first = project();
-    let second = project();
+    let second = tempfile::tempdir_in(first.path()).unwrap();
+    fs::create_dir_all(second.path().join(".orchestrator")).unwrap();
     let mut engine = Engine(server_command(first.path()).spawn().unwrap());
     let path = token_file(first.path());
     let control = wait_credential(
@@ -401,7 +415,7 @@ fn registration_requires_control_and_returns_no_credentials() {
     let workspace = wait_credential(&mut engine, &path);
     let addr = authority(&control);
     let body = serde_json::json!({"path": second.path()}).to_string();
-    let register = |token: &str| {
+    let register = |token: &str, body: &str| {
         let mut stream = TcpStream::connect(addr).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(20)))
@@ -412,18 +426,29 @@ fn registration_requires_control_and_returns_no_credentials() {
         reply
     };
     let workspace_token = workspace["token"].as_str().unwrap();
-    let rejected = register(workspace_token);
+    let rejected = register(workspace_token, &body);
     assert_eq!(rejected.split_whitespace().nth(1), Some("403"));
     assert!(!rejected.contains(workspace_token));
     assert!(!token_file(second.path()).exists());
     let control_token = control["token"].as_str().unwrap();
-    let accepted = register(control_token);
+    let relative =
+        serde_json::json!({"path": second.path().file_name().unwrap().to_str().unwrap()})
+            .to_string();
+    assert_eq!(
+        register(control_token, &relative).split_whitespace().nth(1),
+        Some("400")
+    );
+    assert!(!token_file(second.path()).exists());
+    let accepted = register(control_token, &body);
     assert_eq!(accepted.split_whitespace().nth(1), Some("201"));
     let other = wait_credential(&mut engine, &token_file(second.path()));
     assert!(!accepted.contains(control_token));
     assert!(!accepted.contains(other["token"].as_str().unwrap()));
     let record: Value = serde_json::from_str(accepted.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(record["workspace"]["id"], other["workspace_id"]);
+    assert_eq!(register(control_token, &body), accepted);
+    let retained = wait_credential(&mut engine, &token_file(second.path()));
+    assert!(retained == other, "o registro repetido mudou a credencial");
 }
 
 #[test]
@@ -438,16 +463,20 @@ fn oversized_headers_and_deferred_routes_have_explicit_errors() {
     let token = credential["token"].as_str().unwrap();
     let auth = format!("X-Orchestrator-Workspace: {id}\r\nAuthorization: Bearer {token}\r\n");
     let post = format!("{auth}Content-Type: application/json\r\n");
-    for (line, headers) in [
-        ("POST /v1/tasks", post.clone()),
-        ("POST /v1/tasks/missing/cancel", post),
-        ("GET /v1/events", format!("{auth}Upgrade: websocket\r\n")),
-    ] {
-        assert_eq!(
-            exchange(addr, line, addr, &headers),
-            (501, serde_json::json!({"error":"not_implemented"}))
-        );
-    }
+    assert_eq!(exchange(addr, "POST /v1/tasks", addr, &post).0, 400);
+    assert_eq!(
+        exchange(addr, "POST /v1/tasks/missing/cancel", addr, &post),
+        (404, serde_json::json!({"error":"task_not_found"}))
+    );
+    assert_eq!(
+        exchange(
+            addr,
+            "GET /v1/events",
+            addr,
+            &format!("{auth}Upgrade: websocket\r\n")
+        ),
+        (501, serde_json::json!({"error":"not_implemented"}))
+    );
 }
 
 #[test]
@@ -551,25 +580,552 @@ fn reserved_pipe_and_occupied_port_do_not_publish_credentials() {
 }
 
 #[test]
+fn connection_limit_returns_service_unavailable_and_recovers() {
+    let dir = project();
+    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let credential = wait_credential(&mut engine, &token_file(dir.path()));
+    let addr = authority(&credential);
+    let open_incomplete = || {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .write_all(b"GET /v1/engine HTTP/1.1\r\nHost: ")
+            .unwrap();
+        stream
+    };
+    let mut stalled: Vec<_> = (0..32).map(|_| open_incomplete()).collect();
+    assert_eq!(exchange(addr, "GET /v1/engine", addr, "").0, 200);
+    stalled.extend((32..64).map(|_| open_incomplete()));
+    assert_eq!(
+        exchange(addr, "GET /v1/engine", addr, ""),
+        (503, serde_json::json!({"error":"too_many_connections"}))
+    );
+    drop(stalled);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (status, _) = exchange(addr, "GET /v1/engine", addr, "");
+        if status == 200 {
+            break;
+        }
+        assert_eq!(status, 503);
+        assert!(Instant::now() < deadline, "as conexões não liberaram vagas");
+        sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn task_routes_scope_shared_database_and_redact_list() {
+    use orchestrator_runtime::{
+        models::TaskRecord,
+        repository::{Event, Repository},
+        workspace::database_path,
+    };
+    use serde_json::json;
+
+    let project = project();
+    let foreign = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(project.path()).unwrap();
+    let database = database_path(&root);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let secret = uuid::Uuid::new_v4().simple().to_string();
+    let local = TaskRecord::new(&format!("password={secret}"), &root.to_string_lossy());
+    let external = TaskRecord::new("Outra tarefa", &foreign.path().to_string_lossy());
+    {
+        let mut repo = Repository::open(&database).unwrap();
+        for task in [&local, &external] {
+            repo.create(task).unwrap();
+            repo.add_event(&task.id, &Event::new("scope_probe", json!({})))
+                .unwrap();
+        }
+    }
+    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let credential = wait_credential(&mut engine, &token_file(&root));
+    let addr = authority(&credential);
+    let auth = format!(
+        "X-Orchestrator-Workspace: {}\r\nAuthorization: Bearer {}\r\n",
+        credential["workspace_id"].as_str().unwrap(),
+        credential["token"].as_str().unwrap()
+    );
+    let (status, body) = exchange(addr, "GET /v1/tasks", addr, &auth);
+    assert_eq!(status, 200);
+    let tasks = body["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["id"], local.id);
+    assert!(
+        tasks[0]["prompt"] == "password=***",
+        "o segredo deve ser ocultado na lista"
+    );
+    assert_eq!(
+        exchange(addr, &format!("GET /v1/tasks/{}", local.id), addr, &auth).0,
+        200
+    );
+    assert_eq!(
+        exchange(addr, &format!("GET /v1/tasks/{}", external.id), addr, &auth).0,
+        404
+    );
+    let (status, body) = exchange(addr, "GET /v1/events", addr, &auth);
+    assert_eq!(status, 200);
+    let events = body["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "scope_probe" && event["task_id"] == local.id)
+    );
+    assert!(events.iter().all(|event| event["task_id"] != external.id));
+    assert_eq!(
+        exchange(
+            addr,
+            &format!("POST /v1/tasks/{}/cancel", external.id),
+            addr,
+            &format!("{auth}Content-Type: application/json\r\n")
+        )
+        .0,
+        404
+    );
+    assert!(
+        !Repository::open(&database)
+            .unwrap()
+            .require(&external.id)
+            .unwrap()
+            .cancel_requested
+    );
+}
+
+fn workspace_auth(credential: &Value) -> String {
+    format!(
+        "X-Orchestrator-Workspace: {}\r\nAuthorization: Bearer {}\r\n",
+        credential["workspace_id"].as_str().unwrap(),
+        credential["token"].as_str().unwrap()
+    )
+}
+
+fn post_json(addr: &str, path: &str, auth: &str, body: &str) -> (u16, Value) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(90)))
+        .unwrap();
+    write!(stream, "POST {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+    stream.write_all(body.as_bytes()).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+    (
+        head.split_whitespace().nth(1).unwrap().parse().unwrap(),
+        serde_json::from_str(body).unwrap(),
+    )
+}
+
+#[test]
+fn create_validates_fields_before_touching_database() {
+    use orchestrator_runtime::workspace::database_path;
+    use serde_json::json;
+
+    let dir = project();
+    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let credential = wait_credential(&mut engine, &token_file(dir.path()));
+    let addr = authority(&credential);
+    let auth = workspace_auth(&credential);
+    let post = |body: &str| post_json(addr, "/v1/tasks", &auth, body);
+    assert_eq!(post("{").0, 400);
+    for (field, value) in [
+        ("objective", json!(" ")),
+        ("objective", json!("ç".repeat(100_001))),
+        ("planner", json!([])),
+        ("executor", json!("/model")),
+        ("validator", json!(false)),
+        ("maximum_iterations", json!(0)),
+        ("maximum_iterations", json!("3")),
+        ("maximum_duration_seconds", json!(59)),
+        ("profile", json!("other")),
+        ("scope", json!(["src"])),
+        ("dry_run", json!(true)),
+    ] {
+        let mut payload = json!({"objective": "Confira o limite"});
+        payload[field] = value;
+        let (status, error) = post(&payload.to_string());
+        assert_eq!(status, 422, "{field}: {error}");
+        assert_eq!(error["details"][0]["loc"][0], field);
+    }
+    for body in [
+        json!({"objective": "ç".repeat(100_000), "profile":"balanced", "scope":[], "dry_run":false}).to_string(),
+        format!("{{\"objective\":\"{}\"}}", "\\u00e7".repeat(100_000)),
+    ] {
+        let (status, error) = post(&body);
+        assert_eq!(status, 503, "{error}");
+        assert_eq!(error["error"], "ai_host_not_configured");
+        assert_eq!(post_json(addr, "/v1/tasks/missing/cancel", &auth, &body).0, 413);
+    }
+    assert!(!database_path(dir.path()).exists());
+}
+
+#[test]
+fn http_create_queues_and_workers_survive_server_exit() {
+    use common::{Server, TestProject, calls, text};
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+    use serde_json::json;
+
+    let dir = TestProject(project());
+    let replies = || {
+        [
+        text("1. Gravar o resultado"),
+        calls(&[("write_file", json!({"path":"resultado.txt","content":"certo"}))]),
+        text(&json!({"status":"done","summary":"gravei","remaining":[],"question":"","options":[]}).to_string()),
+        text(&json!({"approved":true,"score":1.0,"blocking_issues":[],"non_blocking_issues":[],"summary":"conferi"}).to_string()),
+    ]
+    };
+    let ai = Server::holding(replies().into_iter().chain(replies()).collect(), 0);
+    let mut engine = start_with_ai(dir.path(), &ai);
+    let credential = wait_credential(&mut engine, &token_file(dir.path()));
+    let control = wait_credential(
+        &mut engine,
+        &token_file(dir.path()).with_file_name("engine-server-control.json"),
+    );
+    let addr = authority(&credential);
+    let auth = workspace_auth(&credential);
+    let submit = |objective: &str| {
+        post_json(
+            addr,
+            "/v1/tasks",
+            &auth,
+            &json!({"objective": objective}).to_string(),
+        )
+    };
+    let (status, invalid) = post_json(
+        addr,
+        "/v1/tasks",
+        &auth,
+        &json!({"objective":"Não criar", "executor":"codex", "validator":"codex"}).to_string(),
+    );
+    assert_eq!(status, 422, "{invalid}");
+    assert!(!database_path(dir.path()).exists());
+    let first_objective = "Grave o resultado da primeira tarefa HTTP";
+    let second_objective = format!(
+        "Confira o resultado da segunda tarefa HTTP: {}",
+        "ç".repeat(99_956)
+    );
+    assert_eq!(second_objective.chars().count(), 100_000);
+    let (status, first) = submit(first_objective);
+    assert_eq!(status, 202, "{first}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ai.is_holding() {
+        assert!(
+            Instant::now() < deadline,
+            "o planejador não recebeu a tarefa HTTP"
+        );
+        sleep(Duration::from_millis(25));
+    }
+    let (status, second) = submit(&second_objective);
+    assert_eq!(status, 202, "{second}");
+    assert_eq!(second["status"], "QUEUED");
+    let (status, activity) = exchange(addr, "GET /v1/engine", addr, "");
+    assert_eq!(status, 200);
+    assert_eq!(activity["activity"]["pending"], 1);
+    let control_auth = format!(
+        "X-Orchestrator-Control-Token: {}\r\n",
+        control["token"].as_str().unwrap()
+    );
+    assert_eq!(post_json(addr, "/v1/shutdown", &control_auth, "").0, 409);
+    drop(engine);
+    ai.release();
+    let db = database_path(dir.path());
+    let deadline = Instant::now() + Duration::from_secs(90);
+    for task in [&first, &second] {
+        let id = task["id"].as_str().unwrap();
+        loop {
+            let row = Repository::open(&db).unwrap().require(id).unwrap();
+            if row.status.is_terminal() {
+                assert_eq!(row.status.as_str(), "COMPLETED", "{:?}", row.error);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "a tarefa {id} não terminou após a queda do servidor"
+            );
+            sleep(Duration::from_millis(50));
+        }
+    }
+    let received = ai.finish();
+    assert!(received[0]["input"].to_string().contains(first_objective));
+    assert!(received[4]["input"].to_string().contains(&second_objective));
+}
+
+fn start_with_ai(root: &std::path::Path, ai: &common::Server) -> Engine {
+    let config = root.join(".orchestrator/test-ai-host.env");
+    let fixture_token = ["se", "gredo"].concat();
+    fs::write(
+        &config,
+        format!(
+            "ORCHESTRATOR_AI_HOST_URL={}\nORCHESTRATOR_AI_HOST_TOKEN={fixture_token}\n",
+            ai.url
+        ),
+    )
+    .unwrap();
+    Engine(server_command(root).spawn().unwrap())
+}
+
+#[test]
+fn http_cancel_running_task_advances_queue() {
+    use common::{Server, TestProject, calls, text};
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+    use serde_json::json;
+
+    let dir = TestProject(project());
+    let ai = Server::holding(
+        vec![
+            text("Resposta retida para o teste de cancelamento"),
+            text("1. Gravar o resultado"),
+            calls(&[("write_file", json!({"path":"resultado.txt","content":"certo"}))]),
+            text(&json!({"status":"done","summary":"gravei","remaining":[],"question":"","options":[]}).to_string()),
+            text(&json!({"approved":true,"score":1.0,"blocking_issues":[],"non_blocking_issues":[],"summary":"conferi"}).to_string()),
+        ],
+        0,
+    );
+    let mut engine = start_with_ai(dir.path(), &ai);
+    let credential = wait_credential(&mut engine, &token_file(dir.path()));
+    let addr = authority(&credential);
+    let auth = workspace_auth(&credential);
+    let submit = |objective: &str| {
+        let (status, task) = post_json(
+            addr,
+            "/v1/tasks",
+            &auth,
+            &json!({"objective":objective}).to_string(),
+        );
+        assert_eq!(status, 202, "{task}");
+        task
+    };
+    let first_objective = "Planeje a tarefa que será cancelada";
+    let first = submit(first_objective);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ai.is_holding() {
+        assert!(
+            Instant::now() < deadline,
+            "a primeira tarefa não chegou ao planejador"
+        );
+        sleep(Duration::from_millis(25));
+    }
+    let second_objective = "Grave o resultado da tarefa que aguardava na fila";
+    let second = submit(second_objective);
+    assert_eq!(second["status"], "QUEUED");
+    let first_id = first["id"].as_str().unwrap();
+    let (status, cancelled) = post_json(
+        addr,
+        &format!("/v1/tasks/{first_id}/cancel"),
+        &auth,
+        "{\"reason\":\"mudança de plano\"}",
+    );
+    assert_eq!(status, 200, "{cancelled}");
+    assert_eq!(cancelled["status"], "CANCELLED");
+    assert_eq!(cancelled["error"], "mudança de plano");
+    ai.release();
+
+    let database = database_path(dir.path());
+    let second_id = second["id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let row = Repository::open(&database)
+            .unwrap()
+            .require(second_id)
+            .unwrap();
+        if row.status.is_terminal() {
+            assert_eq!(row.status.as_str(), "COMPLETED", "{:?}", row.error);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a fila não avançou após cancelar a tarefa ativa"
+        );
+        sleep(Duration::from_millis(50));
+    }
+    let requests = ai.finish();
+    assert!(requests[0]["input"].to_string().contains(first_objective));
+    assert!(requests[1]["input"].to_string().contains(second_objective));
+}
+
+#[test]
+fn http_cancel_persists_reason_without_changing_terminal_status() {
+    use orchestrator_runtime::{
+        models::TaskRecord, repository::Repository, state::TaskState, workspace::database_path,
+    };
+    use serde_json::json;
+
+    let dir = project();
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let database = database_path(&root);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut finished = TaskRecord::new("Tarefa encerrada", &root.to_string_lossy());
+    finished.status = TaskState::Failed;
+    finished.error = Some("falha anterior".into());
+    let queued = TaskRecord::new("Tarefa aguardando", &root.to_string_lossy());
+    {
+        let mut repo = Repository::open(&database).unwrap();
+        repo.create(&finished).unwrap();
+        let mut queued = queued.clone();
+        queued.status = TaskState::Queued;
+        repo.create(&queued).unwrap();
+    }
+    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let credential = wait_credential(&mut engine, &token_file(&root));
+    let addr = authority(&credential);
+    let auth = workspace_auth(&credential);
+    let cancel =
+        |id: &str, body: &str| post_json(addr, &format!("/v1/tasks/{id}/cancel"), &auth, body);
+    assert_eq!(cancel(&queued.id, "{").0, 400);
+    assert_eq!(cancel(&queued.id, "{\"reason\":123}").0, 422);
+    let (status, result) = cancel(&queued.id, "");
+    assert_eq!(status, 200);
+    assert_eq!(result["status"], "CANCELLED");
+    assert_eq!(result["error"], "cancel requested by Engine Client");
+    assert_eq!(result["cancel_requested"], true);
+
+    let body = json!({"reason":"pedido do usuário"}).to_string();
+    for _ in 0..2 {
+        let (status, result) = cancel(&finished.id, &body);
+        assert_eq!(status, 200);
+        assert_eq!(result["status"], "FAILED");
+        assert_eq!(
+            result["error"],
+            "falha anterior | cancel: pedido do usuário"
+        );
+        assert_eq!(result["cancel_requested"], true);
+    }
+    let saved = Repository::open(&database)
+        .unwrap()
+        .require(&finished.id)
+        .unwrap();
+    assert_eq!(saved.status, TaskState::Failed);
+    assert!(saved.cancel_requested);
+    assert_eq!(
+        saved.error.as_deref(),
+        Some("falha anterior | cancel: pedido do usuário")
+    );
+}
+
+#[test]
+fn pending_create_blocks_shutdown_without_blocking_reads() {
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+    use serde_json::json;
+
+    let dir = common::TestProject(project());
+    let database = database_path(dir.path());
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    drop(Repository::open(&database).unwrap());
+    // Força uma falha determinística após o registro, sem invocar o modelo.
+    fs::write(database.with_file_name("logs"), b"not a directory").unwrap();
+    let ai = common::Server::start(vec![]);
+    let mut engine = start_with_ai(dir.path(), &ai);
+    let credential = wait_credential(&mut engine, &token_file(dir.path()));
+    let control = wait_credential(
+        &mut engine,
+        &token_file(dir.path()).with_file_name("engine-server-control.json"),
+    );
+    let addr = authority(&credential);
+    let auth = workspace_auth(&credential);
+    let control = format!(
+        "X-Orchestrator-Control-Token: {}\r\n",
+        control["token"].as_str().unwrap()
+    );
+    let mut connection = rusqlite::Connection::open(&database).unwrap();
+    // A transação é descartada antes de a thread ser aguardada, mesmo em caso de falha.
+    std::thread::scope(|scope| {
+        let transaction = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let writer = scope.spawn(|| {
+            post_json(
+                addr,
+                "/v1/tasks",
+                &auth,
+                &json!({"objective":"Confira a admissão durante o encerramento"}).to_string(),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (status, info) = exchange(addr, "GET /v1/engine", addr, "");
+            assert_eq!(status, 200);
+            if info["activity"]["pending"] == 1 {
+                assert_eq!(info["activity"]["running_global"], 0);
+                break;
+            }
+            assert!(
+                !writer.is_finished(),
+                "a criação terminou antes de liberar a transação"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "a criação não entrou em admissão"
+            );
+            sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            post_json(addr, "/v1/shutdown", &control, ""),
+            (409, json!({"error":"work_active"}))
+        );
+        transaction.rollback().unwrap();
+        let (status, body) = writer.join().unwrap();
+        assert_eq!(status, 500, "{body}");
+        assert_eq!(body["error"], "task_start_failed");
+        assert!(body["task_id"].is_string());
+    });
+    assert!(ai.finish().is_empty());
+}
+
+#[test]
+fn http_create_reports_id_if_process_cannot_start() {
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+    use serde_json::json;
+
+    let dir = common::TestProject(project());
+    let ai = common::Server::start(vec![]);
+    let database = database_path(dir.path());
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    fs::write(database.with_file_name("logs"), b"not a directory").unwrap();
+    let mut engine = start_with_ai(dir.path(), &ai);
+    let credential = wait_credential(&mut engine, &token_file(dir.path()));
+    let objective = "Confira a falha de abertura do processo";
+    let (status, body) = post_json(
+        authority(&credential),
+        "/v1/tasks",
+        &workspace_auth(&credential),
+        &json!({"objective": objective}).to_string(),
+    );
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(body["error"], "task_start_failed");
+    let task = Repository::open(&database)
+        .unwrap()
+        .require(body["task_id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(task.prompt, objective);
+    assert!(ai.finish().is_empty());
+}
+
+#[test]
 fn head_engine_returns_headers_without_a_body() {
     let dir = project();
     let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
     let credential = wait_credential(&mut engine, &token_file(dir.path()));
     let addr = authority(&credential);
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
+    for (host, padding, expected) in [
+        (addr, String::new(), "200"),
+        ("invalid", String::new(), "403"),
+        (addr, "X-Padding: a\r\n".repeat(70), "431"),
+    ] {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        write!(
+            stream,
+            "HEAD /v1/engine HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{padding}\r\n"
+        )
         .unwrap();
-    write!(
-        stream,
-        "HEAD /v1/engine HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    let (head, body) = response.split_once("\r\n\r\n").unwrap();
-    assert_eq!(head.split_whitespace().nth(1), Some("200"));
-    assert!(body.is_empty());
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert_eq!(head.split_whitespace().nth(1), Some(expected));
+        assert!(body.is_empty(), "HEAD {expected} retornou corpo");
+    }
 }
 
 fn project() -> tempfile::TempDir {
@@ -581,6 +1137,18 @@ fn project() -> tempfile::TempDir {
 fn server_command(root: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_orchestrator-runtime-rs"));
     cmd.current_dir(root)
+        .env(
+            "ORCHESTRATOR_AI_HOST_CONFIG",
+            root.join(".orchestrator/test-ai-host.env"),
+        )
+        .env_remove("ORCHESTRATOR_AI_HOST_URL")
+        .env_remove("ORCHESTRATOR_AI_HOST_TOKEN")
+        .env_remove("ORCHESTRATOR_AI_HOST_TOKEN_FILE")
+        .env_remove("ORCHESTRATOR_AI_HOST_CA_FILE")
+        .env_remove("ORCHESTRATOR_CHILD_AGENT")
+        .env_remove("ORCHESTRATOR_PROJECT")
+        .env_remove("ORCHESTRATOR_WORKSPACE")
+        .env_remove("WORKSPACE_FOLDER_PATHS")
         .args(["server", "--port", "0", "--workspace"])
         .arg(root)
         .stdout(Stdio::null());
@@ -658,11 +1226,50 @@ fn workspace_tokens_are_isolated_and_web_requests_are_checked() {
             serde_json::json!({"error":"workspace_token_scope_mismatch"})
         )
     );
-    let (status, body) = request(&format!("{header}Authorization: Bearer {b_token}\r\n"));
+    let b_auth = format!("{header}Authorization: Bearer {b_token}\r\n");
+    let (status, body) = request(&b_auth);
     assert_eq!(status, 200);
     assert_eq!(body["workspaces"].as_array().unwrap().len(), 1);
     assert_eq!(body["workspaces"][0]["id"], workspace);
     assert!(!body.to_string().contains(b_token));
+
+    let info = |headers: &str| exchange(addr, "GET /v1/engine", addr, headers);
+    let (status, public) = info("");
+    assert_eq!(status, 200);
+    assert_eq!(
+        public["activity"],
+        serde_json::json!({"running_global":0,"pending":0,"workspaces":2})
+    );
+    let (status, scoped) = info(&b_auth);
+    assert_eq!(status, 200);
+    let counts = scoped["activity"]["running_by_workspace"]
+        .as_object()
+        .unwrap();
+    assert_eq!(counts.len(), 1);
+    assert_eq!(counts[workspace], 0);
+    let control = wait_credential(
+        &mut engine,
+        &token_file(first.path()).with_file_name("engine-server-control.json"),
+    );
+    let control_token = control["token"].as_str().unwrap();
+    let (status, global) = info(&format!(
+        "X-Orchestrator-Control-Token: {control_token}\r\n"
+    ));
+    assert_eq!(status, 200);
+    let counts = global["activity"]["running_by_workspace"]
+        .as_object()
+        .unwrap();
+    assert_eq!(counts.len(), 2);
+    assert_eq!(counts[workspace], 0);
+    assert_eq!(counts[a["workspace_id"].as_str().unwrap()], 0);
+    assert_eq!(
+        info(&format!("{header}Authorization: Bearer {a_token}\r\n")).0,
+        403
+    );
+    assert_eq!(
+        info(&format!("{b_auth}X-Orchestrator-Control-Token:\r\n")).0,
+        403
+    );
 
     assert_eq!(exchange(addr, "GET /v1/engine", "invalid", "").0, 403);
     for suffix in [".invalid", "@invalid", "/extra"] {

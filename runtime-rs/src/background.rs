@@ -4,7 +4,13 @@
 //! aparece na árvore de processos de quem pediu, e encerrar essa árvore não o atinge.
 
 use crate::{
-    Error, Result, ai_host::AiHost, models::TaskRecord, process, redact, repository::Repository,
+    Error, Result,
+    ai_host::AiHost,
+    models::TaskRecord,
+    policies::Policies,
+    process, redact,
+    repository::{QueuePlace, Registration, Repository, WhenBusy},
+    request::{self, NewTask},
     workspace::database_path,
 };
 use std::{
@@ -14,6 +20,54 @@ use std::{
     thread::sleep,
     time::{Duration, Instant},
 };
+
+pub(crate) struct Submission {
+    pub task: TaskRecord,
+    pub place: Option<QueuePlace>,
+    pub warning: Option<&'static str>,
+}
+
+pub(crate) enum SubmitError {
+    Host(Error),
+    InvalidTask(Error),
+    Storage(Error),
+    AfterRegistration { task_id: String, error: Error },
+}
+
+/// Caminho comum de admissão para MCP e HTTP. Uma falha após o registro preserva o ID.
+pub(crate) fn submit(
+    project: &Path,
+    request: NewTask,
+    when_busy: WhenBusy,
+) -> std::result::Result<Submission, SubmitError> {
+    AiHost::from_env().map_err(SubmitError::Host)?;
+    let policies = Policies::load(project).map_err(SubmitError::Storage)?;
+    let task = request
+        .into_task(project, &policies)
+        .map_err(SubmitError::InvalidTask)?;
+    let mut repo = request::open(project).map_err(SubmitError::Storage)?;
+    let registered = repo.register(&task, when_busy);
+    advance(project, "");
+    let after_registration = |error| SubmitError::AfterRegistration {
+        task_id: task.id.clone(),
+        error,
+    };
+    match registered.map_err(SubmitError::Storage)? {
+        Registration::Ready => {
+            let (task, warning) = start(&repo, project, &task).map_err(after_registration)?;
+            Ok(Submission {
+                task,
+                place: None,
+                warning,
+            })
+        }
+        Registration::Queued(place) => Ok(Submission {
+            task: repo.require(&task.id).map_err(after_registration)?,
+            place: Some(place),
+            warning: None,
+        }),
+    }
+}
 
 const START_LIMIT: Duration = Duration::from_secs(20);
 

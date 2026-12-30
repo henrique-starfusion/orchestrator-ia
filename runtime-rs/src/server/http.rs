@@ -11,6 +11,7 @@ use std::{
 
 const HEADER_LIMIT: usize = 16 * 1024;
 const BODY_LIMIT: usize = 64 * 1024;
+const TASK_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const READ_LIMIT: Duration = Duration::from_secs(10);
 const WRITE_LIMIT: Duration = Duration::from_secs(30);
 
@@ -110,14 +111,24 @@ pub(super) fn read(
     stream: &mut TcpStream,
     port: u16,
     stopping: &AtomicBool,
+) -> Result<Request, (Response, bool)> {
+    let mut bytes = Vec::with_capacity(4096);
+    read_request(stream, port, stopping, &mut bytes)
+        .map_err(|response| (response, bytes.starts_with(b"HEAD ")))
+}
+
+fn read_request(
+    stream: &mut TcpStream,
+    port: u16,
+    stopping: &AtomicBool,
+    bytes: &mut Vec<u8>,
 ) -> Result<Request, Response> {
     let deadline = Instant::now() + READ_LIMIT;
-    let mut bytes = Vec::with_capacity(4096);
     let mut chunk = [0; 4096];
     let end = loop {
         let mut headers = [httparse::EMPTY_HEADER; 64];
         let mut parsed = httparse::Request::new(&mut headers);
-        match parsed.parse(&bytes) {
+        match parsed.parse(bytes) {
             Ok(httparse::Status::Complete(end)) if end <= HEADER_LIMIT => break end,
             Ok(httparse::Status::Complete(_)) | Err(httparse::Error::TooManyHeaders) => {
                 return Err(Response::error(431, "headers_too_large"));
@@ -134,7 +145,7 @@ pub(super) fn read(
     };
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut parsed = httparse::Request::new(&mut headers);
-    parsed.parse(&bytes).map_err(|_| invalid())?;
+    parsed.parse(bytes).map_err(|_| invalid())?;
     let mut request = Request {
         method: parsed.method.ok_or_else(invalid)?.to_owned(),
         target: parsed.path.ok_or_else(invalid)?.to_owned(),
@@ -190,7 +201,13 @@ pub(super) fn read(
     } else {
         0
     };
-    if length > BODY_LIMIT {
+    let body_limit =
+        if request.method == "POST" && request.target.split('?').next() == Some("/v1/tasks") {
+            TASK_BODY_LIMIT
+        } else {
+            BODY_LIMIT
+        };
+    if length > body_limit {
         return Err(Response::error(413, "body_too_large"));
     }
     if request.method == "POST"
@@ -234,6 +251,7 @@ pub(super) fn send(
         409 => "Conflict",
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
         503 => "Service Unavailable",
@@ -268,7 +286,7 @@ pub(super) fn send(
 /// Evita que bytes não lidos convertam uma rejeição entregue em reset da conexão.
 pub(super) fn drain_rejected(stream: &mut TcpStream) {
     let deadline = Instant::now() + Duration::from_millis(100);
-    let mut remaining = BODY_LIMIT;
+    let mut remaining = TASK_BODY_LIMIT;
     let mut bytes = [0; 4096];
     while remaining > 0 {
         let count = remaining.min(bytes.len());

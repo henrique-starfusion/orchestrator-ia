@@ -1,9 +1,10 @@
-//! Servidor HTTP local de consulta do runtime.
+//! Servidor HTTP local do runtime.
 
 mod host;
 mod http;
 mod private_file;
 mod routes;
+mod tasks;
 
 use crate::{
     Error, Result, handshake::binary_fingerprint, policies::Policies, repository::workspace_id,
@@ -13,8 +14,8 @@ use host::{RegistrationError, ReservedWorkspace, Workspace, endpoint};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{self, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener},
+    io::{self, Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -30,7 +31,55 @@ struct Engine {
     workspaces: Mutex<BTreeMap<String, Arc<Workspace>>>,
     registration: Mutex<()>,
     stopping: Arc<AtomicBool>,
+    work: Mutex<usize>,
     last_request: Mutex<Instant>,
+}
+
+struct Work<'a>(&'a Mutex<usize>);
+
+impl Drop for Work<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() -= 1;
+    }
+}
+
+impl Engine {
+    fn begin_work(&self) -> Option<Work<'_>> {
+        let mut work = self.work.lock().unwrap();
+        if self.stopping.load(Ordering::Acquire) {
+            return None;
+        }
+        *work += 1;
+        Some(Work(&self.work))
+    }
+
+    fn try_stop(&self, idle: Option<Duration>) -> bool {
+        let mut operations = self.work.lock().unwrap();
+        if *operations != 0 {
+            return false;
+        }
+        let (running, pending, ready) = self.activity();
+        let last = self.last_request.lock().unwrap();
+        if pending > 0
+            || running.values().any(|&n| n > 0)
+            || idle.is_some_and(|timeout| last.elapsed() < timeout)
+        {
+            return false;
+        }
+        if !ready.is_empty() && crate::ai_host::AiHost::from_env().is_ok() {
+            *operations += 1;
+            let work = Work(&self.work);
+            drop(last);
+            drop(operations);
+            for workspace in ready {
+                crate::background::advance(&workspace.root, "");
+            }
+            drop(work);
+            return false;
+        }
+        self.stopping.store(true, Ordering::Release);
+        true
+    }
 }
 
 fn startup_error(error: RegistrationError) -> Error {
@@ -91,6 +140,7 @@ pub fn serve(paths: &[String], port: u16) -> Result<()> {
         workspaces: Mutex::new(workspaces),
         registration: Mutex::new(()),
         stopping,
+        work: Mutex::new(0),
         last_request: Mutex::new(Instant::now()),
     });
     {
@@ -102,15 +152,19 @@ pub fn serve(paths: &[String], port: u16) -> Result<()> {
         let engine = Arc::clone(&engine);
         thread::spawn(move || {
             while !engine.stopping.load(Ordering::Acquire) {
-                let started = Instant::now();
-                let active = engine.running().values().any(|&n| n > 0);
+                let (running, pending, _) = engine.activity();
+                let active = pending > 0
+                    || running.values().any(|&n| n > 0)
+                    || *engine.work.lock().unwrap() > 0;
                 let mut last = engine.last_request.lock().unwrap();
                 if active {
                     *last = Instant::now();
-                } else if started.saturating_duration_since(*last) >= idle {
-                    engine.stopping.store(true, Ordering::Release);
                 }
+                let due = last.elapsed() >= idle;
                 drop(last);
+                if due {
+                    engine.try_stop(Some(idle));
+                }
                 thread::sleep(Duration::from_millis(100));
             }
         })
@@ -137,13 +191,13 @@ fn retry_accept(error: &io::Error) -> bool {
     #[cfg(unix)]
     if matches!(
         error.raw_os_error(),
-        Some(nix::libc::EMFILE | nix::libc::ENFILE)
+        Some(nix::libc::EMFILE | nix::libc::ENFILE | nix::libc::ENOBUFS | nix::libc::ENOMEM)
     ) {
         return true;
     }
     #[cfg(windows)]
-    if matches!(error.raw_os_error(), Some(10024 | 10054)) {
-        // WSAEMFILE or WSAECONNRESET.
+    if matches!(error.raw_os_error(), Some(10024 | 10054 | 10055)) {
+        // WSAEMFILE, WSAECONNRESET ou WSAENOBUFS.
         return true;
     }
     false
@@ -152,14 +206,60 @@ fn retry_accept(error: &io::Error) -> bool {
 fn accept(listener: &TcpListener, engine: &Arc<Engine>) -> io::Result<()> {
     const MAX_CONNECTIONS: usize = 64;
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    let mut rejected: Vec<(TcpStream, Instant)> = Vec::new();
     let result = loop {
         workers.retain(|worker| !worker.is_finished());
+        rejected.retain_mut(|(stream, deadline)| {
+            if Instant::now() >= *deadline {
+                return false;
+            }
+            match stream.read(&mut [0; 4096]) {
+                Ok(n) => n != 0,
+                Err(error) => matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ),
+            }
+        });
         if engine.stopping.load(Ordering::Acquire) {
             break Ok(());
         }
         match listener.accept() {
-            Ok((stream, _)) if workers.len() >= MAX_CONNECTIONS => drop(stream),
+            Ok((mut stream, _)) if workers.len() >= MAX_CONNECTIONS => {
+                if stream.set_nonblocking(true).is_ok() {
+                    let mut prefix = [0; 5];
+                    let head_only =
+                        matches!(stream.peek(&mut prefix), Ok(5)) && &prefix == b"HEAD ";
+                    let result = http::send(
+                        &mut stream,
+                        http::Response::error(503, "too_many_connections"),
+                        Duration::from_millis(20),
+                        head_only,
+                    );
+                    if result.is_ok() {
+                        if rejected.len() == MAX_CONNECTIONS {
+                            rejected.remove(0);
+                        }
+                        rejected.push((stream, Instant::now() + Duration::from_millis(500)));
+                    }
+                }
+            }
             Ok((mut stream, _)) => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::io::AsRawSocket;
+                    use windows_sys::Win32::Foundation::{
+                        HANDLE_FLAG_INHERIT, SetHandleInformation,
+                    };
+
+                    // SAFETY: o socket pertence a esta thread e permanece aberto durante a chamada.
+                    let ok = unsafe {
+                        SetHandleInformation(stream.as_raw_socket() as _, HANDLE_FLAG_INHERIT, 0)
+                    };
+                    if ok == 0 {
+                        continue;
+                    }
+                }
                 let engine = Arc::clone(engine);
                 if let Ok(worker) = thread::Builder::new().spawn(move || {
                     let _ = stream.set_nonblocking(false);
@@ -179,10 +279,9 @@ fn accept(listener: &TcpListener, engine: &Arc<Engine>) -> io::Result<()> {
                             Duration::from_secs(30),
                             request.method == "HEAD",
                         );
-                    } else if let Err(response) = request
-                        && !engine.stopping.load(Ordering::Acquire)
-                    {
-                        let _ = http::send(&mut stream, response, Duration::from_secs(1), false);
+                    } else if let Err((response, head_only)) = request {
+                        let _ =
+                            http::send(&mut stream, response, Duration::from_secs(1), head_only);
                         http::drain_rejected(&mut stream);
                     }
                 }) {
@@ -216,9 +315,14 @@ mod tests {
             assert!(retry_accept(&kind.into()), "{kind:?}");
         }
         #[cfg(unix)]
-        let exhausted = [nix::libc::EMFILE, nix::libc::ENFILE];
+        let exhausted = [
+            nix::libc::EMFILE,
+            nix::libc::ENFILE,
+            nix::libc::ENOBUFS,
+            nix::libc::ENOMEM,
+        ];
         #[cfg(windows)]
-        let exhausted = [10024]; // WSAEMFILE
+        let exhausted = [10024, 10055]; // WSAEMFILE e WSAENOBUFS
         for code in exhausted {
             assert!(retry_accept(&io::Error::from_raw_os_error(code)), "{code}");
         }

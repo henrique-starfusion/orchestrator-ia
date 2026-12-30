@@ -1,4 +1,4 @@
-//! Contrato HTTP de consulta, sem avançar a fila nem criar o banco.
+//! Rotas do Engine Server. As consultas não avançam a fila nem criam o banco.
 
 use super::{
     Engine,
@@ -21,23 +21,36 @@ use std::{
 };
 
 impl Engine {
-    pub(super) fn running(&self) -> BTreeMap<String, usize> {
+    pub(super) fn activity(&self) -> (BTreeMap<String, usize>, usize, Vec<Arc<Workspace>>) {
         let workspaces: Vec<_> = self.workspaces.lock().unwrap().values().cloned().collect();
-        workspaces
-            .into_iter()
-            .map(|workspace| {
-                let count = Repository::open_read_only(&database_path(&workspace.root))
-                    .and_then(|repo| {
-                        repo.map_or(Ok(0), |repo| {
-                            repo.running_count(&workspace.root.to_string_lossy())
-                        })
-                    })
-                    .unwrap_or_else(|_| {
-                        crate::checkpoint::held_task_ids(&workspace.root).map_or(0, |ids| ids.len())
-                    });
-                (workspace.id.clone(), count)
-            })
-            .collect()
+        let mut running = BTreeMap::new();
+        let mut pending = 0;
+        let mut startable = Vec::new();
+        for workspace in workspaces {
+            let path = workspace.root.to_string_lossy();
+            let snapshot = (|| -> Result<_> {
+                let Some(repo) = Repository::open_read_only(&database_path(&workspace.root))?
+                else {
+                    return Ok((0, 0, false));
+                };
+                let (n, waiting, free) = repo.activity(&path)?;
+                let ready = free && repo.next_pending_if_idle(&path, "")?.is_some();
+                Ok((n, waiting, ready))
+            })();
+            let (n, waiting, ready) = snapshot.unwrap_or_else(|_| {
+                (
+                    crate::checkpoint::held_task_ids(&workspace.root).map_or(0, |ids| ids.len()),
+                    0,
+                    false,
+                )
+            });
+            running.insert(workspace.id.clone(), n);
+            pending += waiting;
+            if ready {
+                startable.push(workspace);
+            }
+        }
+        (running, pending, startable)
     }
 
     fn authenticate_control(&self, request: &Request) -> std::result::Result<(), Response> {
@@ -87,7 +100,7 @@ impl Engine {
         let Some(path) = value
             .get("path")
             .and_then(Value::as_str)
-            .filter(|p| !p.trim().is_empty())
+            .filter(|p| std::path::Path::new(p.trim()).is_absolute())
         else {
             return invalid();
         };
@@ -153,15 +166,36 @@ impl Engine {
         let cancel = path
             .strip_prefix("/v1/tasks/")
             .and_then(|tail| tail.strip_suffix("/cancel"))
-            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+            .filter(|id| !id.is_empty() && !id.contains('/'));
         match (method, path) {
             ("GET" | "HEAD", "/v1/engine") => {
-                let running = self.running();
+                let control = request.header("x-orchestrator-control-token").is_some();
+                if control && let Err(response) = self.authenticate_control(request) {
+                    return response;
+                }
+                let project = if request.header("authorization").is_some() {
+                    match self.authenticate(request) {
+                        Ok(project) => Some(project),
+                        Err(response) => return response,
+                    }
+                } else {
+                    None
+                };
+                let operations = *self.work.lock().unwrap();
+                let (mut running, pending, _) = self.activity();
+                let mut activity = json!({"running_global": running.values().sum::<usize>(),
+                    "pending": pending + operations, "workspaces": running.len()});
+                if !control && let Some(project) = &project {
+                    running.retain(|id, _| id == &project.id);
+                }
+                if control || project.is_some() {
+                    activity["running_by_workspace"] = json!(running);
+                }
                 return Response(
                     200,
                     json!({
-                        "handshake": handshake(&self.fingerprint, &["http", "multi_workspace", "workspace_scoped_tokens", "durable_event_replay"]),
-                        "activity": {"running_global": running.values().sum::<usize>(), "running_by_workspace": running, "pending": 0, "workspaces": running.len()}
+                        "handshake": handshake(&self.fingerprint, &["http", "tasks", "multi_workspace", "workspace_scoped_tokens", "durable_event_replay"]),
+                        "activity": activity
                     }),
                 );
             }
@@ -172,10 +206,9 @@ impl Engine {
                 if path == "/v1/workspaces" {
                     return self.register(&request.body);
                 }
-                if self.running().values().any(|&count| count != 0) {
+                if !self.try_stop(None) {
                     return Response::error(409, "work_active");
                 }
-                self.stopping.store(true, Ordering::Release);
                 return Response(202, json!({"status": "shutting_down"}));
             }
             _ => (),
@@ -183,18 +216,18 @@ impl Engine {
         let get = matches!(method, "GET" | "HEAD");
         let read = get
             && (matches!(path, "/v1/workspaces" | "/v1/tasks" | "/v1/events") || task.is_some());
-        let unavailable = (method == "POST" && (path == "/v1/tasks" || cancel))
-            || (get
-                && path == "/v1/events"
-                && request
-                    .header("upgrade")
-                    .is_some_and(|kind| kind.eq_ignore_ascii_case("websocket")));
-        if !read && !unavailable {
+        let write = method == "POST" && (path == "/v1/tasks" || cancel.is_some());
+        let unavailable = get
+            && path == "/v1/events"
+            && request
+                .header("upgrade")
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("websocket"));
+        if !read && !write && !unavailable {
             let known = matches!(
                 path,
                 "/v1/engine" | "/v1/workspaces" | "/v1/tasks" | "/v1/events" | "/v1/shutdown"
             ) || task.is_some()
-                || cancel;
+                || cancel.is_some();
             return if known {
                 Response::error(405, "method_not_allowed")
             } else {
@@ -205,6 +238,12 @@ impl Engine {
             Ok(project) => project,
             Err(response) => return response,
         };
+        if write {
+            return match cancel {
+                Some(id) => self.cancel_task(&project, id, &request.body),
+                None => self.create_task(&project, &request.body),
+            };
+        }
         if unavailable {
             return Response::error(501, "not_implemented");
         }
@@ -229,10 +268,7 @@ impl Engine {
             let repo = Repository::open_read_only(&database_path(&project.root))?;
             if let Some(id) = task {
                 let repo = repo.ok_or_else(|| Error::TaskNotFound(id.to_owned()))?;
-                let row = repo.require(id)?;
-                if workspace_id(&row.project_path) != project.id {
-                    return Err(Error::TaskNotFound(id.to_owned()));
-                }
+                super::tasks::owned_task(&repo, &project, id)?;
                 view::status(&repo, &project.root, id)
             } else if path == "/v1/tasks" {
                 let tasks = repo.map_or(Ok(Vec::new()), |repo| {

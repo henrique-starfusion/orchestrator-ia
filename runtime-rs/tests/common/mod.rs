@@ -185,3 +185,87 @@ pub fn text(content: &str) -> Reply {
             "content": [{"type": "output_text", "text": content}]}]}),
     )
 }
+
+use std::{fs, path::Path, process::Command, time::Instant};
+
+#[allow(dead_code)]
+pub struct TestProject(pub tempfile::TempDir);
+
+#[allow(dead_code)] // Este auxiliar é usado pelas suítes server e background.
+impl TestProject {
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for TestProject {
+    fn drop(&mut self) {
+        clean_workers(self.path());
+    }
+}
+
+#[allow(dead_code)] // O módulo também é compilado por suítes sem processos de tarefa.
+fn clean_workers(project: &Path) {
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+    let database = database_path(project);
+    if !database.is_file() {
+        return;
+    }
+    let Ok(mut repo) = Repository::open(&database) else {
+        return;
+    };
+    let Ok(tasks) = repo.list_tasks(1000) else {
+        return;
+    };
+    for task in &tasks {
+        if !task.status.is_terminal() {
+            let _ = repo.cancel(&task.id, "fim do teste");
+        }
+    }
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut signalled = std::collections::BTreeSet::new();
+    loop {
+        let mut held = false;
+        for task in &tasks {
+            let path = database
+                .with_file_name("runs")
+                .join(format!("{}.lock", task.id));
+            let Ok(lock) = fs::File::open(path) else {
+                continue;
+            };
+            if !matches!(lock.try_lock_shared(), Err(fs::TryLockError::WouldBlock)) {
+                continue;
+            }
+            held = true;
+            let Ok(events) = repo.list_events(&task.id) else {
+                continue;
+            };
+            let Some(pid) = events
+                .iter()
+                .rev()
+                .find(|event| event.kind == "loop_progress")
+                .and_then(|event| event.data["pid"].as_u64())
+                .filter(|pid| *pid > 0)
+            else {
+                continue;
+            };
+            if !matches!(lock.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
+                || !signalled.insert(pid)
+            {
+                continue;
+            }
+            let pid = pid.to_string();
+            let _ = if cfg!(windows) {
+                Command::new("taskkill")
+                    .args(["/T", "/F", "/PID", &pid])
+                    .output()
+            } else {
+                Command::new("kill").args(["-9", &pid]).output()
+            };
+        }
+        if !held || Instant::now() >= until {
+            break;
+        }
+        sleep(Duration::from_millis(20));
+    }
+}

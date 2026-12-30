@@ -12,7 +12,7 @@ use crate::{
     handshake::{binary_fingerprint, handshake},
     policies::Policies,
     redact,
-    repository::{Registration, Repository, WhenBusy},
+    repository::{Repository, WhenBusy},
     request::{self, NewTask},
     view, workspace,
 };
@@ -842,8 +842,6 @@ fn on_task(
 fn run(project: Option<&str>, arguments: &Value) -> Result<Value> {
     let args: RunArgs = parse(arguments)?;
     let project = locate(project, args.workspace.as_deref())?;
-    // Antes de gravar a tarefa: sem acesso ao ai-host ela só nasceria para falhar.
-    AiHost::from_env()?;
     let request = NewTask {
         prompt: args.objective,
         planner: args.planner,
@@ -852,29 +850,38 @@ fn run(project: Option<&str>, arguments: &Value) -> Result<Value> {
         maximum_iterations: args.constraints.maximum_iterations,
         maximum_duration_seconds: args.constraints.maximum_duration_seconds,
     };
-    let task = request.into_task(&project, &Policies::load(&project)?)?;
-    let mut repo = request::open(&project)?;
     let when_busy = if args.queue == Some(false) {
         WhenBusy::Refuse
     } else {
         WhenBusy::Queue
     };
-    let registered = repo.register(&task, when_busy);
-    background::advance(&project, "");
-    match registered? {
-        Registration::Ready => started(&repo, &project, &task),
-        Registration::Queued(place) => Ok(view::queued_status(&task.id, &place)),
+    let submission = background::submit(&project, request, when_busy).map_err(|failure| {
+        use background::SubmitError;
+        match failure {
+            SubmitError::Host(error)
+            | SubmitError::InvalidTask(error)
+            | SubmitError::Storage(error)
+            | SubmitError::AfterRegistration { error, .. } => error,
+        }
+    })?;
+    match submission.place {
+        Some(place) => Ok(view::queued_status(&submission.task.id, &place)),
+        None => Ok(started_status(submission.task, submission.warning)),
     }
 }
 
 fn started(repo: &Repository, project: &Path, task: &crate::models::TaskRecord) -> Result<Value> {
     let (task, warning) = background::start(repo, project, task)?;
-    Ok(json!({
+    Ok(started_status(task, warning))
+}
+
+fn started_status(task: crate::models::TaskRecord, warning: Option<&str>) -> Value {
+    json!({
         "task_id": task.id, "status": task.status, "error": task.error, "warning": warning,
         "models": crate::flow::Models::of(&task.constraints),
         "message": "Acompanhe com orchestrator_status e leia orchestrator_result no fim.",
         "next_poll_after_seconds": 30,
-    }))
+    })
 }
 
 pub fn health(project: &Path) -> Value {

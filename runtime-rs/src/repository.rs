@@ -214,16 +214,34 @@ impl Repository {
         )
     }
 
-    /// Conta trabalho em execução sem avançar a fila nem alterar o banco.
-    pub(crate) fn running_count(&self, project: &str) -> Result<usize> {
-        let mut count = 0;
-        scan_occupancy(&self.conn, project, "", &adoption_cutoff(), |blocker| {
+    /// Fotografia da atividade, sem fazer manutenção da fila nem alterar o banco.
+    pub(crate) fn activity(&self, project: &str) -> Result<(usize, usize, bool)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut running = 0;
+        let mut occupied = false;
+        scan_occupancy(&tx, project, "", &adoption_cutoff(), |blocker| {
+            occupied = true;
             if matches!(blocker.reason, "starting" | "running" | "finishing") {
-                count += 1;
+                running += 1;
             }
             false
         })?;
-        Ok(count)
+        let queued = queued_tasks(&tx, project)?;
+        let launching = !occupied
+            && queued.first().is_some_and(|head| {
+                checkpoint::lock_state(Path::new(project), &head.id) == LockState::Held
+                    || head
+                        .analysis
+                        .as_ref()
+                        .and_then(|a| a[QUEUE_LAUNCH_AT].as_i64())
+                        .is_some_and(|at| at > Utc::now().timestamp() - QUEUE_LEASE_SECONDS)
+            });
+        let pending = if running > 0 || launching {
+            queued.len()
+        } else {
+            0
+        };
+        Ok((running, pending, !occupied && !launching))
     }
 
     /// Fila FIFO do projeto.
