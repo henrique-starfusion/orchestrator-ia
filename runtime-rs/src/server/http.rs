@@ -239,7 +239,9 @@ fn read_request(
     if length > body_limit {
         return Err(Response::error(413, "body_too_large"));
     }
+    // Shutdown does not interpret the body; its control credential is checked by the route.
     if request.method == "POST"
+        && request.target.split('?').next() != Some("/v1/shutdown")
         && !request.header("content-type").is_some_and(|kind| {
             kind.split(';')
                 .next()

@@ -1,6 +1,6 @@
 # MCP Integration — Orquestrador IA Multiagente
 
-Status: **implementado** (stdio) · HTTP: **experimental**
+Status: **runtime Rust por stdio**. Para acesso a modelos, configure o ai-host em `~/.orchestrator-ia/ai-host.env`. MCP por HTTP, `mcp status`, `mcp doctor`, `task create`, `task run` e `cursor configure`, `verify` e `print-config` ainda não estão disponíveis na CLI. Consulte a [referência da CLI](cli-reference.md) para localizar o binário.
 
 ## Diagrama
 
@@ -8,9 +8,8 @@ Status: **implementado** (stdio) · HTTP: **experimental**
 flowchart LR
   User[Usuario no Cursor] --> Front[Modelo do chat\nfront controller]
   Front -->|MCP tools| MCP[orchestrator-ia]
-  MCP --> Runtime[TaskService / SQLite]
-  Runtime --> Claude[Claude CLI]
-  Runtime --> Codex[Codex CLI]
+  MCP --> Runtime[Runtime Rust / SQLite]
+  Runtime --> Host[ai-host]
   Runtime --> Tests[Testes]
   Runtime --> Docs[Documentation gate]
   MCP -->|status/result| Front
@@ -21,32 +20,15 @@ flowchart LR
 
 ```bash
 orchestrator mcp serve --transport stdio
-orchestrator mcp serve --transport http --host 127.0.0.1 --port 8765
-orchestrator mcp status
-orchestrator mcp doctor
+orchestrator health
 ```
 
-HTTP bind remoto exige `ORCHESTRATOR_MCP_ALLOW_REMOTE=1`.
+`mcp serve` sem `--transport` também usa stdio. As configurações existentes não precisam ser regravadas. Compare `orchestrator version --json` com a ferramenta `orchestrator_handshake` para conferir se o processo MCP usa o mesmo binário.
 
 ## Cursor
 
-```bash
-orchestrator cursor configure
-orchestrator cursor verify
-```
-
 Em `orchestrator init` / `install` / `update`, o MCP é configurado **por padrão só no projeto** (`.cursor/mcp.json`, `CursorMcpScope=project`). Use `--cursor-mcp-scope user|both` para também gravar `~/.cursor/mcp.json`. Use `--skip-cursor` para pular.
 
-A entry canônica (Python `cursor_config.py` + `Configure-CursorMcp.ps1`) usa `cmd /c orchestrator … --project ${workspaceFolder}`.
-
-Comando dedicado:
-
-```bash
-orchestrator cursor configure
-orchestrator cursor configure --cursor-mcp-scope user    # só global
-orchestrator cursor configure --cursor-mcp-scope project # só projeto (default)
-orchestrator agents --json                              # registry CLI
-orchestrator agents list --json                         # alias aceito
-```
+O instalador registra `orchestrator mcp serve` com o projeto do workspace. Para consultar o catálogo de modelos, use `orchestrator agents --json` (equivalente à ferramenta `orchestrator_agents`).
 
 Ver também: [`cursor-front-controller.md`](cursor-front-controller.md), [`mcp-tool-reference.md`](mcp-tool-reference.md).

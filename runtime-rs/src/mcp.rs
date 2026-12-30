@@ -282,39 +282,35 @@ fn handle(
             match called {
                 // Erro da ferramenta vai no resultado, para o modelo ler e se corrigir.
                 Some(result) => {
-                    let (text, failed) = if matches!(
-                        name,
-                        "orchestrator_analyze"
-                            | "orchestrator_agents"
-                            | "orchestrator_memory_search"
-                    ) {
-                        let host = AiHost::from_env().ok();
-                        let token = host.as_ref().map(AiHost::token);
-                        match result {
-                            Ok(mut value) => {
-                                if name == "orchestrator_memory_search" {
-                                    if let Some(query) = value["query"].as_str() {
-                                        value["query"] = redact::hide(query, token).into();
-                                    }
-                                    if let Some(items) = value["results"].as_array_mut() {
-                                        for item in items {
-                                            redact::value(&mut item["kind"], token);
-                                            redact::value(&mut item["task_id"], token);
+                    let (text, failed) =
+                        if matches!(name, "orchestrator_analyze" | "orchestrator_memory_search") {
+                            let host = AiHost::from_env().ok();
+                            let token = host.as_ref().map(AiHost::token);
+                            match result {
+                                Ok(mut value) => {
+                                    if name == "orchestrator_memory_search" {
+                                        if let Some(query) = value["query"].as_str() {
+                                            value["query"] = redact::hide(query, token).into();
                                         }
+                                        if let Some(items) = value["results"].as_array_mut() {
+                                            for item in items {
+                                                redact::value(&mut item["kind"], token);
+                                                redact::value(&mut item["task_id"], token);
+                                            }
+                                        }
+                                    } else {
+                                        redact::value(&mut value, token);
                                     }
-                                } else {
-                                    redact::value(&mut value, token);
+                                    (value.to_string(), false)
                                 }
-                                (value.to_string(), false)
+                                Err(error) => (redact::hide(&error.to_string(), token), true),
                             }
-                            Err(error) => (redact::hide(&error.to_string(), token), true),
-                        }
-                    } else {
-                        match result {
-                            Ok(value) => (value.to_string(), false),
-                            Err(error) => (error.to_string(), true),
-                        }
-                    };
+                        } else {
+                            match result {
+                                Ok(value) => (value.to_string(), false),
+                                Err(error) => (error.to_string(), true),
+                            }
+                        };
                     json!({"content": [{"type": "text", "text": text}], "isError": failed})
                 }
                 None => {
@@ -585,14 +581,19 @@ fn analyze(project: Option<&str>, args: &Value) -> Result<Value> {
     }))
 }
 
-fn agents() -> Result<Value> {
+/// Catálogo do ai-host compartilhado pela CLI e pela ferramenta MCP.
+pub fn agents() -> Result<Value> {
     let host = AiHost::from_env()?;
+    let token = Some(host.token());
     let items = host
-        .models()?
+        .models()
+        .map_err(|error| Error::Usage(redact::hide(&error.to_string(), token)))?
         .into_iter()
         .map(|id| json!({"id": id, "provider": provider(&id)}))
         .collect::<Vec<_>>();
-    Ok(json!({"agents": items, "default_roles": Models::of(&Default::default())}))
+    let mut value = json!({"agents": items, "default_roles": Models::of(&Default::default())});
+    redact::value(&mut value, token);
+    Ok(value)
 }
 
 #[derive(Deserialize)]

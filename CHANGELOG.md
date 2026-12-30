@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Changed
+
+- `orchestrator` usa o runtime em Rust sem fallback para Python. Compile com
+  `cargo build --release` em `runtime-rs` ou indique um binário existente em
+  `ORCHESTRATOR_RUNTIME_BIN`. A distribuição do binário ainda não faz parte do
+  pacote npm. Para tarefas que usam modelos, configure o ai-host em
+  `~/.orchestrator-ia/ai-host.env`.
+- MCP permanece disponível por stdio com a configuração existente. Os
+  diagnósticos do launcher vão para stderr. `version --json` mantém `version`
+  e `code_fingerprint`, acrescenta `runtime_version` e não retorna mais
+  `features`, `module_path` nem `package_root`.
+- `task create`, `task run`, MCP HTTP, `mcp status`, `mcp doctor` e `cursor
+  configure`, `verify`, `print-config` ainda não estão disponíveis (código 5).
+  Opções de execução incompatíveis, como `--dry-run`, `--scope`, `--loop` e
+  `--fake-agents`, são recusadas. Sem binário, a CLI sai com código 4.
+
 ## 0.4.89 - 2026-08-12
 
 ### Added

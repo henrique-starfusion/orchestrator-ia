@@ -35,13 +35,15 @@ fn engine_handshake_and_controlled_shutdown() {
             .spawn()
             .unwrap(),
     );
+    let workspace_file = runtime.join("engine-server.json");
     let control = runtime.join("engine-server-control.json");
     let deadline = Instant::now() + Duration::from_secs(60);
     let registration: Value = loop {
-        if let Ok(bytes) = fs::read(&control)
-            && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-        {
-            break value;
+        if workspace_file.is_file() {
+            break serde_json::from_slice(
+                &fs::read(&control).expect("controle publicado antes do workspace"),
+            )
+            .unwrap();
         }
         assert!(
             engine.0.try_wait().unwrap().is_none(),
@@ -83,10 +85,15 @@ fn engine_handshake_and_controlled_shutdown() {
     assert!(body["activity"].is_object());
     let token = registration["token"].as_str().unwrap();
     assert!(!response.contains(token));
+    let unauthenticated = request(
+        "POST /v1/shutdown",
+        "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\n",
+    );
+    assert_eq!(unauthenticated.split_whitespace().nth(1), Some("403"));
     let response = request(
         "POST /v1/shutdown",
         &format!(
-            "Content-Type: application/json\r\nContent-Length: 0\r\nX-Orchestrator-Control-Token: {token}\r\n"
+            "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\nX-Orchestrator-Control-Token: {token}\r\n"
         ),
     );
     assert_eq!(response.split_whitespace().nth(1), Some("202"));
@@ -1696,6 +1703,18 @@ fn queued_status_tracks_the_current_blocker_and_cancel_returns() {
         assert!(
             Instant::now() < deadline,
             "a tarefa da frente não pediu resposta"
+        );
+        sleep(Duration::from_millis(25));
+    }
+    // O estado aparece antes de o executor soltar a trava. Sem esperar por ela, ele ainda
+    // poderia ver a frente cancelada, mais abaixo, e iniciar a próxima da fila.
+    let lock = second
+        .path()
+        .join(format!(".orchestrator/data/runs/{front}.lock"));
+    while lock.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "o executor da frente não soltou a trava"
         );
         sleep(Duration::from_millis(25));
     }

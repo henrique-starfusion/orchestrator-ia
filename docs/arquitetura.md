@@ -86,24 +86,22 @@ flowchart TB
 binários `orchestrator` e `mao`). Ele não implementa lógica de orquestração:
 decide para onde encaminhar.
 
-- `run`, `task`, `mcp`, `cursor`, `agents` vão para o runtime Python
-  (`bin/orchestrator.js:155-170`, função `runRuntime` na linha 323).
+- `run`, `task`, `mcp serve` por stdio, `agents`, `health` e `server` usam o
+  runtime Rust. Os subcomandos legados sem paridade são recusados pelo launcher.
 - Todo o resto (`install`, `update`, `verify`, `repair`, `uninstall`, `status`,
   `analyze`, `global-tools`, `route`, `dispatch`, `legacy`) vai para o
   PowerShell (`runInstaller`, `bin/orchestrator.js:372`).
 
 Duas decisões defensivas importam para operação:
 
-- **Python**: prefere o venv do próprio pacote
-  (`runtime/.venv/Scripts/python.exe`) antes de qualquer `python` do PATH
-  (`findPython`, `bin/orchestrator.js:296-321`) — clientes MCP spawnavam o
-  servidor com um Python sem dependências e ele morria no boot.
+- **Rust**: procura `ORCHESTRATOR_RUNTIME_BIN`, depois o binário de release do
+  pacote e por fim `~/.orchestrator-ia/bin`. Não consulta o PATH e não recorre ao Python.
 - **PowerShell**: tenta o nome nu e depois caminhos absolutos em
   `System32` e `Sysnative` (`findPowerShell`, `bin/orchestrator.js:272-294`),
   porque shells de agente chegam com PATH incompleto.
 
-O wrapper injeta `PYTHONPATH=runtime/src`, `PYTHONUTF8=1` e
-`PYTHONIOENCODING=utf-8` ao chamar o runtime (`bin/orchestrator.js:330-335`).
+O launcher passa os argumentos diretamente ao executável, sem shell, e envia
+seus diagnósticos para stderr para manter stdout livre para JSON e MCP.
 
 ## Camada 2 — Instalador PowerShell
 

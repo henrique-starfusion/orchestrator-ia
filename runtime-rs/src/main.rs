@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 
-/// Runtime do Orquestrador em Rust (em migração; o runtime Python segue como principal).
+/// Runtime do Orquestrador em Rust.
 #[derive(Parser)]
 #[command(name = "orchestrator-runtime-rs", version)]
 struct Cli {
@@ -33,7 +33,7 @@ struct Cli {
 enum Command {
     /// Planeja, desenvolve, testa, valida e corrige até aprovar ou esgotar os limites.
     Run {
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         prompt: String,
         #[command(flatten)]
         options: RunOptions,
@@ -52,7 +52,7 @@ enum Command {
     Resume {
         task_id: String,
         /// A resposta, se a tarefa está em WAITING_FOR_USER.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         message: Option<String>,
         #[command(flatten)]
         options: RunOptions,
@@ -77,7 +77,11 @@ enum Command {
         #[arg(long)]
         project: Option<String>,
     },
-    /// Engine Server HTTP local, somente para consulta de tarefas.
+    /// Lista os modelos disponíveis e os padrões por papel.
+    Agents,
+    /// Informa a versão e o fingerprint usado no handshake MCP.
+    Identity,
+    /// Engine Server HTTP local: cria, consulta e cancela tarefas, e transmite eventos.
     Server {
         #[arg(long)]
         workspace: Vec<String>,
@@ -197,7 +201,7 @@ enum AgentCommand {
         /// Modelo do catálogo do ai-host, como `claude/default`.
         #[arg(long)]
         model: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         prompt: String,
         #[arg(long)]
         project: Option<String>,
@@ -629,6 +633,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             repo.save(&mut task)?;
             Ok((task, false))
         }),
+        Command::Agents => print_json(&mcp::agents()?).map(|()| ExitCode::SUCCESS),
+        Command::Identity => {
+            print_json(&orchestrator_runtime::runtime_identity()?).map(|()| ExitCode::SUCCESS)
+        }
         Command::Health { project } => {
             let health = mcp::health(&workspace::resolve_project(project.as_deref())?);
             print_json(&health)?;

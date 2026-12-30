@@ -123,20 +123,21 @@ eles apenas expunham a repetição do critério impossível.
 ```bash
 orchestrator status
 orchestrator verify
-orchestrator mcp doctor
-orchestrator cursor verify
+orchestrator health
 ```
 
-### MCP / Cursor
+### Runtime Rust e MCP
+
+O runtime é Rust, sem fallback para Python. Para tarefas e consultas que
+usam modelos, configure o ai-host em `~/.orchestrator-ia/ai-host.env`.
 
 | Sintoma | Ação |
 |---|---|
-| Tools MCP ausentes no chat | `orchestrator cursor configure` e reiniciar Cursor |
-| `mcp` Python ausente | `pip install -e runtime/` (inclui `mcp>=1.6,<2`) |
-| Runtime unavailable | `orchestrator install` no projeto; checar `.orchestrator/` |
-| HTTP bind recusado | use `127.0.0.1` ou `ORCHESTRATOR_MCP_ALLOW_REMOTE=1` |
-| `Unexpected token '[heartbeat]'` / `transport_error` | stdout poluido no stdio; atualize o runtime (heartbeat em stderr) e **reload Cursor** |
-| Log `[error] INFO Processing request` + `undefined` | Cosmetico: Cursor trata stderr como erro; conexao OK se houver `Successfully connected` |
+| Código 4: executável não encontrado | Confira os caminhos impressos no stderr. No clone, rode `cargo build --release` em `runtime-rs`. Se `ORCHESTRATOR_RUNTIME_BIN` estiver definido, corrija-o ou remova-o para usar a busca padrão. |
+| Código 4: tarefa pausada por falta de resposta do ai-host | Confira `orchestrator health` e retome com `orchestrator task resume` quando o ai-host voltar. |
+| Código 5: comando indisponível | `task create`, `task run`, MCP por HTTP, `mcp status`, `mcp doctor` e `cursor configure`, `verify` e `print-config` ainda não estão disponíveis. Use MCP por stdio. |
+| Ferramentas MCP ausentes no chat | Confira a configuração stdio e reinicie o cliente. Compare `version --json` com `orchestrator_handshake` para verificar o binário. |
+| Banco anterior à versão 0.4.88 | Converta o banco com as migrações do projeto antes de usar o runtime Rust. |
 
 ```bat
 orchestrator-ia.bat status -ProjectPath C:\dev\projeto
@@ -339,6 +340,9 @@ livre e limites de processo.
 ---
 
 ## 0.4.71 — `orchestrator run` recusa `--prompt`
+
+> Histórico do runtime Python. No runtime Rust, `version --json` identifica o
+> executável; compare `code_fingerprint` com `orchestrator_handshake`.
 
 **Sintoma:**
 
@@ -547,7 +551,7 @@ aplicava: nem o do papel, nem o `agent_no_output_timeout_s`, nem o teto da task.
 
 ```bash
 orchestrator task status <task_id>   # mesmo estado, updated_at antigo
-orchestrator version --json          # fingerprint + features do runtime
+orchestrator version --json          # apenas no runtime Python legado: fingerprint + features
 ```
 
 Se `stdin_written_after_readers` **não** estiver na lista `features` de

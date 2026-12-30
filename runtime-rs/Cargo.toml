@@ -4,7 +4,7 @@ version = "1.0.0"
 edition = "2024"
 rust-version = "1.91"
 publish = false
-description = "Runtime do Orquestrador em Rust, em migração a partir de runtime/ (Python)"
+description = "Runtime do Orquestrador em Rust"
 
 [lib]
 name = "orchestrator_runtime"

@@ -11,9 +11,11 @@ A partir de **0.2.0**, a CLI tem duas camadas:
 | Camada | Comandos | Backend |
 |---|---|---|
 | Installer | `install`, `update`, `verify`, `repair`, `uninstall`, `status`, `route`, `dispatch`, `global-tools` | PowerShell |
-| Runtime | `run`, `task *` | Python (`orchestrator_runtime`) |
-| Engine Server | `server` | Python HTTP/WebSocket em loopback |
-| MCP / Cursor | `mcp serve\|status\|doctor`, `cursor configure\|verify\|print-config` | Python |
+| Runtime | `run`, `task list/status/result/logs/artifacts/watch/cancel/resume`, `agents`, `health` | Rust |
+| Engine Server | `server` | Rust, HTTP/WebSocket local |
+| MCP | `mcp serve` (stdio) | Rust |
+
+O runtime usa o ai-host configurado em `~/.orchestrator-ia/ai-host.env` para acessar modelos. Não há fallback para Python. A CLI procura o binário em `ORCHESTRATOR_RUNTIME_BIN`, em `runtime-rs/target/release` do pacote e em `~/.orchestrator-ia/bin`, nessa ordem. Um caminho explícito inválido interrompe a busca. No clone, compile com `cargo build --release` em `runtime-rs`. O nome é `orchestrator-runtime-rs` (`.exe` no Windows).
 
 ---
 
@@ -21,12 +23,10 @@ A partir de **0.2.0**, a CLI tem duas camadas:
 
 ```bash
 orchestrator mcp serve --transport stdio
-orchestrator mcp serve --transport http --host 127.0.0.1 --port 8765
-orchestrator mcp doctor
-orchestrator cursor configure
-orchestrator cursor verify
-orchestrator cursor print-config
+orchestrator health
 ```
+
+`task create`, `task run`, MCP por HTTP, `mcp status`, `mcp doctor` e `cursor configure`, `verify` e `print-config` ainda não estão disponíveis no runtime Rust. Esses comandos saem com código 5; com `--json`, stdout contém `error: not_available` e `command`. Configurações MCP existentes com `mcp serve` ou `mcp serve --transport stdio` continuam funcionando.
 
 Installer: Cursor MCP do **projeto** roda por padrão em `init`/`install`/`update` (`--cursor-mcp-scope project`). Use `--cursor-mcp-scope user|both` para também gravar `~/.cursor/mcp.json`.
 
@@ -63,8 +63,7 @@ shutdown é recusado enquanto houver trabalho ativo.
 
 ```bash
 orchestrator run --prompt "Crie modulo soma com testes e docs"
-orchestrator task create --prompt "..."
-orchestrator task run <id>
+orchestrator run --background --prompt "..."
 orchestrator task status <id>
 orchestrator task list
 orchestrator task cancel <id>
@@ -73,15 +72,11 @@ orchestrator task logs <id>
 orchestrator task artifacts <id>
 ```
 
-Opções comuns: `--project`, `--profile`, `--max-iterations`, `--timeout`, `--planner`, `--executor`, `--validator`, `--manager-provider`, `--fake-agents` (CI), `--json`, `--dry-run`.
+Opções de `run`: `--project`, `--max-iterations`, `--timeout`, `--planner`, `--executor`, `--validator`, `--json`, `--background` e `--no-queue`. A CLI aceita `--profile balanced` e `--verbose` por compatibilidade; outros perfis e opções como `--dry-run`, `--scope`, `--loop` e `--fake-agents` são recusados.
 
-Desde 0.4.88, `task status` mostra a cadeia de estágios do laço: em texto, uma
-linha por estágio (`posição. estágio: ESTADO`), com `→` no que está executando e
-`(tentativa N)` quando houve retentativa. Quando o pedido casa com um laço, cada
-ETAPA declarada por ele vira uma linha do estágio `execute` e a saída em texto
-mostra o texto da etapa depois do estado. Em JSON, os campos `chain` (lista
-completa, com dependência, relógio, `agent_run_id` e o `payload` de cada etapa) e
-`current_stage`.
+Use `task status <id> --text` para ver a cadeia de estágios em texto, com uma
+linha por estágio e a tentativa atual. A saída padrão de `task status` é JSON;
+os campos `chain` e `current_stage` descrevem a cadeia e o estágio ativo.
 
 Exemplo executável em PowerShell, usando a task mais recente:
 
@@ -92,7 +87,7 @@ orchestrator task status $taskId
 
 No `task list` em texto, o prompt vira preview de uma linha, limitado a 72 caracteres, cortado entre palavras e marcado com `…`. Use `task list --json` para obter o prompt integral. Desde 0.4.7, stdout/stdin/stderr do runtime usam UTF-8 explícito, inclusive em pipes Windows iniciados sob CP1252.
 
-Requer Python 3.11+.
+`orchestrator version` lê `VERSION`. `version --json` também consulta o binário e retorna `version`, `runtime_version` e `code_fingerprint`. Compare o fingerprint com o de `orchestrator_handshake` para detectar um servidor MCP antigo. Se o binário não for encontrado, o launcher sai com código 4.
 
 ---
 

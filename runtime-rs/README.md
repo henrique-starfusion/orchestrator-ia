@@ -1,11 +1,14 @@
 # Runtime em Rust
 
-Reescrita de `runtime/` (Python). O orquestrador é um CLI: o trabalho acontece na
-máquina do usuário e a IA fica no ai-host, no lugar das CLIs de agente (`claude`,
-`codex` e outras). O runtime Python continua sendo o principal até haver paridade.
-Nada em `bin/`, no instalador ou no pacote npm usa este diretório ainda.
+Reescrita de `runtime/` (Python) e motor padrão do comando `orchestrator`, sem
+fallback para Python. O trabalho acontece na máquina do usuário e os modelos
+são acessados pelo ai-host, configurado em `~/.orchestrator-ia/ai-host.env`.
 
-A versão em Rust começa na 1.0.0 e segue daí. A linha 0.4.x é a do runtime Python.
+A versão do binário Rust é independente da versão do pacote npm. Para usar no
+clone, execute `cargo build --release` neste diretório. A CLI procura primeiro
+`ORCHESTRATOR_RUNTIME_BIN`, depois `runtime-rs/target/release` do pacote e por
+fim `~/.orchestrator-ia/bin`. O binário é `orchestrator-runtime-rs` (`.exe` no
+Windows). O pacote npm ainda não distribui o binário.
 
 ## Como o trabalho é dividido
 
@@ -412,7 +415,7 @@ O primeiro projeto fornece a política `engine_server_global_max_parallel_tasks`
 
 Quando o teto está atingido, um POST para um projeto livre responde 202 com a tarefa em `QUEUED` e um motivo `global_limit`; se o próprio projeto estiver ocupado, o motivo continua sendo `workspace_busy`. O servidor distribui as vagas em rodízio entre os projetos e preserva a ordem de chegada dentro de cada um. Os executores deixam o despacho para o servidor enquanto ele estiver vivo e cuidar das filas. Sem um servidor que cuide delas, os executores voltam a avançá-las e o teto não se aplica. Se o servidor e todos os executores forem mortos, a fila gravada pode ser retomada por um novo servidor, `run` ou `orchestrator_status`.
 
-**Outras diferenças em relação ao Python:** o `Host` deve indicar loopback ou `localhost` com a porta do servidor; `Origin`, quando presente, é validado por inteiro em todas as rotas; `POST` exige `Content-Type: application/json`; e o registro exige caminho absoluto e credencial de controle. A trava de projeto é respeitada pelas instâncias Rust, mas não por um servidor Python iniciado depois.
+**Outras diferenças em relação ao Python:** o `Host` deve indicar loopback ou `localhost` com a porta do servidor; `Origin`, quando presente, é validado por inteiro em todas as rotas; `POST` exige `Content-Type: application/json`, exceto no shutdown, que não interpreta o corpo e continua exigindo a credencial de controle; e o registro exige caminho absoluto e credencial de controle. A trava de projeto é respeitada pelas instâncias Rust, mas não por um servidor Python iniciado depois.
 
 ### Eventos ao vivo por WebSocket
 
@@ -446,7 +449,9 @@ orquestrador do projeto, que as migrações dele o convertem.
 | Retomada de tarefa interrompida | Implementada; execução de modelo interrompida fica `failed` com motivo, sem alterar o fechamento das execuções internas |
 | Acompanhamento ao vivo: `task watch` | pronto |
 | Fila FIFO por projeto | pronto; execução paralela por escopo fora do escopo |
-| Troca em `bin/orchestrator.js` e distribuição do binário | falta |
+| Troca em `bin/orchestrator.js` | pronto, sem fallback para Python; expõe `health` e `agents`, e usa `identity` em `version --json` |
+| Distribuição do binário | falta |
+| CLI legada sem paridade | `task create`, `task run`, MCP HTTP, `mcp status`, `mcp doctor` e `cursor configure`, `verify`, `print-config` saem com código 5 |
 
 ## Verificação
 

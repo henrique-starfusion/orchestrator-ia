@@ -215,6 +215,115 @@ impl Client {
     }
 }
 
+#[test]
+fn node_launcher_initializes_mcp_and_reports_the_same_identity() {
+    let project = project();
+    let catalog = json!({"data": [{"id": "claude/default"}, {"id": "codex/default"}]});
+    let host = Server::start(vec![(200, catalog.clone()), (200, catalog)]);
+    let config = project.path().join(".orchestrator/data/ai-host.env");
+    let _configured = command(project.path(), &host.url);
+    let launcher = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/orchestrator.js");
+    let home = tempfile::tempdir().unwrap();
+    let node = || {
+        let mut command = Command::new("node");
+        command
+            .arg(&launcher)
+            .current_dir(project.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("ORCHESTRATOR_AI_HOST_CONFIG", &config)
+            .env_remove("ORCHESTRATOR_AI_HOST_URL")
+            .env_remove("ORCHESTRATOR_AI_HOST_TOKEN")
+            .env_remove("ORCHESTRATOR_AI_HOST_TOKEN_FILE")
+            .env_remove("ORCHESTRATOR_AI_HOST_CA_FILE")
+            .env(
+                "ORCHESTRATOR_RUNTIME_BIN",
+                env!("CARGO_BIN_EXE_orchestrator-runtime-rs"),
+            );
+        command
+    };
+    let mut server = node()
+        .args(["mcp", "serve", "--transport", "stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn_guarded()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    let stdout = server.stdout.take().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut ask = |message: Value| -> Value {
+        writeln!(stdin, "{message}").unwrap();
+        let line = receive
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"))
+    };
+    let initialize = ask(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25"}
+    }));
+    assert_eq!(initialize["id"], 1);
+    assert!(initialize["result"]["serverInfo"].is_object());
+    let handshake = ask(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "orchestrator_handshake", "arguments": {}}
+    }));
+    let identity: Value =
+        serde_json::from_str(handshake["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let agents = ask(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "orchestrator_agents", "arguments": {}}
+    }));
+    let expected: Value =
+        serde_json::from_str(agents["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(expected["agents"].is_array());
+    let catalog = node().args(["agents", "--json"]).output().unwrap();
+    assert!(
+        catalog.status.success(),
+        "{}",
+        String::from_utf8_lossy(&catalog.stderr)
+    );
+    assert_eq!(json_of(&catalog), expected);
+    host.finish();
+    drop(stdin);
+    let output = node().args(["version", "--json"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let version = json_of(&output);
+    assert!(version["code_fingerprint"].is_string());
+    assert_eq!(version["code_fingerprint"], identity["code_fingerprint"]);
+    assert_eq!(version["runtime_version"], identity["runtime_version"]);
+}
+
+#[test]
+fn run_accepts_an_option_name_as_the_literal_prompt() {
+    let dir = project();
+    let host = Server::start(replies());
+    let output = command(dir.path(), &host.url)
+        .args(["run", "--prompt", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let tasks = command(dir.path(), &host.url)
+        .args(["task", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(tasks.status.success(), "{tasks:?}");
+    assert_eq!(json_of(&tasks)[0]["prompt"], "--dry-run");
+    host.finish();
+}
+
 fn git(project: &Path, args: &[&str]) {
     let output = Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])

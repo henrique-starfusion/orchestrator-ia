@@ -45,7 +45,7 @@ comparação de conteúdo acontece em
 
 ## Pacote
 
-Código em `runtime/src/orchestrator_runtime/`. CLI Node encaminha `run`/`task` via `python -m orchestrator_runtime`.
+Código do runtime padrão em `runtime-rs/`. O launcher Node chama `orchestrator-runtime-rs`, sem fallback. As referências a `runtime/src/orchestrator_runtime/` nesta página descrevem a implementação Python legada; para o motor atual, veja o [README do Rust](../runtime-rs/README.md).
 
 ## MCP (0.3.0)
 

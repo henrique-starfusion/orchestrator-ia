@@ -41,3 +41,4 @@ pub mod watch;
 pub mod workspace;
 
 pub use error::{Error, Result};
+pub use handshake::runtime_identity;

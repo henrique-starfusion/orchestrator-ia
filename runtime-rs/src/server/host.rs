@@ -284,17 +284,6 @@ impl ReservedWorkspace {
         self.lock.write_all(&digest(&token))?;
         self.lock.set_len(32)?;
         self.lock.sync_all()?;
-        let credentials = Credential::publish_with_token(
-            self.directory.join(WORKSPACE_FILE),
-            json!({
-                "scope": "workspace",
-                "workspace_id": self.id,
-                "workspace_path": self.root,
-                "pid": std::process::id(),
-                "endpoint": endpoint(addr),
-            }),
-            token,
-        )?;
         let control = if primary {
             Some(Credential::publish(
                 self.directory.join(CONTROL_FILE),
@@ -307,6 +296,17 @@ impl ReservedWorkspace {
         } else {
             None
         };
+        let credentials = Credential::publish_with_token(
+            self.directory.join(WORKSPACE_FILE),
+            json!({
+                "scope": "workspace",
+                "workspace_id": self.id,
+                "workspace_path": self.root,
+                "pid": std::process::id(),
+                "endpoint": endpoint(addr),
+            }),
+            token,
+        )?;
         Ok(Workspace {
             id: self.id,
             root: self.root,

@@ -20,6 +20,16 @@ pub(crate) fn binary_fingerprint(mut executable: impl Read) -> io::Result<String
         .collect())
 }
 
+/// Identidade do executável atual, com o mesmo fingerprint do handshake MCP.
+pub fn runtime_identity() -> io::Result<Value> {
+    let executable = std::fs::File::open(std::env::current_exe()?)?;
+    let code_fingerprint = binary_fingerprint(executable)?;
+    Ok(json!({
+        "runtime_version": env!("CARGO_PKG_VERSION"),
+        "code_fingerprint": code_fingerprint,
+    }))
+}
+
 pub(crate) fn handshake(code_fingerprint: &str, capabilities: &[&str]) -> Value {
     json!({
         "protocol_version": "1.0.0",
