@@ -325,12 +325,12 @@ impl AiHost {
     }
 
     /// Um turno do modelo, repetido com espera quando o ai-host está ocupado. `on_retry` é
-    /// avisado antes de cada espera.
+    /// avisado antes de cada espera e pode impedir uma nova tentativa retornando `false`.
     pub fn respond(
         &self,
         turn: &Turn<'_>,
         deadline: Instant,
-        on_retry: &mut dyn FnMut(&Retry),
+        on_retry: &mut dyn FnMut(&Retry) -> bool,
     ) -> std::result::Result<Answer, CallError> {
         // Direto das referências: copiar a conversa a cada turno pesaria nas longas.
         let body = serde_json::to_string(turn).map_err(|e| CallError::Contract(e.to_string()))?;
@@ -358,12 +358,14 @@ impl AiHost {
             if pause >= deadline.saturating_duration_since(Instant::now()) {
                 return Err(CallError::Deadline);
             }
-            on_retry(&Retry {
+            if !on_retry(&Retry {
                 reason: error.reason(),
                 attempt: attempt + 1,
                 limit: error.attempts(),
                 wait: pause,
-            });
+            }) {
+                return Err(error);
+            }
             sleep(pause);
             attempt += 1;
         }

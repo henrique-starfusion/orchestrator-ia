@@ -173,7 +173,7 @@ fn project_guidance_respects_skill_limits_and_convention_precedence() {
                 assert_eq!(instructions.contains(marker), expected == index);
             }
             assert!(instructions.contains(".cursor/rules/team.md"));
-            assert!(!instructions.contains(".cursor/rules/invalid.md"));
+            assert!(instructions.contains(".cursor/rules/invalid.md"));
             assert!(instructions.contains("têm precedência sobre as convenções do projeto"));
             assert!(instructions.contains("nenhum outro arquivo ganha essa autoridade"));
             assert_eq!(

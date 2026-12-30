@@ -86,6 +86,7 @@ struct Meta {
     name: String,
     always: bool,
     globs: Vec<String>,
+    ignored: Vec<String>,
 }
 
 fn scalar(text: &str) -> Option<&str> {
@@ -138,51 +139,151 @@ fn globs(text: &str) -> Option<Vec<String>> {
     Some(result)
 }
 
-fn frontmatter(lines: &[&str]) -> Option<Meta> {
+fn without_comment<'a>(text: &'a str, quote: &mut Option<char>) -> &'a str {
+    let mut chars = text.char_indices().peekable();
+    let mut item_start = quote.is_none();
+    let mut preceded_by_space = true;
+    while let Some((index, ch)) = chars.next() {
+        if let Some(open) = *quote {
+            if open == '"' && ch == '\\' {
+                chars.next();
+            } else if ch == open {
+                if open == '\'' && chars.peek().is_some_and(|&(_, next)| next == open) {
+                    chars.next();
+                } else {
+                    *quote = None;
+                }
+            }
+            item_start = false;
+        } else {
+            match ch {
+                '#' if preceded_by_space => return &text[..index],
+                '\'' | '"' if item_start => {
+                    *quote = Some(ch);
+                    item_start = false;
+                }
+                '[' | ',' => item_start = true,
+                ch if ch.is_whitespace() => (),
+                _ => item_start = false,
+            }
+        }
+        preceded_by_space = ch.is_whitespace();
+    }
+    text
+}
+
+fn frontmatter(lines: &[&str]) -> Meta {
     let mut meta = Meta::default();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
+        let number = i + 2;
         i += 1;
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
-        let (key, value) = line.split_once(':')?;
+        let Some((key, value)) = line.split_once(':') else {
+            meta.ignored.push(format!("linha {number}"));
+            continue;
+        };
         let key = key.trim().to_ascii_lowercase();
-        let value = value.trim();
+        let mut quote = None;
+        let value = without_comment(value, &mut quote).trim();
         let start = i;
-        while i < lines.len()
-            && (lines[i].starts_with(char::is_whitespace)
-                || lines[i].trim_start().starts_with('-')
-                || (key == "globs" && lines[i].trim() == "]"))
-        {
-            i += 1;
+        while i < lines.len() {
+            let next = lines[i].trim();
+            if next.is_empty()
+                || (next.starts_with('#') && quote.is_none())
+                || lines[i].starts_with(char::is_whitespace)
+                || (key == "globs" && (next == "]" || next.starts_with("- ")))
+            {
+                i += 1;
+            } else {
+                break;
+            }
         }
         let extra = &lines[start..i];
+        let mut ignored = false;
         match key.as_str() {
-            "name" => meta.name = scalar(value)?.to_owned(),
+            "name" => match scalar(value).filter(|_| quote.is_none()) {
+                Some(name) => meta.name = name.into(),
+                None => ignored = true,
+            },
             "description" if value.starts_with(['>', '|']) => {
-                meta.description = extra.iter().map(|s| s.trim()).collect::<Vec<_>>().join(" ")
+                meta.description = extra
+                    .iter()
+                    .map(|s| s.trim())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .trim()
+                    .into();
             }
-            "description" => meta.description = scalar(value)?.to_owned(),
-            "alwaysapply" => meta.always = scalar(value)?.eq_ignore_ascii_case("true"),
-            "globs" if value.is_empty() => {
-                for item in extra.iter().filter(|s| !s.trim().is_empty()) {
-                    meta.globs
-                        .push(scalar(item.trim().strip_prefix('-')?)?.to_owned());
+            "description" => {
+                let mut joined = value.to_owned();
+                for line in extra.iter().take_while(|_| value.starts_with(['\'', '"'])) {
+                    if quote.is_none() {
+                        break;
+                    }
+                    let part = without_comment(line.trim(), &mut quote).trim();
+                    if !part.is_empty() {
+                        joined.push(' ');
+                        joined.push_str(part);
+                    }
+                }
+                match scalar(&joined).filter(|_| quote.is_none()) {
+                    Some(description) => meta.description = description.into(),
+                    None => ignored = true,
                 }
             }
+            "alwaysapply" => match scalar(value).filter(|_| quote.is_none()) {
+                Some(value) if value.eq_ignore_ascii_case("true") => meta.always = true,
+                Some(value) if value.eq_ignore_ascii_case("false") => meta.always = false,
+                Some("") => (),
+                _ => ignored = true,
+            },
             "globs" => {
-                let joined = std::iter::once(value)
-                    .chain(extra.iter().map(|s| s.trim()))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                meta.globs = globs(&joined)?;
+                if value.is_empty() && extra.iter().any(|line| line.trim_start().starts_with("- "))
+                {
+                    for (offset, line) in extra.iter().enumerate() {
+                        let line = line.trim();
+                        if line.is_empty() || line.starts_with('#') {
+                            continue;
+                        }
+                        let mut quote = None;
+                        match line
+                            .strip_prefix("- ")
+                            .and_then(|item| scalar(without_comment(item, &mut quote)))
+                            .filter(|_| quote.is_none())
+                        {
+                            Some("") => (),
+                            Some(item) => meta.globs.push(item.into()),
+                            None => meta
+                                .ignored
+                                .push(format!("globs (linha {})", number + offset + 1)),
+                        }
+                    }
+                } else {
+                    let mut joined = value.to_owned();
+                    for line in extra {
+                        let part = without_comment(line.trim(), &mut quote).trim();
+                        if !part.is_empty() {
+                            joined.push(' ');
+                            joined.push_str(part);
+                        }
+                    }
+                    match globs(&joined).filter(|_| quote.is_none()) {
+                        Some(items) => meta.globs.extend(items),
+                        None => ignored = true,
+                    }
+                }
             }
             _ => (),
         }
+        if ignored {
+            meta.ignored.push(format!("{key} (linha {number})"));
+        }
     }
-    Some(meta)
+    meta
 }
 
 fn metadata(text: &str, toml: bool) -> Meta {
@@ -209,7 +310,7 @@ fn metadata(text: &str, toml: bool) -> Meta {
             .position(|s| s.trim() == "---")
             .map(|i| i + 1)
     {
-        meta = frontmatter(&lines[1..end]).unwrap_or_default();
+        meta = frontmatter(&lines[1..end]);
         content = &lines[end + 1..];
     }
     if meta.description.is_empty() {
@@ -291,13 +392,19 @@ fn discover(root: &Path, folders: &[&'static str], kind: Kind) -> Vec<Entry> {
                 Kind::Skill if !meta.name.is_empty() => meta.name.clone(),
                 Kind::Skill => path
                     .parent()
-                    .and_then(Path::file_name)
-                    .map_or_else(|| shown.clone(), |s| s.to_string_lossy().into_owned()),
+                    .and_then(|parent| parent.strip_prefix(&base).ok())
+                    .map_or_else(|| shown.clone(), |p| p.to_string_lossy().replace('\\', "/")),
                 Kind::Agent => shown.clone(),
             };
             if seen.insert(key.to_lowercase()) {
                 if meta.name.is_empty() {
-                    meta.name = key;
+                    meta.name = if kind == Kind::Skill {
+                        path.parent()
+                            .and_then(Path::file_name)
+                            .map_or(key, |name| name.to_string_lossy().into_owned())
+                    } else {
+                        key
+                    };
                 }
                 result.push(Entry {
                     path: shown,
@@ -349,10 +456,38 @@ fn score(
         return relevant;
     };
     let matches = |path: &str| patterns.matched(path, false).is_ignore();
+    let mut filenames = GitignoreBuilder::new(root);
+    for glob in &entry.meta.globs {
+        if glob.starts_with('!') {
+            continue;
+        }
+        let mut depth = 0_usize;
+        let mut start = 0;
+        for (index, ch) in glob.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                '/' if depth == 0 => start = index + 1,
+                _ => (),
+            }
+        }
+        let tail = &glob[start..];
+        if start > 0 && tail.chars().any(|ch| !matches!(ch, '*' | '?')) {
+            let _ = filenames.add_line(None, tail);
+        }
+    }
+    let filenames = filenames.build().ok();
     let language_match = languages
         .iter()
         .flat_map(|lang| extensions(lang))
-        .any(|ext| matches(&format!("sample.{ext}")) || matches(&format!("src/sample.{ext}")));
+        .any(|ext| {
+            let sample = format!("sample.{ext}");
+            matches(&sample)
+                || matches(&format!("src/{sample}"))
+                || filenames
+                    .as_ref()
+                    .is_some_and(|patterns| patterns.matched(&sample, false).is_ignore())
+        });
     relevant
         + 3 * usize::from(language_match)
         + 10_000 * usize::from(changed.iter().any(|file| matches(file)))
@@ -388,20 +523,20 @@ fn section(
         })
         .map(|((always, _), entry)| (always, entry))
         .collect();
-    let render = |selected: &[(bool, &Entry)], descriptions: bool| {
+    let render = |selected: &[(bool, &Entry)], descriptions: usize| {
         let mut counts = BTreeMap::new();
         for entry in &entries {
             *counts.entry(entry.folder).or_insert(0_usize) += 1;
         }
         let mut out = format!("\n\n{title}");
-        for (always, entry) in selected {
+        for (index, (always, entry)) in selected.iter().enumerate() {
             *counts.get_mut(entry.folder).unwrap() -= 1;
             out.push_str(&format!(
                 "\n- {}{}",
                 entry.path,
                 if *always { " [sempre]" } else { "" }
             ));
-            if descriptions && !entry.meta.description.is_empty() {
+            if index < descriptions && !entry.meta.description.is_empty() {
                 let desc: String = entry
                     .meta
                     .description
@@ -427,12 +562,14 @@ fn section(
         }
         out
     };
-    let mut out = render(&selected, true);
-    if out.len() > cap {
-        out = render(&selected, false);
-        while out.len() > cap && selected.pop().is_some() {
-            out = render(&selected, false);
-        }
+    let mut descriptions = selected.len();
+    let mut out = render(&selected, descriptions);
+    while out.len() > cap && descriptions > 0 {
+        descriptions -= 1;
+        out = render(&selected, descriptions);
+    }
+    while out.len() > cap && selected.pop().is_some() {
+        out = render(&selected, 0);
     }
     (
         out,
@@ -448,6 +585,7 @@ pub struct Guidance {
     pub text: String,
     pub rules: Vec<String>,
     pub skills: Vec<String>,
+    pub ignored: Vec<String>,
 }
 
 pub fn select(
@@ -463,8 +601,20 @@ pub fn select(
     };
     let words = words(prompt);
     let rank = |entry: &Entry| score(&root, entry, &words, languages, changed);
+    let mut ignored = Vec::new();
+    let mut discover = |folders: &[&'static str], kind| {
+        let entries = discover(&root, folders, kind);
+        ignored.extend(entries.iter().flat_map(|entry| {
+            entry
+                .meta
+                .ignored
+                .iter()
+                .map(|field| format!("{}: {field}", entry.path))
+        }));
+        entries
+    };
     let (mut text, rules) = section(
-        discover(&root, RULES, Kind::Rule),
+        discover(RULES, Kind::Rule),
         "Regras do projeto: leia os arquivos listados antes de trabalhar na área que cobrem.",
         "regra",
         6,
@@ -475,7 +625,7 @@ pub fn select(
     if role != Role::Validator {
         if policies.skill_selection_enabled {
             let (block, chosen) = section(
-                discover(&root, SKILLS, Kind::Skill),
+                discover(SKILLS, Kind::Skill),
                 "Skills do projeto (material de consulta):",
                 "skill",
                 policies.max_skills,
@@ -486,7 +636,7 @@ pub fn select(
             skills = chosen;
         }
         let (block, _) = section(
-            discover(&root, AGENTS, Kind::Agent),
+            discover(AGENTS, Kind::Agent),
             "Agentes do projeto (apenas guia de escopo; não delegue):",
             "agente",
             12,
@@ -499,6 +649,7 @@ pub fn select(
         text,
         rules,
         skills,
+        ignored,
     }
 }
 
@@ -526,7 +677,8 @@ mod tests {
             "---\nalwaysApply: true\ninvalid\n---\n# título\nDescrição alternativa",
             false,
         );
-        assert!(!invalid.always);
+        assert!(invalid.always);
+        assert_eq!(invalid.ignored, ["linha 3"]);
         assert_eq!(invalid.description, "Descrição alternativa");
     }
 
@@ -534,6 +686,102 @@ mod tests {
         let path = root.join(relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn frontmatter_keeps_valid_fields_with_comments_and_continuations() {
+        let meta = metadata(
+            "---\nalwaysApply: true # sempre\ndescription: \"C# e a#b\n  com # interno\" # comentário\nglobs: # lista\n  [backend/**/*.py,\n   src/**/*.rs]\n---",
+            false,
+        );
+        assert!(meta.always);
+        assert_eq!(meta.description, "C# e a#b com # interno");
+        assert_eq!(meta.globs, ["backend/**/*.py", "src/**/*.rs"]);
+        let plain = metadata("---\ndescription: C# e a#b # comentário\n---", false);
+        assert_eq!(plain.description, "C# e a#b");
+    }
+
+    #[test]
+    fn directory_scoped_globs_select_rules_by_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let python = ".cursor/rules/python.md";
+        let typescript = ".cursor/rules/typescript.md";
+        put(root, python, "---\nglobs: backend/**/*.py\n---");
+        put(root, typescript, "---\nglobs: backend/**/*.{ts,tsx}\n---");
+        put(root, ".cursor/rules/docs.md", "---\nglobs: docs/**\n---");
+        for (language, expected) in [
+            ("python", vec![python]),
+            ("typescript", vec![typescript]),
+            ("rust", vec![]),
+        ] {
+            let found = select(
+                root,
+                &Policies::default(),
+                Role::Planner,
+                "",
+                &[language.into()],
+                &BTreeSet::new(),
+            );
+            assert_eq!(found.rules, expected, "{language}");
+        }
+    }
+
+    #[test]
+    fn unnamed_skills_use_relative_folders_for_deduplication() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = ".claude/skills/a/deploy/SKILL.md";
+        let second = ".claude/skills/b/deploy/SKILL.md";
+        for file in [first, second, ".codex/skills/a/deploy/SKILL.md"] {
+            put(root, file, "---\ndescription: invoicing\n---");
+        }
+        let entries = discover(root, SKILLS, Kind::Skill);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            [first, second]
+        );
+        assert!(entries.iter().all(|entry| entry.meta.name == "deploy"));
+        let (text, selected) = section(entries, "Skills", "skill", 1, 3072, |_| (false, 1));
+        assert_eq!(selected, [first]);
+        assert!(
+            text.contains("Itens não listados: 1 skill(s): .claude/skills (1)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn guidance_budget_drops_low_ranked_descriptions_first() {
+        let entries = (0..30)
+            .map(|index| Entry {
+                path: format!(".cursor/rules/r{index:02}.md"),
+                folder: ".cursor/rules",
+                meta: Meta {
+                    description: format!("{index:02}{}{}", "é".repeat(16), "x".repeat(142)),
+                    always: index < 24,
+                    ..Meta::default()
+                },
+            })
+            .collect();
+        let (text, chosen) = section(entries, "Regras", "regra", 6, 6144, |entry| {
+            (
+                entry.meta.always,
+                if entry.path.contains("r29") { 1 } else { 2 },
+            )
+        });
+        assert!(text.len() <= 6144);
+        assert_eq!(chosen.len(), 30);
+        for index in 0..24 {
+            assert!(
+                text.contains(&format!("r{index:02}.md [sempre] — {index:02}")),
+                "{text}"
+            );
+        }
+        assert!(text.contains("r24.md — 24"), "{text}");
+        assert!(!text.contains("r29.md —"), "{text}");
     }
 
     #[test]

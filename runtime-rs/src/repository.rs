@@ -389,21 +389,16 @@ impl Repository {
         if occupant.is_some() {
             return Ok(None);
         }
-        let mut stmt = tx.prepare(
-            "SELECT id, status = 'QUEUED' FROM tasks WHERE project_path = ?1 AND \
-             (status = 'QUEUED' OR (status = 'RECEIVED' AND cancel_requested = 0 \
-              AND created_at < ?2 AND id <> ?3)) ORDER BY created_at, rowid",
-        )?;
-        let rows = stmt.query_map(params![project, cutoff, ignore], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
-        })?;
-        for row in rows {
-            let (id, queued) = row?;
-            if queued || checkpoint::lock_state(Path::new(project), &id) != LockState::Held {
-                return Ok(Some(id));
-            }
-        }
-        Ok(None)
+        let head = tx
+            .query_row(
+                "SELECT id FROM tasks WHERE project_path = ?1 AND \
+                 (status = 'QUEUED' OR (status = 'RECEIVED' AND cancel_requested = 0 \
+                  AND created_at < ?2 AND id <> ?3)) ORDER BY created_at, rowid LIMIT 1",
+                params![project, cutoff, ignore],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(head.filter(|id| checkpoint::lock_state(Path::new(project), id) != LockState::Held))
     }
 
     pub fn queue_place(&self, id: &str) -> Result<Option<QueuePlace>> {
@@ -516,8 +511,34 @@ impl Repository {
         Ok(task)
     }
 
+    pub(crate) fn add_finished(&mut self, task: &TaskRecord, run: &AgentRun<'_>) -> Result<()> {
+        if !task.status.is_terminal() {
+            return Err(Error::Usage(
+                "o registro de delegação precisa estar em estado final".into(),
+            ));
+        }
+        let tx = self.write()?;
+        insert_new(&tx, task)?;
+        Self::insert_agent_run(&tx, &task.id, run)?;
+        let mut event = Event::new(
+            "delegate_finished",
+            json!({
+                "status": task.status, "validated": false,
+                "summary": "Delegação encerrada; opinião de um modelo, não uma tarefa validada."
+            }),
+        );
+        event.role = Some(run.role.into());
+        event.agent = Some(run.agent.into());
+        insert_event(&tx, &task.id, &event)?;
+        Ok(tx.commit()?)
+    }
+
     pub fn add_agent_run(&mut self, task_id: &str, run: &AgentRun<'_>) -> Result<()> {
-        self.conn.execute(
+        Self::insert_agent_run(&self.conn, task_id, run)
+    }
+
+    fn insert_agent_run(conn: &Connection, task_id: &str, run: &AgentRun<'_>) -> Result<()> {
+        conn.execute(
             "INSERT INTO agent_runs (task_id, role, agent, model, command_json, cwd, started_at, \
              finished_at, exit_code, timed_out, stdout, stderr, status, changed_files_json) \
              VALUES (?1, ?2, ?3, ?4, '[]', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
@@ -672,24 +693,51 @@ impl Repository {
 
     /// Memórias com mais palavras em comum com o pedido, entre as 100 mais recentes.
     pub fn search_memories(&self, query: &str, limit: usize) -> Result<Vec<String>> {
-        let query = query.to_lowercase();
-        let mut stmt = self
-            .conn
-            .prepare("SELECT content FROM memories ORDER BY id DESC LIMIT 100")?;
-        let contents = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut scored: Vec<(usize, String)> = contents
+        Ok(self
+            .memory_matches(query, &[], limit)?
             .into_iter()
-            .map(|content| {
-                let text = content.to_lowercase();
-                let hits = query.split_whitespace().filter(|w| text.contains(w));
-                (hits.count(), content)
+            .map(|(_, _, content)| content)
+            .collect())
+    }
+
+    pub(crate) fn memory_matches(
+        &self,
+        query: &str,
+        types: &[String],
+        limit: usize,
+    ) -> Result<Vec<(String, Option<String>, String)>> {
+        let query = query.to_lowercase();
+        let mut stmt = self.conn.prepare(
+            "SELECT kind, task_id, content FROM memories \
+             WHERE ?1 = '[]' OR kind IN (SELECT value FROM json_each(?1)) \
+             ORDER BY id DESC LIMIT 100",
+        )?;
+        let contents = stmt
+            .query_map([dumps(types)?], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut scored: Vec<_> = contents
+            .into_iter()
+            .filter_map(|item| {
+                let text = item.2.to_lowercase();
+                let hits = query
+                    .split_whitespace()
+                    .filter(|w| text.contains(w))
+                    .count();
+                (hits > 0).then_some((hits, item))
             })
-            .filter(|(hits, _)| *hits > 0)
             .collect();
         scored.sort_by_key(|(hits, _)| std::cmp::Reverse(*hits));
-        Ok(scored.into_iter().take(limit).map(|(_, c)| c).collect())
+        Ok(scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, item)| item)
+            .collect())
     }
 
     pub fn add_event(&mut self, task_id: &str, event: &Event) -> Result<()> {

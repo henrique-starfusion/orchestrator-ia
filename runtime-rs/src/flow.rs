@@ -72,7 +72,7 @@ impl Models {
 }
 
 /// `codex/default` -> `codex`.
-fn provider(model: &str) -> &str {
+pub(crate) fn provider(model: &str) -> &str {
     model.split('/').next().unwrap_or(model)
 }
 
@@ -115,6 +115,8 @@ pub struct Flow<'a> {
     pub report: &'a mut dyn FnMut(&str),
 }
 
+type GuidanceSelection = (Vec<String>, Vec<String>, Vec<String>);
+
 /// O que uma execução do fluxo acumula.
 struct Run {
     task: TaskRecord,
@@ -128,7 +130,7 @@ struct Run {
     /// Continua de um `Checkpoint`: o plano e os testes de antes já existem.
     resumed: bool,
     tracker: Tracker,
-    guidance: std::cell::RefCell<Option<(Vec<String>, Vec<String>)>>,
+    guidance: std::cell::RefCell<Option<GuidanceSelection>>,
 }
 
 impl Run {
@@ -1173,8 +1175,8 @@ impl Flow<'_> {
             &run.analysis.languages,
             &run.done.changed,
         );
-        let selection = (guidance.rules, guidance.skills);
-        if (!guidance.text.is_empty() || run.guidance.borrow().is_some())
+        let selection = (guidance.rules, guidance.skills, guidance.ignored);
+        if (!guidance.text.is_empty() || !selection.2.is_empty() || run.guidance.borrow().is_some())
             && run.guidance.borrow().as_ref() != Some(&selection)
         {
             let safe = |paths: &[String]| {
@@ -1192,8 +1194,10 @@ impl Flow<'_> {
                     paths.join(", ")
                 }
             };
+            let ignored = safe(&selection.2);
             let data = json!({
-                "summary": format!("Regras selecionadas: {}; skills selecionadas: {}", summary(&rules), summary(&skills)),
+                "summary": format!("Regras selecionadas: {}; skills selecionadas: {}; campos ignorados: {}", summary(&rules), summary(&skills), summary(&ignored)),
+                "ignored_fields": ignored,
                 "selected_rules": rules,
                 "skill_count": skills.len(),
                 "selected_skills": skills,
@@ -1500,7 +1504,7 @@ fn check_cancelled(repo: &Repository, id: &str) -> Result<()> {
 }
 
 /// Nomes na raiz do projeto, para reconhecer tecnologia e caminhos citados no pedido.
-fn root_entries(project: &Path) -> Vec<String> {
+pub(crate) fn root_entries(project: &Path) -> Vec<String> {
     let entries = fs::read_dir(project).into_iter().flatten().flatten();
     let mut names: Vec<String> = entries
         .filter_map(|e| e.file_name().into_string().ok())

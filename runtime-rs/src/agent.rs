@@ -129,7 +129,7 @@ pub enum Activity<'a> {
     },
 }
 
-/// Como `Observer`, para todos os passos. O erro devolvido em `Retry` é ignorado.
+/// Como `Observer`, para todos os passos. Um erro em `Retry` impede a próxima tentativa.
 pub type Watcher<'a> = dyn FnMut(Activity<'_>) -> Result<()> + 'a;
 
 pub fn run(host: &AiHost, job: &Job<'_>, observe: &mut Observer<'_>) -> Result<Outcome> {
@@ -246,9 +246,14 @@ fn converse(
                 format: job.format.map(|format| Format { format }),
             };
             observe(Activity::Waiting { round })?;
+            let mut stopped = None;
             let answer = host.respond(&turn, deadline, &mut |retry| {
-                let _ = observe(Activity::Retry(retry));
+                stopped = observe(Activity::Retry(retry)).err();
+                stopped.is_none()
             });
+            if let Some(error) = stopped {
+                return Err(error);
+            }
             match answer {
                 Ok(answer) => break answer,
                 Err(e)

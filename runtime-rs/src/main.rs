@@ -623,7 +623,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             })
         }
         Command::Mcp { project } => {
-            mcp::serve(project.as_deref(), io::stdin().lock(), io::stdout().lock())?;
+            mcp::serve(project.as_deref(), io::stdin().lock(), io::stdout())?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Launch {

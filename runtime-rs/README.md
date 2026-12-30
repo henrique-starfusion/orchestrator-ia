@@ -97,10 +97,40 @@ claude mcp add orchestrator-ia-rs -- <caminho>/orchestrator-runtime-rs mcp --pro
 | `orchestrator_resume` | Continua uma tarefa cujo processo foi encerrado no meio ou que parou porque o ai-host não respondeu |
 | `orchestrator_cancel` | Cancela |
 | `orchestrator_health` | Confere projeto, endereço, certificado e token |
+| `orchestrator_analyze` | Classifica o pedido e recomenda papéis sem chamar modelos nem criar tarefa |
+| `orchestrator_agents` | Lista os modelos do ai-host, seus provedores e os papéis padrão |
+| `orchestrator_memory_search` | Busca memórias existentes, sem criar banco |
+| `orchestrator_handshake` | Informa versões, identidade do binário e capacidades disponíveis |
+| `orchestrator_delegate` | Pede uma opinião de leitura a um único modelo, como `planner` ou `validator` |
 
 Os nomes são os do servidor em Python. O argumento `workspace` só aceita pastas dentro do
-projeto em que o servidor foi aberto. Faltam `orchestrator_analyze`, `_delegate`,
-`_agents`, `_memory_search` e `_handshake`.
+projeto em que o servidor foi aberto. Para alterar código, use `orchestrator_run`.
+
+Diferenças em relação ao Python:
+
+- `orchestrator_analyze` faz análise estática, sem `confidence`, `recommended_strategy` ou
+  `unknowns`. Não usa `constraints` nem `include_research`.
+- `orchestrator_agents` lista modelos do catálogo do ai-host (`id` e `provider`), não estados
+  e capacidades dos adaptadores locais. Os modelos padrão estão em `default_roles`.
+- `orchestrator_memory_search` filtra `types` antes de limitar os candidatos, retorna 10
+  resultados por padrão (até 50) e oculta segredos antes de cortar cada trecho.
+- `orchestrator_handshake` não anuncia `sessions`. O `code_fingerprint` são os primeiros
+  16 dígitos hexadecimais do SHA-256 do executável.
+- `orchestrator_delegate` passa `context` como dados da consulta. Não retorna `run_id`,
+  `exit_code`, `artifacts` nem `unresolved_issues`. A resposta traz `validated: false`: a
+  conclusão de uma consulta não é uma tarefa aprovada. `timeout_seconds` é 600 por padrão,
+  aceita no mínimo 1 e é limitado a 1800.
+
+A delegação não ocupa o projeto nem entra na fila. O servidor continua atendendo outras
+chamadas e só grava a delegação ao fim, em estado final. Para cancelar, envie
+`notifications/cancelled` com o `requestId` da chamada; a chamada cancelada não recebe
+resposta. Fechar a entrada também cancela delegações pendentes. Uma requisição HTTP já
+em andamento pode continuar até receber resposta ou atingir seu próprio prazo.
+
+Na seleção de regras, os campos de frontmatter ilegíveis aparecem em `ignored_fields`
+no evento `routing_decided`; os campos válidos continuam valendo. Quando o texto excede
+o limite em bytes, as descrições menos relevantes saem primeiro e as de regras
+`alwaysApply` são as últimas a sair.
 
 A tarefa roda em um processo próprio, fora da árvore de quem a pediu: encerrar o servidor
 MCP ou o terminal não a interrompe. No Windows, uma sessão do app do Claude pode proibir que
@@ -242,7 +272,9 @@ se ela terminou com sucesso.
 
 Cada projeto executa uma tarefa por vez. `run` e `orchestrator_run` enfileiram
 por ordem de chegada; use `run --no-queue` ou `queue: false` no MCP para recusar
-se o projeto estiver ocupado. Se a tarefa anterior já terminou e ainda está
+se o projeto estiver ocupado no registro. Se um `run --no-queue` perder a vez
+entre o registro e a admissão, ele vai para a fila em vez de ser recusado.
+Se a tarefa anterior já terminou e ainda está
 soltando a trava, a recusa espera brevemente e, se necessário, pede nova tentativa.
 `run` em primeiro plano mostra a posição na saída
 de erro e espera a vez. `run --background` e `orchestrator_run` voltam com o ID,
@@ -320,7 +352,7 @@ orquestrador do projeto, que as migrações dele o convertem.
 | Skills, regras e agentes do projeto nos prompts | pronto |
 | Aprendizado na memória e execução paralela | falta |
 | Segundo plano, `task status`, `task result`, `health` | pronto |
-| Servidor MCP | executar e acompanhar: pronto; análise, delegação e busca na memória faltam |
+| Servidor MCP | 13 ferramentas disponíveis; recursos, prompts e sessões não implementados |
 | Retomada de tarefa interrompida | pronto |
 | Acompanhamento ao vivo: `task watch` | pronto |
 | Fila FIFO por projeto | pronto; execução paralela por escopo fora do escopo |

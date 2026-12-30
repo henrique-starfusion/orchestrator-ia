@@ -188,6 +188,9 @@ fn command(project: &Path, url: &str) -> Command {
         .env("ORCHESTRATOR_AI_HOST_CONFIG", config)
         .env_remove("ORCHESTRATOR_AI_HOST_URL")
         .env_remove("ORCHESTRATOR_AI_HOST_TOKEN")
+        .env_remove("ORCHESTRATOR_AI_HOST_TOKEN_FILE")
+        .env_remove("ORCHESTRATOR_AI_HOST_CA_FILE")
+        .env_remove("ORCHESTRATOR_CHILD_AGENT")
         .env_remove("ORCHESTRATOR_PROJECT")
         .env_remove("ORCHESTRATOR_WORKSPACE")
         .env_remove("WORKSPACE_FOLDER_PATHS");
@@ -323,7 +326,7 @@ fn kill_worker(project: &Path, id: &str) {
     assert!(output.status.success(), "{pid}: {output:?}");
 }
 
-fn wait_for(what: &str, ready: impl Fn() -> bool) {
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
     let started = Instant::now();
     while !ready() {
         assert!(started.elapsed() < Duration::from_secs(30), "{what}");
@@ -593,7 +596,7 @@ fn a_task_can_be_cancelled_over_mcp() {
 fn speaks_the_protocol() {
     let dir = project();
     let catalog = json!({"data": [{"id": "claude/default"}, {"id": "codex/default"}]});
-    let host = Server::start(vec![(200, catalog)]);
+    let host = Server::start(vec![(200, catalog.clone()), (200, catalog)]);
     let mut client = Client::open(command(dir.path(), &host.url));
     // Um cliente da revisão de 2026 sonda antes de voltar ao `initialize`.
     assert_eq!(
@@ -617,6 +620,20 @@ fn speaks_the_protocol() {
     let tools = client.ask("tools/list", json!({}));
     let tools = tools["result"]["tools"].as_array().unwrap();
     assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
+    assert_eq!(tools.len(), 13);
+    for (name, read_only) in [
+        ("orchestrator_analyze", true),
+        ("orchestrator_agents", true),
+        ("orchestrator_memory_search", true),
+        ("orchestrator_handshake", true),
+        ("orchestrator_delegate", false),
+    ] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("falta {name}"));
+        assert_eq!(tool["annotations"]["readOnlyHint"], read_only, "{name}");
+    }
     let unknown = client.ask("tools/call", json!({"name": "nada"}));
     assert_eq!(unknown["error"]["code"], -32602);
 
@@ -626,6 +643,15 @@ fn speaks_the_protocol() {
         health["ai_host"]["models"],
         json!(["claude/default", "codex/default"])
     );
+    let agents = client.ok("orchestrator_agents", json!({}));
+    assert_eq!(
+        agents["agents"],
+        json!([
+            {"id": "claude/default", "provider": "claude"},
+            {"id": "codex/default", "provider": "codex"}
+        ])
+    );
+    assert_eq!(agents["default_roles"]["executor"], "codex/default");
     host.finish();
 
     let (text, failed) = client.call("orchestrator_status", json!({"task_id": "nenhuma"}));
@@ -637,6 +663,309 @@ fn speaks_the_protocol() {
     let run = json!({"objective": "x", "workspace": outside.path()});
     let (text, failed) = client.call("orchestrator_run", run);
     assert!(failed && text.contains("fora do projeto"), "{text}");
+}
+
+#[test]
+fn mcp_delegate_does_not_wait_for_the_active_run_or_occupy_its_queue() {
+    let dir = project();
+    let path = dir.path();
+    let writer = Server::holding(replies(), 0);
+    let mut client = Client::open(command(path, &writer.url));
+    let task = client.ok("orchestrator_run", json!({"objective": "Grave o valor"}));
+    let id = task["task_id"].as_str().unwrap();
+    wait_for("run ativo no primeiro ai-host", || writer.is_holding());
+
+    let reviewer = Server::start(vec![text("Opinião independente")]);
+    let mut review_client = Client::open(command(path, &reviewer.url));
+    let review = review_client.ok("orchestrator_delegate", json!({
+        "agent": "claude", "role": "validator", "objective": "Revise o projeto", "timeout_seconds": 30
+    }));
+    assert_eq!(review["status"], "completed");
+    assert_eq!(review["validated"], false);
+    assert!(!path.join("valor.txt").exists());
+    let review_id = review["task_id"].as_str().unwrap();
+    assert_ne!(review_id, id);
+    let result = review_client.ok("orchestrator_result", json!({"task_id": review_id}));
+    assert_ne!(result["approved"], true);
+    assert_eq!(reviewer.finish().len(), 1);
+
+    drop(command(path, &writer.url));
+    writer.release();
+    assert_delivered(path, id);
+    assert_eq!(writer.finish().len(), 4);
+}
+
+#[test]
+fn mcp_delegate_persists_a_terminal_record_when_the_deadline_expires() {
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+
+    let dir = project();
+    let host = Server::holding(vec![text("Resposta depois do prazo")], 0);
+    let mut client = Client::open(command(dir.path(), &host.url));
+    let (body, failed) = client.call("orchestrator_delegate", json!({
+        "agent": "claude", "role": "planner", "objective": "Revise o projeto", "timeout_seconds": 1
+    }));
+    assert!(failed, "{body}");
+    let result: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(result["status"], "timeout");
+    assert_eq!(result["timeout_seconds"], 1);
+    assert_eq!(result["validated"], false);
+    let db = database_path(dir.path());
+    let task = Repository::open(&db)
+        .unwrap()
+        .require(result["task_id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(task.status.as_str(), "INCOMPLETE");
+    host.release();
+}
+
+#[test]
+fn mcp_delegate_cancels_on_notification_or_eof() {
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+
+    for notify in [true, false] {
+        let dir = project();
+        let host = Server::holding(vec![text("resposta tardia")], 0);
+        let mut client = Client::open(command(dir.path(), &host.url));
+        let input = client.server.stdin.as_mut().unwrap();
+        writeln!(input, "{}", json!({"jsonrpc":"2.0", "id":"pending", "method":"tools/call", "params":{"name":"orchestrator_delegate", "arguments":{"agent":"claude", "role":"planner", "objective":"Revise o projeto"}}})).unwrap();
+        wait_for("modelo recebeu a consulta", || host.is_holding());
+        if notify {
+            writeln!(input, "{}", json!({"jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":"pending"}})).unwrap();
+        } else {
+            drop(client.server.stdin.take());
+            wait_for("MCP encerrou sem aguardar o modelo", || {
+                client.server.try_wait().unwrap().is_some()
+            });
+        }
+        let db = database_path(dir.path());
+        wait_for("registro final da delegação cancelada", || {
+            Repository::open_read_only(&db)
+                .ok()
+                .flatten()
+                .and_then(|repo| repo.list_tasks(2).ok())
+                .is_some_and(|tasks| tasks.len() == 1 && tasks[0].status.as_str() == "CANCELLED")
+        });
+        host.release();
+        if notify {
+            assert_eq!(client.ask("ping", json!({}))["id"], 7);
+        }
+        assert_eq!(host.finish().len(), 1);
+    }
+}
+
+#[test]
+fn mcp_delegate_keeps_stdio_responsive_and_records_only_at_completion() {
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+
+    let dir = project();
+    let rules = dir.path().join(".cursor/rules");
+    fs::create_dir_all(&rules).unwrap();
+    fs::write(
+        rules.join("review.md"),
+        "---\nalwaysApply: true # revisão\n---",
+    )
+    .unwrap();
+    let review = "- Plano  \r\n  - Etapa\r\n\r\n    cargo test";
+    let host = Server::holding(vec![text(review)], 0);
+    let mut server = command(dir.path(), &host.url);
+    let mut child = server
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn_guarded()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (send, replies) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let receive = || -> Value {
+        let line = replies
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let input = child.stdin.as_mut().unwrap();
+    writeln!(input, "{}", json!({"jsonrpc": "2.0", "id": "review", "method": "tools/call", "params": {"name": "orchestrator_delegate", "arguments": {"agent": "claude", "role": "validator", "objective": "Revise o projeto", "context": {"scope": "marcador de contexto"}}}})).unwrap();
+    wait_for("delegação retida no ai-host", || {
+        if let Ok(early) = replies.try_recv() {
+            panic!("resposta da delegação antes de chegar ao ai-host: {early:?}");
+        }
+        host.is_holding()
+    });
+    let db = database_path(dir.path());
+    assert!(!db.exists());
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+    )
+    .unwrap();
+    assert_eq!(receive()["id"], 1);
+    writeln!(input, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "orchestrator_status", "arguments": {"task_id": "inexistente"}}})).unwrap();
+    let status = receive();
+    assert_eq!(status["id"], 2);
+    assert_eq!(status["result"]["isError"], true);
+    assert!(!db.exists());
+    host.release();
+    let reply = receive();
+    assert_eq!(reply["id"], "review");
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let result: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["validated"], false);
+    assert_eq!(result["summary"], review);
+    let task = Repository::open(&db)
+        .unwrap()
+        .require(result["task_id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(task.status.as_str(), "COMPLETED");
+    let bodies = host.finish();
+    assert!(
+        bodies[0]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains(".cursor/rules/review.md")
+    );
+    assert!(
+        bodies[0]["input"]
+            .to_string()
+            .contains("marcador de contexto")
+    );
+    assert!(!bodies[0]["tools"].to_string().contains("write_file"));
+}
+
+#[test]
+fn mcp_delegate_rejects_write_access_before_connecting_to_the_host() {
+    let dir = project();
+    let path = dir.path();
+    let mut server = command(path, "");
+    server.env("ORCHESTRATOR_AI_HOST_CONFIG", path.join("missing.env"));
+    let mut client = Client::open(server);
+    for (role, read_only) in [("executor", true), ("corrector", true), ("planner", false)] {
+        let (reason, failed) = client.call(
+            "orchestrator_delegate",
+            json!({"agent": "claude", "role": role, "objective": "Revise o projeto", "read_only": read_only}),
+        );
+        assert!(failed && reason.contains("orchestrator_run"), "{reason}");
+    }
+    assert!(!orchestrator_runtime::workspace::database_path(path).exists());
+}
+
+#[test]
+fn mcp_memory_filters_before_limiting_and_hides_before_truncation() {
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+
+    let dir = project();
+    let db = database_path(dir.path());
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    drop(Repository::open(&db).unwrap());
+    let mut conn = rusqlite::Connection::open(db).unwrap();
+    let tx = conn.transaction().unwrap();
+    let insert = "INSERT INTO memories (kind, task_id, content) VALUES (?1, ?2, ?3)";
+    for _ in 0..55 {
+        tx.execute(insert, ("episode", "task-example", "regressão antiga"))
+            .unwrap();
+    }
+    let marker = ["seg", "redo"].concat();
+    let content = format!("regressão {} {marker} fim", "x".repeat(385));
+    assert!(
+        content.find(&marker).unwrap() >= 400
+            || content
+                .chars()
+                .take(400)
+                .collect::<String>()
+                .ends_with("segr")
+    );
+    tx.execute(insert, ("episode", "task-example", &content))
+        .unwrap();
+    for _ in 0..101 {
+        tx.execute(insert, ("other", "unrelated", "regressão recente"))
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(conn);
+
+    let host = Server::start(vec![]);
+    let mut client = Client::open(command(dir.path(), &host.url));
+    let result = client.ok(
+        "orchestrator_memory_search",
+        json!({
+            "query": format!("regressão {marker}"), "types": ["episode"], "limit": 999
+        }),
+    );
+    let entries = result["results"].as_array().unwrap();
+    assert_eq!(entries.len(), 50);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry["kind"] == "episode" && entry["task_id"] == "task-example")
+    );
+    assert!(!result["query"].as_str().unwrap().contains(&marker));
+    let excerpt = entries[0]["content"].as_str().unwrap();
+    assert!(excerpt.chars().count() <= 401);
+    assert!(!excerpt.contains("segr"), "fragmento do segredo no trecho");
+    assert!(host.finish().is_empty());
+}
+
+#[test]
+fn mcp_read_only_tools_work_without_creating_a_database() {
+    let dir = project();
+    let path = dir.path();
+    let mut server = command(path, "");
+    server.env("ORCHESTRATOR_AI_HOST_CONFIG", path.join("missing.env"));
+    let mut client = Client::open(server);
+    let analysis = client.ok(
+        "orchestrator_analyze",
+        json!({"objective": "Corrija um bug em Rust\nAC-001: Teste de regressão passa"}),
+    );
+    assert!(analysis["confidence"].is_null());
+    assert!(
+        analysis["languages"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("rust"))
+    );
+    assert!(
+        !analysis["acceptance_criteria"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(analysis["recommended_roles"]["executor"], "codex/default");
+    assert_eq!(analysis["read_only"], true);
+    let handshake = client.ok("orchestrator_handshake", json!({}));
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../packages/protocol/schemas/handshake.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        handshake["protocol_version"],
+        schema["properties"]["protocol_version"]["const"]
+    );
+    assert_eq!(handshake["runtime_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        handshake["capabilities"],
+        json!(["events", "mcp", "messages", "runs", "tasks"])
+    );
+    use sha2::{Digest, Sha256};
+    let binary = fs::read(env!("CARGO_BIN_EXE_orchestrator-runtime-rs")).unwrap();
+    let expected: String = Sha256::digest(binary)[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(handshake["code_fingerprint"], expected);
+    let search = client.ok("orchestrator_memory_search", json!({"query": "regressão"}));
+    assert_eq!(search["results"], json!([]));
+    assert!(!orchestrator_runtime::workspace::database_path(path).exists());
+    let (reason, failed) = client.call("orchestrator_agents", json!({}));
+    assert!(failed && reason.contains("missing.env"), "{reason}");
 }
 
 #[test]
@@ -1426,6 +1755,36 @@ fn cli_cancel_without_host_warns_only_when_work_is_pending() {
     );
     assert_eq!(query(path, "status", next)["status"], "QUEUED");
     assert!(cancel(next).is_empty());
+}
+
+#[test]
+fn status_without_host_does_not_warn_when_queue_head_has_an_owner() {
+    use orchestrator_runtime::{
+        checkpoint::Owner, models::TaskRecord, repository::Repository, state::TaskState,
+        workspace::database_path,
+    };
+
+    let dir = project();
+    let path = dunce::canonicalize(dir.path()).unwrap();
+    let database = database_path(&path);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&database).unwrap();
+    let mut task = TaskRecord::new("Cabeça da fila", &path.to_string_lossy());
+    task.status = TaskState::Queued;
+    repo.create(&task).unwrap();
+    let owner = Owner::claim(&path, &task.id).unwrap();
+    let mut server = command(&path, "");
+    server
+        .env("ORCHESTRATOR_AI_HOST_CONFIG", path.join("missing.env"))
+        .stderr(Stdio::piped());
+    let mut client = Client::open(server);
+    let status = client.ok("orchestrator_status", json!({"task_id": task.id}));
+    assert_eq!(status["status"], "QUEUED");
+    let output = client.server.wait_with_output().unwrap();
+    drop(owner);
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("não foi iniciada"), "{stderr}");
 }
 
 #[test]

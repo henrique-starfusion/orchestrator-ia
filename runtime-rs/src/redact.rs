@@ -49,7 +49,10 @@ pub(crate) fn plain(text: &str) -> String {
 
 /// `plain`, sem segredos. `token` é o do ai-host.
 pub fn hide(text: &str, token: Option<&str>) -> String {
-    let text = plain(text);
+    hide_plain(&plain(text), token).trim().to_owned()
+}
+
+fn hide_plain(text: &str, token: Option<&str>) -> String {
     // Tudo é procurado no texto original: trocar o token antes estragaria os nomes que as
     // regras reconhecem, e trocá-lo depois deixaria passar um token cortado por elas.
     let mut secrets = Vec::new();
@@ -62,14 +65,14 @@ pub fn hide(text: &str, token: Option<&str>) -> String {
     for (rule, suffix, overlap) in RULES.iter() {
         if *overlap {
             let mut at = 0;
-            while let Some(found) = rule.captures_at(&text, at) {
+            while let Some(found) = rule.captures_at(text, at) {
                 let start = found[1].len() + found.get(1).unwrap().start();
                 secrets.push((start, found.get(0).unwrap().end()));
                 // O espaço anterior ao valor também pode iniciar outra opção sensível.
                 at = start - 1;
             }
         } else {
-            secrets.extend(rule.captures_iter(&text).filter_map(|found| {
+            secrets.extend(rule.captures_iter(text).filter_map(|found| {
                 let end = found.get(0)?.end() - suffix.len();
                 Some((found.get(1)?.end(), end))
             }));
@@ -87,7 +90,31 @@ pub fn hide(text: &str, token: Option<&str>) -> String {
         done = done.max(Some(end));
     }
     shown.push_str(&text[done.unwrap_or(0)..]);
-    shown.trim().to_owned()
+    shown
+}
+
+/// Oculta segredos sem achatar a estrutura de um relato. A passagem global é
+/// usada quando um segredo atravessa linhas; nesse caso prevalece a ocultação.
+pub(crate) fn multiline(text: &str, token: Option<&str>) -> String {
+    let mut lines = String::new();
+    for segment in text.split_inclusive('\n') {
+        let (line, ending) = if let Some(line) = segment.strip_suffix("\r\n") {
+            (line, "\r\n")
+        } else if let Some(line) = segment.strip_suffix('\n') {
+            (line, "\n")
+        } else {
+            (segment, "")
+        };
+        lines.push_str(&hide_plain(&plain(line), token));
+        lines.push_str(ending);
+    }
+    // Compare sem aparar espaços: só a ocultação global deve mudar o resultado.
+    let safe = hide_plain(&plain(text), token);
+    if plain(&lines) == safe {
+        lines
+    } else {
+        safe.trim().to_owned()
+    }
 }
 
 /// `hide` em todos os textos de um JSON.
@@ -210,6 +237,22 @@ mod tests {
         ] {
             assert_eq!(hide(text, Some(FAKE)), text);
         }
+    }
+
+    #[test]
+    fn multiline_hides_secrets_on_and_across_lines() {
+        let inline = format!("- Plano\n  - password: {FAKE}\n    cargo test");
+        assert_eq!(
+            multiline(&inline, None),
+            "- Plano\n  - password: ***\n    cargo test"
+        );
+
+        let split = format!("Plano\r\n  secret: 'primeira parte\r\n  {FAKE}'\r\nFim");
+        let shown = multiline(&split, None);
+        assert!(shown.contains("***"));
+        assert!(!shown.contains("primeira parte"));
+        assert!(!shown.contains(FAKE));
+        assert!(shown.ends_with("Fim"));
     }
 
     #[test]
