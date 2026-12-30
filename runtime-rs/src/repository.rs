@@ -154,7 +154,7 @@ impl QueueBlocker {
                 id,
                 status,
                 hint: if reason == "waiting_for_user" {
-                    ", responda a ela com `resume`"
+                    ", responda a ela com `task resume`"
                 } else {
                     ""
                 },
@@ -362,6 +362,15 @@ impl Repository {
         })?;
         tx.commit()?;
         Ok(warning)
+    }
+
+    pub(crate) fn current_stage(&self, task_id: &str) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        Ok(self.conn.query_row(
+            "SELECT stage FROM subtasks WHERE task_id = ?1 AND status = 'RUNNING' ORDER BY position, id LIMIT 1",
+            [task_id],
+            |row| row.get(0),
+        ).optional()?)
     }
 
     pub(crate) fn list_chain(&self, task_id: &str) -> Result<Vec<Value>> {
@@ -574,34 +583,30 @@ impl Repository {
             return Ok(None);
         };
         let (occupant, _) = occupancy(&self.conn, &task.project_path, id, &adoption_cutoff())?;
-        let global_limit = task
-            .error
-            .as_deref()
-            .and_then(|error| error.strip_prefix("global_limit:"))
-            .and_then(|marker| marker.split_once('|'))
-            .and_then(|(limit, _)| limit.parse().ok())
-            .filter(|&limit| {
-                occupant.is_none()
-                    && crate::server::queue_owner(Path::new(&task.project_path))
-                        .filter(|owner| owner.manages_queue)
-                        .is_some_and(|owner| {
-                            owner
-                                .projects
-                                .iter()
-                                .filter_map(|root| {
-                                    let repo = Self::open_read_only_with_timeout(
-                                        &crate::workspace::database_path(root),
-                                        Duration::from_millis(50),
-                                    )
-                                    .ok()??;
-                                    repo.activity(&root.to_string_lossy())
-                                        .ok()
-                                        .map(|(running, _, _, _)| running)
-                                })
-                                .sum::<usize>()
-                                >= limit
+        let global_limit = if occupant.is_none() {
+            crate::server::queue_owner(Path::new(&task.project_path))
+                .filter(|owner| owner.manages_queue)
+                .and_then(|owner| {
+                    let limit = owner.global_limit?;
+                    let running = owner
+                        .projects
+                        .iter()
+                        .filter_map(|root| {
+                            let repo = Self::open_read_only_with_timeout(
+                                &crate::workspace::database_path(root),
+                                Duration::from_millis(50),
+                            )
+                            .ok()??;
+                            repo.activity(&root.to_string_lossy())
+                                .ok()
+                                .map(|(running, _, _, _)| running)
                         })
-            });
+                        .sum::<usize>();
+                    (running >= limit).then_some(limit)
+                })
+        } else {
+            None
+        };
         Ok(Some(QueuePlace {
             position: index + 1,
             front: occupant.or_else(|| (index > 0).then(|| queued_blocker(&queued[0]))),

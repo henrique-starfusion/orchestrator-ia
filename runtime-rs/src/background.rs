@@ -117,10 +117,7 @@ pub fn start(
         let reason = String::from_utf8_lossy(&output.stderr);
         return Err(Error::Background(reason.trim().to_owned()));
     }
-    let warning = (String::from_utf8_lossy(&output.stdout).trim() == TIED).then_some(
-        "O Windows não deixou separar a tarefa desta sessão: ela pode cair com a \
-         sessão. Se cair, `resume` ou orchestrator_resume continua de onde ela parou.",
-    );
+    let warning = launch_warning(&output.stdout);
     let started = Instant::now();
     loop {
         // Pelo evento, e não pelo estado: uma tarefa retomada volta logo ao que estava.
@@ -144,6 +141,13 @@ pub fn start(
         }
         sleep(Duration::from_millis(50));
     }
+}
+
+fn launch_warning(stdout: &[u8]) -> Option<&'static str> {
+    (String::from_utf8_lossy(stdout).trim() == TIED).then_some(
+        "O Windows não deixou separar a tarefa desta sessão: ela pode cair com a \
+         sessão. Se cair, use `orchestrator_resume` no MCP ou `task resume` na CLI para continuar de onde ela parou.",
+    )
 }
 
 /// Tenta avançar a fila sem esperar o primeiro evento do executor.
@@ -217,10 +221,10 @@ fn advance_unmanaged(project: &Path, ignore: &str) {
     }
 }
 
-pub(crate) fn advance_queue(project: &Path, ignore: &str) -> Result<()> {
+pub(crate) fn advance_queue(project: &Path, ignore: &str) -> Result<bool> {
     let mut repo = Repository::open(&database_path(project))?;
     let Some(task) = repo.claim_next(&project.to_string_lossy(), ignore)? else {
-        return Ok(());
+        return Ok(false);
     };
     keep_stdio_private();
     // Não usa process::run: no Ctrl+C os comandos do executor já foram bloqueados.
@@ -243,7 +247,7 @@ pub(crate) fn advance_queue(project: &Path, ignore: &str) -> Result<()> {
     if launched.is_err() {
         let _ = repo.defer_start(&task.id);
     }
-    launched
+    launched.map(|()| true)
 }
 
 /// Abre `work` desligado deste processo. Falso quando ele continua no mesmo job do Windows.
@@ -309,5 +313,37 @@ fn keep_stdio_private() {
             // SAFETY: os handles são deste processo e seguem abertos; só muda a herança.
             unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Repository, TaskRecord, WhenBusy, advance_queue, database_path, launch_warning};
+
+    #[test]
+    fn advance_queue_reports_no_launch_when_head_is_already_claimed() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let project_path = root.to_string_lossy();
+        let db = database_path(root);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let mut repo = Repository::open(&db).unwrap();
+        let task = TaskRecord::new("Tarefa já reservada para início", &project_path);
+        repo.register(&task, WhenBusy::GlobalLimit(1)).unwrap();
+        let claimed = repo.claim_next(&project_path, "").unwrap().unwrap();
+        assert_eq!(claimed.id, task.id);
+        assert!(
+            !advance_queue(root, "").unwrap(),
+            "uma cabeça já reservada não conta como novo lançamento"
+        );
+    }
+
+    #[test]
+    fn tied_launch_warns_how_to_resume() {
+        let warning = launch_warning(b"tied\r\n").expect("processo vinculado à sessão exige aviso");
+        assert!(warning.contains("pode cair com a sessão"));
+        assert!(warning.contains("orchestrator_resume"));
+        assert!(warning.contains("task resume"));
+        assert_eq!(launch_warning(b""), None);
     }
 }

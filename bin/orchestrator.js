@@ -31,6 +31,7 @@ Installer:
 Disponível no runtime em Rust:
   orchestrator run --prompt "..."
   orchestrator task list|status|result|logs|artifacts|watch|cancel|resume
+  orchestrator resume|cancel <id>   # atalhos para task resume e task cancel
   orchestrator server [--workspace <path>] [--port <n>]
   orchestrator mcp serve [--transport stdio]
   orchestrator agents [--json]
@@ -108,7 +109,7 @@ function parseArgs(argv) {
   const known = new Set([
     'init', 'i', 'install', 'verify', 'update', 'upgrade', 'repair', 'uninstall',
     'status', 'analyze', 'skills', 'global-tools', 'route', 'dispatch', 'legacy',
-    'run', 'task', 'server', 'tools', 'mcp', 'cursor', 'agents', 'health', 'version',
+    'run', 'task', 'resume', 'cancel', 'server', 'tools', 'mcp', 'cursor', 'agents', 'health', 'version',
   ]);
 
   if (known.has(first) || !first.startsWith('-')) {

@@ -23,6 +23,7 @@ const LOCK_FILE: &str = "engine-server.lock";
 pub(crate) struct QueueOwner {
     pub manages_queue: bool,
     pub projects: Vec<PathBuf>,
+    pub global_limit: Option<usize>,
 }
 
 pub(super) fn publish_queue(root: &Path, owner: &QueueOwner) -> io::Result<()> {
@@ -46,6 +47,7 @@ pub(crate) fn queue_owner(root: &Path) -> Option<QueueOwner> {
 }
 const PROBE_LIMIT: Duration = Duration::from_secs(2);
 
+#[derive(Debug)]
 pub(super) enum RegistrationError {
     InUse(Option<SocketAddr>),
     Storage(io::Error),

@@ -105,6 +105,8 @@ test('runtime commands are translated without altering option values', (t) => {
   const sub = path.join(project, 'sub');
   fs.mkdirSync(sub);
   const cases = [
+    [['cancel', 'id'], 'cancel', ['id']],
+    [['resume', 'id', '--message', '--fake-agents'], 'resume', ['id', '--message', '--fake-agents']],
     [['task', 'cancel', 'id'], 'cancel', ['id']],
     [['task', 'resume', 'id', '--message', '--fake-agents'], 'resume', ['id', '--message', '--fake-agents']],
     [['task', 'watch', 'id', '--verbose'], 'task', ['watch', 'id', '--verbose']],
@@ -127,6 +129,27 @@ test('runtime commands are translated without altering option values', (t) => {
     assert.ok(result.stderr.includes('[orchestrator] projeto:'));
     assert.ok(result.stderr.includes('[orchestrator] comando:'));
   }
+});
+
+test('mcp serve uses the current directory for an explicitly empty project', (t) => {
+  const { env, project, run } = fixture(t);
+  env.ORCHESTRATOR_RUNTIME_BIN = process.execPath;
+  fake(project, 'mcp');
+  for (const [flags, args] of [
+    [['--project', ''], ['--project', project]],
+    [['--project='], [`--project=${project}`]],
+  ]) {
+    const result = run('mcp', 'serve', ...flags);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), { args, cwd: fs.realpathSync(project) });
+    assert.match(result.stderr, /\[AVISO\].*--project/);
+    const refused = run('health', ...flags);
+    assert.equal(refused.status, 2, refused.stderr);
+    assert.equal(refused.stdout, '');
+  }
+  const missing = run('mcp', 'serve', '--project');
+  assert.equal(missing.status, 2, missing.stderr);
+  assert.equal(missing.stdout, '');
 });
 
 test('unsupported options are named and refused before spawning', (t) => {
@@ -243,12 +266,14 @@ for (const args of [
   test(`${args.join(' ')} reports not_available without a binary`, (t) => {
     const { env, project, run } = fixture(t);
     env.ORCHESTRATOR_RUNTIME_BIN = path.join(project, 'missing-runtime');
+    const command = args.join(' ');
     const result = run(...args, '--json');
-    const command = args.slice(0, 2).join(' ');
     assert.equal(result.status, 5, result.stderr);
-    const body = JSON.parse(result.stdout);
-    assert.equal(body.error, 'not_available');
-    assert.ok(body.command.startsWith(command));
+    assert.deepEqual(JSON.parse(result.stdout), { error: 'not_available', command });
     assert.ok(result.stderr.includes(command));
+    const plain = run(...args);
+    assert.equal(plain.status, 5, plain.stderr);
+    assert.equal(plain.stdout, '');
+    assert.ok(plain.stderr.includes(command));
   });
 }

@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const packageRoot = path.resolve(__dirname, '..');
-const runtimeCommands = new Set(['run', 'task', 'server', 'mcp', 'cursor', 'agents', 'health']);
+const runtimeCommands = new Set(['run', 'task', 'resume', 'cancel', 'server', 'mcp', 'cursor', 'agents', 'health']);
 const alternatives = new Map([
   ['task create', 'orchestrator run --background --prompt "..." (já inicia a tarefa)'],
   ['task run', 'orchestrator task resume <id> (para tarefa parada ou interrompida)'],
@@ -134,6 +134,10 @@ function tokenize(args, values) {
 
 async function runRuntime({ command, runtimeArgs }) {
   const args = [...runtimeArgs];
+  if (command === 'resume' || command === 'cancel') {
+    args.unshift(command);
+    command = 'task';
+  }
   const hasAction = ['task', 'mcp', 'cursor'].includes(command) && args[0] && !args[0].startsWith('-');
   const action = hasAction ? args.shift() : undefined;
   const key = action ? `${command} ${action}` : command;
@@ -174,7 +178,9 @@ async function runRuntime({ command, runtimeArgs }) {
         || (key === 'mcp serve' && name === '--transport')
         || (command === 'agents' && ((name === '--json' && !inline) || (agentAlias && index === 0)))) continue;
     if (name === '--project' || name === '-ProjectPath') {
-      if (!value) {
+      if (value === '' && key === 'mcp serve' && name === '--project') {
+        console.error('[AVISO] --project vazio em mcp serve; usando o diretório atual.');
+      } else if (!value) {
         fail(2, `Opção ${name} requer um diretório.`);
         return;
       }

@@ -1697,6 +1697,69 @@ fn queued_status_tracks_the_current_blocker_and_cancel_returns() {
     let tail = tail["id"].as_str().unwrap();
     let extra = extra["id"].as_str().unwrap();
     assert_eq!(status(front)["blocked_reason"], "global_limit");
+    // A cabeça pode ter entrado atrás de outra tarefa local. O marcador é
+    // histórico; a resposta deve refletir o teto publicado e a vaga atual.
+    let db = rusqlite::Connection::open(database_path(second.path())).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute(
+        "UPDATE tasks SET error = ?1 WHERE id = ?2",
+        rusqlite::params!["queued_behind:anterior|pos=2", front],
+    )
+    .unwrap();
+    drop(db);
+    let blocked = status(front);
+    assert_eq!(blocked["queue_position"], 1, "{blocked}");
+    assert_eq!(blocked["blocked_reason"], "global_limit", "{blocked}");
+    let message = blocked["message"].as_str().unwrap();
+    assert!(message.contains("teto global de 1"), "{message}");
+    assert!(!message.contains("orchestrator_status"), "{message}");
+
+    // Consultar pelo MCP não pode ocupar uma vaga que o Engine ainda não liberou.
+    let mut mcp = Engine(
+        Command::new(env!("CARGO_BIN_EXE_orchestrator-runtime-rs"))
+            .current_dir(second.path())
+            .env(
+                "ORCHESTRATOR_AI_HOST_CONFIG",
+                config.join("../test-ai-host.env"),
+            )
+            .env_remove("ORCHESTRATOR_AI_HOST_URL")
+            .env_remove("ORCHESTRATOR_AI_HOST_TOKEN")
+            .env_remove("ORCHESTRATOR_AI_HOST_TOKEN_FILE")
+            .env_remove("ORCHESTRATOR_AI_HOST_CA_FILE")
+            .args(["mcp", "--project"])
+            .arg(second.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "orchestrator_status", "arguments": {"task_id": front}}
+    });
+    writeln!(mcp.0.stdin.take().unwrap(), "{request}").unwrap();
+    let mut reply = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(mcp.0.stdout.take().unwrap()),
+        &mut reply,
+    )
+    .unwrap();
+    let envelope: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(envelope["result"]["isError"], false, "{envelope}");
+    let payload: Value =
+        serde_json::from_str(envelope["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["status"], "QUEUED", "{payload}");
+    let db = rusqlite::Connection::open(database_path(second.path())).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let unclaimed: bool = db
+        .query_row(
+            "SELECT json_extract(analysis_json, '$.queue_launch_at') IS NULL FROM tasks WHERE id = ?1",
+            [front],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(unclaimed, "a consulta MCP tomou a tarefa da fila do Engine");
+    drop(db);
     ai.release();
     let deadline = Instant::now() + Duration::from_secs(90);
     while status(front)["status"] != "WAITING_FOR_USER" {

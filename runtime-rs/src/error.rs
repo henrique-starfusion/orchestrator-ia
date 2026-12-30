@@ -31,7 +31,7 @@ pub enum Error {
     AiHost(#[from] crate::ai_host::CallError),
     #[error(
         "A tarefa {id} está em {status} neste projeto; \
-         espere ela terminar{hint}, ou encerre-a com `cancel {id}`."
+         espere ela terminar{hint}, ou encerre-a com `task cancel {id}`."
     )]
     WorkspaceBusy {
         id: String,
@@ -40,13 +40,13 @@ pub enum Error {
     },
     #[error(
         "A tarefa {id} foi interrompida em {status} e ainda ocupa este projeto. \
-         Retome com `resume {id}` ou desista com `cancel {id}`. \
+         Retome com `task resume {id}` ou desista com `task cancel {id}`. \
          No MCP, use `orchestrator_resume` ou `orchestrator_cancel`."
     )]
     WorkspaceInterrupted { id: String, status: TaskState },
     #[error(
         "A tarefa {id} parou em {status} e não dá para retomá-la. \
-         Use `cancel {id}` para liberar o projeto. No MCP, use `orchestrator_cancel`."
+         Use `task cancel {id}` para liberar o projeto. No MCP, use `orchestrator_cancel`."
     )]
     WorkspaceStopped { id: String, status: TaskState },
     #[error(
@@ -74,7 +74,7 @@ pub enum Error {
         reason: &'static str,
         detail: String,
     },
-    /// Os recomeços acabaram: a tarefa para e espera um `resume`.
+    /// Os recomeços acabaram: a tarefa para e espera um `task resume`.
     #[error("{detail}")]
     AiHostUnavailable {
         role: crate::agent::Role,

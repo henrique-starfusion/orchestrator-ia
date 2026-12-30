@@ -265,7 +265,7 @@ pub fn paused(task: &TaskRecord) -> Option<String> {
     (marked && task.status.is_active()).then(|| {
         format!(
             "A tarefa parou porque o ai-host não respondeu. Quando ele voltar, continue com \
-             `resume {}` ou orchestrator_resume.",
+             `task resume {}` ou orchestrator_resume.",
             task.id
         )
     })

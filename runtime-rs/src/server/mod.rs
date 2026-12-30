@@ -113,6 +113,7 @@ impl Engine {
         let owner = host::QueueOwner {
             manages_queue,
             projects,
+            global_limit: Some(self.global_limit),
         };
         for root in &owner.projects {
             if host::publish_queue(root, &owner).is_err() {

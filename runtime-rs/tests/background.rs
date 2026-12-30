@@ -170,11 +170,19 @@ impl Client {
         Self { server, output }
     }
 
-    fn send(&mut self, line: &str) -> Value {
+    fn write(&mut self, line: &str) {
         writeln!(self.server.stdin.as_mut().unwrap(), "{line}").unwrap();
+    }
+
+    fn receive(&mut self) -> Value {
         let mut reply = String::new();
         self.output.read_line(&mut reply).unwrap();
         serde_json::from_str(&reply).unwrap()
+    }
+
+    fn send(&mut self, line: &str) -> Value {
+        self.write(line);
+        self.receive()
     }
 
     fn ask(&mut self, method: &str, params: Value) -> Value {
@@ -364,6 +372,254 @@ fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
 }
 
 #[test]
+fn mcp_status_offers_opt_in_compact_responses_with_a_cursor() {
+    let dir = project();
+    let host = Server::holding(replies(), 0);
+    let mut client = Client::open(command(dir.path(), &host.url));
+    let instructions = client.ask("initialize", json!({"protocolVersion": "2025-11-25"}));
+    let instructions = instructions["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("wait_seconds: 50") && instructions.contains("cursor"));
+    assert!(instructions.contains("Quando o sistema permite separar o processo"));
+    let tools = client.ask("tools/list", json!({}));
+    let tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "orchestrator_status")
+        .unwrap();
+    assert!(
+        tool["description"]
+            .as_str()
+            .unwrap()
+            .contains("wait_seconds: 50")
+    );
+    let properties = &tool["inputSchema"]["properties"];
+    assert_eq!(properties["wait_seconds"]["minimum"], 0);
+    assert_eq!(properties["wait_seconds"]["maximum"], 50);
+    assert_eq!(properties["wait_seconds"]["default"], 0);
+    assert_eq!(properties["cursor"]["type"], "string");
+    assert_eq!(properties["details"]["type"], "boolean");
+    let objective = "Grave o valor em valor.txt para testar o acompanhamento MCP";
+    let started = client.ok("orchestrator_run", json!({"objective": objective}));
+    let message = started["message"].as_str().unwrap();
+    assert!(message.contains("wait_seconds: 50") && message.contains("cursor"));
+    let id = started["task_id"].as_str().unwrap();
+    wait_for("o planejador recebeu a tarefa", || host.is_holding());
+
+    let legacy = client.ok("orchestrator_status", json!({"task_id": id}));
+    assert!(legacy["chain"].is_array(), "{legacy}");
+    assert!(legacy["progress"].is_array(), "{legacy}");
+    assert!(legacy.get("cursor").is_none(), "{legacy}");
+    let compact = client.ok(
+        "orchestrator_status",
+        json!({"task_id": id, "wait_seconds": 0}),
+    );
+    assert!(compact.get("chain").is_none(), "{compact}");
+    assert!(compact.get("progress").is_none(), "{compact}");
+    let cursor = compact["cursor"].as_str().expect("cursor ausente");
+    let detailed = client.ok(
+        "orchestrator_status",
+        json!({"task_id": id, "cursor": cursor, "details": true}),
+    );
+    assert!(detailed["chain"].is_array(), "{detailed}");
+    assert!(detailed["progress"].is_array(), "{detailed}");
+    assert_eq!(detailed["cursor"], cursor);
+    for seconds in [-1, 51] {
+        let (text, failed) = client.call(
+            "orchestrator_status",
+            json!({"task_id": id, "wait_seconds": seconds}),
+        );
+        assert!(failed && text.contains("wait_seconds"), "{text}");
+    }
+    host.release();
+    assert_delivered(dir.path(), id);
+    let terminal = client.ok(
+        "orchestrator_status",
+        json!({"task_id": id, "wait_seconds": 50, "cursor": cursor}),
+    );
+    assert_eq!(terminal["status"], "COMPLETED");
+    assert_ne!(terminal["cursor"], cursor);
+    let requests = host.finish();
+    assert!(requests[0]["input"].to_string().contains(objective));
+}
+
+#[test]
+fn mcp_status_wait_keeps_input_responsive_and_releases_cancelled_slots() {
+    let dir = project();
+    let host = Server::holding(replies(), 0);
+    let mut client = Client::open(command(dir.path(), &host.url));
+    let objective = "Grave o valor em valor.txt para testar esperas simultâneas";
+    let task = client.ok("orchestrator_run", json!({"objective": objective}));
+    let id = task["task_id"].as_str().unwrap();
+    wait_for("o modelo recebeu a tarefa", || host.is_holding());
+    let snapshot = client.ok(
+        "orchestrator_status",
+        json!({"task_id": id, "wait_seconds": 0}),
+    );
+    let request = |request_id| {
+        json!({
+            "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+            "params": {"name": "orchestrator_status", "arguments": {
+                "task_id": id, "wait_seconds": 50, "cursor": snapshot["cursor"]
+            }}
+        })
+    };
+    for request_id in 10..=18 {
+        client.write(&request(request_id).to_string());
+    }
+    let overflow = client.receive();
+    assert_eq!(overflow["id"], 18, "{overflow}");
+    assert_eq!(overflow["result"]["isError"], true, "{overflow}");
+    assert!(
+        overflow["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("8 esperas")
+    );
+    assert_eq!(client.ask("ping", json!({}))["id"], 7);
+    assert_eq!(
+        client.ok("orchestrator_status", json!({"task_id": id}))["status"],
+        snapshot["status"]
+    );
+    for request_id in 10..=17 {
+        client.write(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": request_id}}).to_string());
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "as esperas canceladas não liberaram vagas"
+        );
+        client.write(&request(19).to_string());
+        client.write(&json!({"jsonrpc": "2.0", "id": 20, "method": "ping"}).to_string());
+        let reply = client.receive();
+        if reply["id"] == 20 {
+            break;
+        }
+        assert_eq!(reply["id"], 19, "uma espera cancelada respondeu: {reply}");
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(client.receive()["id"], 20);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(client.server.stdin.take());
+    wait_for("EOF encerra o MCP mesmo com espera ativa", || {
+        client.server.try_wait().unwrap().is_some()
+    });
+    host.release();
+    assert_delivered(dir.path(), id);
+    assert!(host.finish()[0]["input"].to_string().contains(objective));
+}
+
+#[test]
+fn mcp_status_wait_ignores_ordinary_progress_and_detects_changes_since_cursor() {
+    use orchestrator_runtime::{
+        repository::{Event, Repository},
+        workspace::database_path,
+    };
+
+    let dir = project();
+    let objective = "Grave o valor em valor.txt para testar o cursor MCP";
+    let host = Server::holding(replies(), 0);
+    let mut client = Client::open(command(dir.path(), &host.url));
+    let started = client.ok("orchestrator_run", json!({"objective": objective}));
+    let id = started["task_id"].as_str().unwrap();
+    wait_for("o planejador recebeu a tarefa", || host.is_holding());
+    let snapshot = client.ok(
+        "orchestrator_status",
+        json!({"task_id": id, "wait_seconds": 0}),
+    );
+    let request = |request_id, seconds, cursor: &Value| {
+        json!({
+            "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+            "params": {"name": "orchestrator_status", "arguments": {
+                "task_id": id, "wait_seconds": seconds, "cursor": cursor
+            }}
+        })
+    };
+    let payload = |reply: Value, request_id| -> Value {
+        assert_eq!(reply["id"], request_id, "{reply}");
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let start = Instant::now();
+    client.write(&request(10, 2, &snapshot["cursor"]).to_string());
+    let mut repo = Repository::open(&database_path(dir.path())).unwrap();
+    for kind in ["loop_progress", "agent_progress"] {
+        repo.add_event(id, &Event::new(kind, json!({"tool": "read_file"})))
+            .unwrap();
+    }
+    drop(repo);
+    let expired = payload(client.receive(), 10);
+    assert!(start.elapsed() >= Duration::from_millis(1900));
+    assert_eq!(expired["cursor"], snapshot["cursor"]);
+
+    // A mudança ocorreu entre consultas. Mesmo com o estado atual igual,
+    // o cursor anterior não pode esconder as transições intermediárias.
+    let mut repo = Repository::open(&database_path(dir.path())).unwrap();
+    for (from, to) in [
+        ("PLANNING", "WAITING_FOR_USER"),
+        ("WAITING_FOR_USER", "PLANNING"),
+    ] {
+        repo.add_event(
+            id,
+            &Event::new("state_changed", json!({"from": from, "to": to})),
+        )
+        .unwrap();
+    }
+    drop(repo);
+    let start = Instant::now();
+    let caught_up = payload(
+        client.send(&request(12, 50, &expired["cursor"]).to_string()),
+        12,
+    );
+    assert!(start.elapsed() < Duration::from_secs(15));
+    assert_eq!(caught_up["status"], expired["status"]);
+    assert_ne!(caught_up["cursor"], expired["cursor"]);
+
+    let start = Instant::now();
+    client.write(&request(13, 50, &caught_up["cursor"]).to_string());
+    let mut repo = Repository::open(&database_path(dir.path())).unwrap();
+    let mut task = repo.require(id).unwrap();
+    task.iteration += 1;
+    repo.save(&mut task).unwrap();
+    drop(repo);
+    let next_iteration = payload(client.receive(), 13);
+    assert!(start.elapsed() < Duration::from_secs(40));
+    assert_eq!(next_iteration["status"], caught_up["status"]);
+    assert_eq!(next_iteration["current_stage"], caught_up["current_stage"]);
+    assert_eq!(next_iteration["iteration"], task.iteration);
+    assert_ne!(next_iteration["cursor"], caught_up["cursor"]);
+
+    let start = Instant::now();
+    client.write(&request(14, 50, &next_iteration["cursor"]).to_string());
+    let mut repo = Repository::open(&database_path(dir.path())).unwrap();
+    repo.add_event(
+        id,
+        &Event::new(
+            "subtask_started",
+            json!({"stage": next_iteration["current_stage"]}),
+        ),
+    )
+    .unwrap();
+    drop(repo);
+    let next_stage_attempt = payload(client.receive(), 14);
+    assert!(start.elapsed() < Duration::from_secs(40));
+    assert_eq!(next_stage_attempt["status"], next_iteration["status"]);
+    assert_eq!(next_stage_attempt["iteration"], next_iteration["iteration"]);
+    assert_ne!(next_stage_attempt["cursor"], next_iteration["cursor"]);
+
+    let start = Instant::now();
+    client.write(&request(11, 50, &next_stage_attempt["cursor"]).to_string());
+    assert_eq!(client.ask("ping", json!({}))["id"], 7);
+    host.release();
+    let changed = payload(client.receive(), 11);
+    assert!(start.elapsed() < Duration::from_secs(40));
+    assert_ne!(changed["cursor"], next_stage_attempt["cursor"]);
+    assert_delivered(dir.path(), id);
+    assert!(host.finish()[0]["input"].to_string().contains(objective));
+}
+
+#[test]
 fn a_task_outlives_the_mcp_server_that_started_it() {
     let dir = project();
     let host = Server::holding(replies(), 0);
@@ -386,6 +642,58 @@ fn a_task_outlives_the_mcp_server_that_started_it() {
     host.release();
     assert_delivered(dir.path(), id);
     host.finish();
+}
+
+#[test]
+fn executor_advances_queue_while_engine_has_no_ai_host() {
+    let dir = project();
+    let path = dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let host = Server::holding([replies(), replies()].concat(), 0);
+    let mut engine = command(path, &host.url)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env(
+            "ORCHESTRATOR_AI_HOST_CONFIG",
+            home.path().join("absent.env"),
+        )
+        .args(["server", "--port", "0", "--workspace"])
+        .arg(path)
+        .stdout(Stdio::null())
+        .spawn_guarded()
+        .unwrap();
+    let publication = path.join(".orchestrator/runtime/engine-server-queue.json");
+    wait_for("o Engine Server publicou que não despacha a fila", || {
+        assert!(engine.try_wait().unwrap().is_none());
+        fs::read(&publication)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|owner| owner["manages_queue"] == false)
+    });
+
+    let submit = |objective: &str| {
+        let output = command(path, &host.url)
+            .args(["run", "--background", "--json", "--prompt", objective])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        json_of(&output)
+    };
+    let first_objective = "Grave o valor em valor.txt na primeira tarefa";
+    let second_objective = "Grave o valor em valor.txt após o repasse do executor";
+    let first = submit(first_objective);
+    wait_for("a primeira tarefa chegou ao modelo", || host.is_holding());
+    let second = submit(second_objective);
+    assert_eq!(second["status"], "QUEUED", "{second}");
+    host.release();
+    // task status e task result são somente leitura: não podem iniciar a segunda tarefa.
+    assert_delivered(path, first["task_id"].as_str().unwrap());
+    assert_delivered(path, second["task_id"].as_str().unwrap());
+    assert!(engine.try_wait().unwrap().is_none());
+    let requests = host.finish();
+    assert_eq!(requests.len(), 8);
+    assert!(requests[0]["input"].to_string().contains(first_objective));
+    assert!(requests[4]["input"].to_string().contains(second_objective));
 }
 
 #[test]
@@ -589,6 +897,18 @@ fn a_question_is_answered_over_mcp() {
     };
     assert_eq!(status["question"], "Qual formato?");
     assert_eq!(status["options"], json!(["txt", "json"]));
+    let before_wait = Instant::now();
+    let compact = client.ok(
+        "orchestrator_status",
+        json!({"task_id": id, "wait_seconds": 50}),
+    );
+    assert!(before_wait.elapsed() < Duration::from_secs(35));
+    assert_eq!(compact["status"], "WAITING_FOR_USER");
+    assert_eq!(compact["question"], status["question"]);
+    assert_eq!(compact["options"], status["options"]);
+    assert_eq!(compact["next_action"], "orchestrator_message");
+    assert!(compact["cursor"].is_string());
+    assert!(compact.get("chain").is_none());
     let queued = client.ok("orchestrator_run", json!({"objective": "Outra tarefa"}));
     assert_eq!(queued["status"], "QUEUED");
     assert_eq!(queued["blocked_by"], id);
@@ -1358,11 +1678,24 @@ fn an_interrupted_task_continues_from_where_it_stopped() {
 
     wait_for("parte.txt", || host.is_holding());
     assert!(dir.path().join("parte.txt").exists());
+    let before = client.ok(
+        "orchestrator_status",
+        json!({"task_id": id, "wait_seconds": 0}),
+    );
     kill_worker(dir.path(), id);
     host.release();
     wait_for("interrompida", || {
         query(dir.path(), "status", id)["interrupted"] == true
     });
+    let started_wait = Instant::now();
+    let stopped = client.ok(
+        "orchestrator_status",
+        json!({"task_id": id, "wait_seconds": 50, "cursor": before["cursor"]}),
+    );
+    assert!(started_wait.elapsed() < Duration::from_secs(40));
+    assert_eq!(stopped["interrupted"], true);
+    assert_eq!(stopped["next_action"], "orchestrator_resume");
+    assert_ne!(stopped["cursor"], before["cursor"]);
 
     let database = orchestrator_runtime::workspace::database_path(dir.path());
     let runs = database.with_file_name("runs");
@@ -1535,6 +1868,16 @@ fn an_outage_pauses_the_task_and_every_interface_says_so() {
         client.ok("orchestrator_cancel", json!({"task_id": queued_id}))["status"],
         "CANCELLED"
     );
+    let before_wait = Instant::now();
+    let paused = client.ok(
+        "orchestrator_status",
+        json!({"task_id": id, "wait_seconds": 50}),
+    );
+    assert!(before_wait.elapsed() < Duration::from_secs(35));
+    assert_eq!(paused["paused"], true, "{paused}");
+    assert_eq!(paused["next_action"], "orchestrator_resume");
+    assert!(paused["cursor"].is_string());
+    assert!(paused.get("chain").is_none());
     assert_eq!(
         client.ok("orchestrator_status", asked.clone())["paused"],
         true
@@ -2056,6 +2399,63 @@ fn an_interrupted_task_can_be_cancelled() {
 }
 
 #[test]
+fn mcp_cancel_hands_off_unmanaged_queue_before_replying() {
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+
+    let dir = project();
+    let path = dir.path();
+    let question = json!({
+        "status": "needs_decision", "summary": "Escolha o formato", "remaining": [],
+        "question": "Qual formato?", "options": ["txt", "json"],
+    });
+    let host = Server::holding(
+        [text("1. Confirmar o formato"), text(&question.to_string())]
+            .into_iter()
+            .chain(replies())
+            .collect(),
+        2,
+    );
+    let mut client = Client::open(command(path, &host.url));
+    let front = client.ok(
+        "orchestrator_run",
+        json!({"objective": "Confirme o formato da saída"}),
+    );
+    let front = front["task_id"].as_str().unwrap();
+    let lock = path.join(format!(".orchestrator/data/runs/{front}.lock"));
+    wait_for("a tarefa deve esperar resposta sem executor", || {
+        query(path, "status", front)["status"] == "WAITING_FOR_USER" && !lock.exists()
+    });
+    let objective = "Grave o valor em valor.txt depois do cancelamento";
+    let next = client.ok("orchestrator_run", json!({"objective": objective}));
+    assert_eq!(next["status"], "QUEUED");
+    let next = next["task_id"].as_str().unwrap();
+    let repo = Repository::open_read_only(&database_path(path))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        client.ok("orchestrator_cancel", json!({"task_id": front}))["status"],
+        "CANCELLED"
+    );
+    drop(client.server.stdin.take());
+    let row = repo.require(next).unwrap();
+    assert!(
+        row.status.as_str() != "QUEUED"
+            || row
+                .analysis
+                .as_ref()
+                .is_some_and(|analysis| analysis["queue_launch_at"].is_i64()),
+        "o MCP respondeu antes de reservar a próxima tarefa"
+    );
+    wait_for("o repasse chegou ao modelo sem consultar o MCP", || {
+        host.is_holding()
+    });
+    host.release();
+    assert_delivered(path, next);
+    let requests = host.finish();
+    assert!(requests[2]["input"].to_string().contains(objective));
+}
+
+#[test]
 fn cli_cancel_of_interrupted_task_starts_next_without_mcp_polling() {
     let dir = project();
     let path = dir.path();
@@ -2084,6 +2484,53 @@ fn cli_cancel_of_interrupted_task_starts_next_without_mcp_polling() {
     host.release();
     assert_delivered(path, next["task_id"].as_str().unwrap());
     host.finish();
+}
+
+#[test]
+fn rust_cli_accepts_task_resume_and_task_cancel() {
+    let dir = project();
+    let path = dir.path();
+    let question = json!({
+        "status": "needs_decision", "summary": "Escolha o formato", "remaining": [],
+        "question": "Qual formato?", "options": ["txt", "json"],
+    });
+    let host = Server::start(
+        [text("1. Confirmar o formato"), text(&question.to_string())]
+            .into_iter()
+            .chain(replies())
+            .collect(),
+    );
+    let output = command(path, &host.url)
+        .args(["run", "--prompt", "Grave o valor em valor.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let id = text
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert!(
+        text.contains(&format!("task resume {id} --message")),
+        "{text}"
+    );
+    let output = command(path, &host.url)
+        .args(["task", "resume", id, "--message", "txt"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_delivered(path, id);
+    let output = command(path, &host.url)
+        .args(["task", "cancel", id])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("COMPLETED"));
+    let requests = host.finish();
+    assert!(requests[2]["input"].to_string().contains("txt"));
 }
 
 #[test]

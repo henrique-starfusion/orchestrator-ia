@@ -25,6 +25,14 @@ orchestrator health
 
 `mcp serve` sem `--transport` também usa stdio. As configurações existentes não precisam ser regravadas. Compare `orchestrator version --json` com a ferramenta `orchestrator_handshake` para conferir se o processo MCP usa o mesmo binário.
 
+## Acompanhar tarefas pelo MCP
+
+Após `orchestrator_run`, chame `orchestrator_status` com `task_id` e `wait_seconds: 50`. Na chamada seguinte, envie também o `cursor` devolvido para não perder mudanças entre consultas. Não faça consultas em sequência sem espera.
+
+`wait_seconds` aceita inteiros de 0 a 50 (padrão 0). A espera termina quando muda o estado, o estágio ou a volta, quando a tarefa para ou pede uma resposta, ou quando o prazo acaba. Sinais de vida e passos comuns não encerram a espera. Com espera ou cursor, a resposta é curta; use `details: true` para incluir a cadeia e os últimos passos. Sem esses parâmetros, a resposta mantém o formato anterior.
+
+Se `orchestrator_run` informar em `warning` que a tarefa pode cair com a sessão, use `orchestrator_resume` caso isso aconteça.
+
 ## Cursor
 
 Em `orchestrator init` / `install` / `update`, o MCP é configurado **por padrão só no projeto** (`.cursor/mcp.json`, `CursorMcpScope=project`). Use `--cursor-mcp-scope user|both` para também gravar `~/.cursor/mcp.json`. Use `--skip-cursor` para pular.

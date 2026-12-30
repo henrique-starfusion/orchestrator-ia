@@ -16,7 +16,7 @@ Comandos verificados contra `bin/orchestrator.js` e `bin/runtime.js` (roteamento
 ## Instalar num projeto
 
 ```bash
-orchestrator init            # alias de install (bin/orchestrator.js:95)
+orchestrator init            # alias de install, definido por mapCommand
 orchestrator install
 ```
 
@@ -24,7 +24,7 @@ O que o install faz, além de criar `.orchestrator/`: detecta os CLIs no PATH,
 sonda as flags que cada um aceita, gera os adaptadores por vendor, repara hooks
 e valida o resultado. A sequência está detalhada em `arquitetura.md`, camada 2.
 
-Opções que mudam o escopo (mapeadas em `bin/orchestrator.js:225-254`):
+Opções que mudam o escopo (mapeadas por `parseArgs` em `bin/orchestrator.js`):
 
 | Flag | Efeito |
 |---|---|
@@ -89,9 +89,7 @@ recusados explicitamente. Em primeiro plano, Ctrl+C cancela a tarefa e retorna
 130. Em segundo plano, `run` retorna após submeter a tarefa; use `task watch`
 para acompanhá-la.
 
-Em Windows, o validador **codex** é problemático em sandbox; o próprio profile
-documenta o override automático para `danger-full-access`
-(`.orchestrator/agents/profiles/codex.json`, campo `notes`).
+Em Windows, o validador **codex** do runtime Rust é chamado pelo ai-host, não por uma CLI Codex local.
 
 ## Acompanhar uma task
 
@@ -174,4 +172,4 @@ orchestrator uninstall
 ```
 
 Encaminha para `scripts/Uninstall-Orchestrator.ps1` pelo mesmo caminho de
-instalador (`bin/orchestrator.js:137-146` e `372`).
+instalador (`main` e `runInstaller` em `bin/orchestrator.js`).

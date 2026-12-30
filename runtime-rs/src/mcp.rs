@@ -36,11 +36,11 @@ const REVISIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-
 
 const INSTRUCTIONS: &str = "Orquestrador de tarefas de código: planeja, desenvolve, testa, \
 valida com um modelo de outro provedor e corrige. Os arquivos são alterados nesta máquina. \
-Chame orchestrator_run, acompanhe com orchestrator_status no intervalo indicado em \
-next_poll_after_seconds e leia orchestrator_result no fim. Se o projeto estiver ocupado, a tarefa \
-entra na fila por ordem de chegada. orchestrator_status também pode recuperar uma fila parada. \
-A tarefa roda em um processo próprio \
-e continua mesmo que esta sessão termine; se ainda assim cair, use orchestrator_resume. Se ela \
+Chame orchestrator_run e acompanhe com orchestrator_status usando wait_seconds: 50. \
+Em cada nova chamada devolva o cursor recebido; não faça consultas em sequência sem espera. \
+Leia orchestrator_result no fim. A tarefa entra na fila se o projeto estiver ocupado. \
+Quando o sistema permite separar o processo, a tarefa continua após o fim da sessão. \
+Se o campo warning indicar que ela pode cair com a sessão e isso acontecer, use orchestrator_resume. Se ela \
 parar porque o ai-host não respondeu (`paused`), use orchestrator_resume quando ele voltar. \
 Só COMPLETED é sucesso no fluxo normal. Use orchestrator_analyze para classificar um pedido sem \
 executá-lo, orchestrator_agents para consultar modelos, orchestrator_memory_search para consultar \
@@ -48,7 +48,8 @@ memórias existentes e orchestrator_handshake para verificar versões e capacida
 Use orchestrator_delegate somente para pedir uma opinião de leitura a um modelo; não é validação. \
 Para alterar código, use orchestrator_run.";
 
-type ActiveDelegations = Arc<Mutex<HashMap<Value, Arc<AtomicBool>>>>;
+type ActiveCalls = Arc<Mutex<HashMap<Value, Arc<AtomicBool>>>>;
+const MAX_WAITERS: usize = 8;
 const MAX_DELEGATIONS: usize = 4;
 
 struct DelegationSlot(Arc<std::sync::atomic::AtomicUsize>);
@@ -66,7 +67,7 @@ pub fn serve(
     output: impl Write + Send + 'static,
 ) -> Result<()> {
     let output = Arc::new(Mutex::new(output));
-    let active = ActiveDelegations::default();
+    let active = ActiveCalls::default();
     let result = serve_input(project, input, &output, &active);
     for stopped in active.lock().unwrap().values() {
         stopped.store(true, Ordering::Release);
@@ -83,11 +84,12 @@ fn serve_input<W: Write + Send + 'static>(
     project: Option<&str>,
     input: impl BufRead,
     output: &Arc<Mutex<W>>,
-    active: &ActiveDelegations,
+    active: &ActiveCalls,
 ) -> Result<()> {
     let mut executable = Some(std::env::current_exe().and_then(File::open));
     let mut fingerprint = None;
     let slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let waiters = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for line in input.split(b'\n') {
         let line = line?;
         if line.trim_ascii().is_empty() {
@@ -115,6 +117,25 @@ fn serve_input<W: Write + Send + 'static>(
                     output,
                     active,
                     &slots,
+                )
+            }
+            Ok(message)
+                if message["method"] == "tools/call"
+                    && message["params"]["name"] == "orchestrator_status"
+                    && message["params"]["arguments"]["wait_seconds"]
+                        .as_i64()
+                        .is_some_and(|seconds| (1..=50).contains(&seconds)) =>
+            {
+                let Some(id) = message.get("id").cloned() else {
+                    continue;
+                };
+                start_status_wait(
+                    project,
+                    id,
+                    &message["params"]["arguments"],
+                    output,
+                    active,
+                    &waiters,
                 )
             }
             Ok(message) => handle(project, &message, || {
@@ -156,7 +177,7 @@ fn start_delegate<W: Write + Send + 'static>(
     id: Value,
     arguments: &Value,
     output: &Arc<Mutex<W>>,
-    active: &ActiveDelegations,
+    active: &ActiveCalls,
     slots: &Arc<std::sync::atomic::AtomicUsize>,
 ) -> Option<Value> {
     if !(id.is_string() || id.is_i64() || id.is_u64()) {
@@ -236,6 +257,56 @@ fn start_delegate<W: Write + Send + 'static>(
         let (value, failed) = delegation.finish(&started, result);
         if !cancelled {
             let _ = write_reply(&output, delegate_reply(id, value.to_string(), failed));
+        }
+    });
+    None
+}
+
+fn start_status_wait<W: Write + Send + 'static>(
+    project: Option<&str>,
+    id: Value,
+    arguments: &Value,
+    output: &Arc<Mutex<W>>,
+    active: &ActiveCalls,
+    slots: &Arc<std::sync::atomic::AtomicUsize>,
+) -> Option<Value> {
+    if !(id.is_string() || id.is_i64() || id.is_u64()) || active.lock().unwrap().contains_key(&id) {
+        return Some(
+            json!({"id": id, "error": {"code": -32600, "message": "id de chamada inválido ou já em uso"}}),
+        );
+    }
+    if slots.load(Ordering::Acquire) >= MAX_WAITERS {
+        return Some(delegate_reply(
+            id,
+            format!("Limite de {MAX_WAITERS} esperas simultâneas de status atingido."),
+            true,
+        ));
+    }
+    slots.fetch_add(1, Ordering::AcqRel);
+    let slot = DelegationSlot(slots.clone());
+    let stopped = Arc::new(AtomicBool::new(false));
+    active.lock().unwrap().insert(id.clone(), stopped.clone());
+    let (project, arguments, active, output) = (
+        project.map(str::to_owned),
+        arguments.clone(),
+        active.clone(),
+        output.clone(),
+    );
+    thread::spawn(move || {
+        let result = task_status(project.as_deref(), &arguments, Some(&stopped));
+        let cancelled = {
+            let mut active = active.lock().unwrap();
+            let cancelled = stopped.load(Ordering::Acquire);
+            drop(slot);
+            active.remove(&id);
+            cancelled
+        };
+        if !cancelled {
+            let (text, failed) = match result {
+                Ok(value) => (value.to_string(), false),
+                Err(error) => (error.to_string(), true),
+            };
+            let _ = write_reply(&output, delegate_reply(id, text, failed));
         }
     });
     None
@@ -406,10 +477,16 @@ fn tools() -> Value {
         ),
         tool(
             "orchestrator_status",
-            "Estado de uma tarefa, passo em andamento e há quanto tempo ele roda (`current_step` e `current_suite_step`), últimos passos e há quanto tempo ela deu sinal \
-             de vida. Traz a pergunta quando a tarefa espera uma decisão e a posição quando está na fila. Pode iniciar a próxima tarefa se a fila estiver parada.",
+            "Acompanhe uma tarefa com wait_seconds: 50 e devolva o cursor da resposta anterior, \
+             sem consultas em sequência. A espera termina com uma mudança de estado, etapa ou volta, \
+             quando a tarefa para ou quando o prazo vence. Use details: true para incluir a cadeia \
+             e os últimos passos. Traz a pergunta quando a tarefa espera uma decisão e a posição na fila.",
             false,
-            task(json!({})),
+            task(json!({
+                "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 50, "default": 0},
+                "cursor": text("Cursor opaco devolvido pela consulta anterior desta tarefa."),
+                "details": {"type": "boolean", "description": "Inclui a cadeia e os últimos passos."},
+            })),
             json!(["task_id"])
         ),
         tool(
@@ -517,11 +594,7 @@ fn call(project: Option<&str>, name: &str, arguments: &Value) -> Option<Result<V
         "orchestrator_health" => {
             locate(project, arguments["workspace"].as_str()).map(|project| health(&project))
         }
-        "orchestrator_status" => on_task(project, arguments, |repo, project, a| {
-            repo.require(&a.task_id)?;
-            background::advance(project, "");
-            view::status(repo, project, &a.task_id)
-        }),
+        "orchestrator_status" => task_status(project, arguments, None),
         "orchestrator_events" => on_task(project, arguments, |repo, _, a| {
             let limit = a.limit.unwrap_or(100).clamp(1, 500);
             view::events(repo, &a.task_id, a.since_sequence, limit)
@@ -545,8 +618,12 @@ fn call(project: Option<&str>, name: &str, arguments: &Value) -> Option<Result<V
                 reason => reason,
             };
             let task = checkpoint::cancel(repo, project, &a.task_id, reason)?;
-            let root = project.to_owned();
-            thread::spawn(move || background::hand_over(&root));
+            if crate::server::queue_owner(project).is_some_and(|owner| owner.manages_queue) {
+                let root = project.to_owned();
+                thread::spawn(move || background::hand_over(&root));
+            } else {
+                background::hand_over(project);
+            }
             Ok(json!({"task_id": task.id, "status": task.status}))
         }),
         _ => return None,
@@ -827,6 +904,66 @@ fn locate(project: Option<&str>, asked: Option<&str>) -> Result<PathBuf> {
     )))
 }
 
+#[derive(Deserialize)]
+struct StatusArgs {
+    task_id: String,
+    workspace: Option<String>,
+    wait_seconds: Option<i64>,
+    cursor: Option<String>,
+    details: Option<bool>,
+}
+
+fn task_status(
+    project: Option<&str>,
+    arguments: &Value,
+    stopped: Option<&AtomicBool>,
+) -> Result<Value> {
+    let args: StatusArgs = parse(arguments)?;
+    let seconds = args.wait_seconds.unwrap_or_default();
+    if !(0..=50).contains(&seconds) {
+        return Err(Error::Usage("wait_seconds deve estar entre 0 e 50".into()));
+    }
+    let previous = args
+        .cursor
+        .as_deref()
+        .map(|text| view::StatusCursor::decode(text, &args.task_id))
+        .transpose()?;
+    let project = locate(project, args.workspace.as_deref())?;
+    let database = workspace::database_path(&project);
+    let repo = Repository::open_read_only_with_timeout(&database, Duration::from_millis(50))?
+        .ok_or_else(|| Error::TaskNotFound(args.task_id.clone()))?;
+    repo.require(&args.task_id)?;
+    background::advance(&project, "");
+    if args.wait_seconds.is_none() && args.cursor.is_none() && args.details.is_none() {
+        return view::status(&repo, &project, &args.task_id);
+    }
+    let deadline = Instant::now() + Duration::from_secs(seconds as u64);
+    let mut baseline = previous;
+    loop {
+        if stopped.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(Error::CancelRequested);
+        }
+        let cursor = view::status_cursor(&repo, &project, &args.task_id)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if cursor.ready()
+            || left.is_zero()
+            || baseline
+                .as_ref()
+                .is_some_and(|previous| previous != &cursor)
+        {
+            return view::status_with_cursor(
+                &repo,
+                &project,
+                &args.task_id,
+                &cursor,
+                args.details == Some(true),
+            );
+        }
+        baseline.get_or_insert(cursor);
+        thread::sleep(left.min(Duration::from_millis(100)));
+    }
+}
+
 fn on_task(
     project: Option<&str>,
     arguments: &Value,
@@ -868,10 +1005,19 @@ fn run(project: Option<&str>, arguments: &Value) -> Result<Value> {
         }
     })?;
     match submission.place {
-        Some(place) => Ok(view::queued_status(&submission.task.id, &place)),
+        Some(place) => {
+            let mut status = view::queued_status(&submission.task.id, &place);
+            status["message"] = json!(format!(
+                "{} {FOLLOW_STATUS}",
+                status["message"].as_str().unwrap_or_default()
+            ));
+            Ok(status)
+        }
         None => Ok(started_status(submission.task, submission.warning)),
     }
 }
+
+const FOLLOW_STATUS: &str = "Acompanhe com orchestrator_status usando wait_seconds: 50. Devolva o cursor recebido na próxima chamada; não consulte em sequência sem espera. Leia orchestrator_result no fim.";
 
 fn started(repo: &Repository, project: &Path, task: &crate::models::TaskRecord) -> Result<Value> {
     let (task, warning) = background::start(repo, project, task)?;
@@ -882,7 +1028,7 @@ fn started_status(task: crate::models::TaskRecord, warning: Option<&str>) -> Val
     json!({
         "task_id": task.id, "status": task.status, "error": task.error, "warning": warning,
         "models": crate::flow::Models::of(&task.constraints),
-        "message": "Acompanhe com orchestrator_status e leia orchestrator_result no fim.",
+        "message": FOLLOW_STATUS,
         "next_poll_after_seconds": 30,
     })
 }

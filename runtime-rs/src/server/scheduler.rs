@@ -34,6 +34,10 @@ fn next_after<'a, T>(
     items[split..].iter().chain(&items[..split])
 }
 
+fn handoff_first<T>(candidates: impl Iterator<Item = T>, launch: impl FnMut(T) -> bool) {
+    candidates.into_iter().any(launch);
+}
+
 impl State {
     fn free(&self, activity: &Activity, limit: usize) -> usize {
         let occupied = activity
@@ -180,18 +184,17 @@ impl Scheduler {
             let state = self.state.lock().unwrap();
             (state.cursor.clone(), state.failed.clone())
         };
-        for (workspace, id) in next_after(&activity.ready, cursor.as_deref()) {
-            if failed.contains_key(&(workspace.id.clone(), id.clone())) {
-                continue;
-            }
-            match background::advance_queue(&workspace.root, "") {
-                Ok(()) => break,
-                Err(error) => eprintln!(
+        let candidates = next_after(&activity.ready, cursor.as_deref())
+            .filter(|(workspace, id)| !failed.contains_key(&(workspace.id.clone(), id.clone())));
+        handoff_first(candidates, |(workspace, _)| {
+            background::advance_queue(&workspace.root, "").unwrap_or_else(|error| {
+                eprintln!(
                     "[AVISO] não foi possível repassar a fila: {}",
                     background::safe_start_error(&error, Some(&host))
-                ),
-            }
-        }
+                );
+                false
+            })
+        });
     }
 
     pub fn run(&self, engine: &Engine) {
@@ -238,5 +241,78 @@ impl Scheduler {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        models::TaskRecord,
+        repository::{Repository, WhenBusy},
+        server::host::ReservedWorkspace,
+        workspace::database_path,
+    };
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        sync::atomic::{AtomicBool, AtomicUsize},
+    };
+
+    #[test]
+    fn exit_handoff_skips_projects_that_did_not_launch() {
+        let mut attempted = Vec::new();
+        handoff_first([false, false, true, true].into_iter(), |launched| {
+            attempted.push(launched);
+            launched
+        });
+        assert_eq!(attempted, [false, false, true]);
+    }
+
+    #[test]
+    fn admission_leaves_a_slot_for_an_already_waiting_workspace() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let first_workspace = Arc::new(
+            ReservedWorkspace::acquire(first.path().to_owned())
+                .unwrap()
+                .publish(address, true)
+                .unwrap(),
+        );
+        let second_workspace = Arc::new(
+            ReservedWorkspace::acquire(second.path().to_owned())
+                .unwrap()
+                .publish(address, false)
+                .unwrap(),
+        );
+        let task = TaskRecord::new("Tarefa já na fila", &first.path().to_string_lossy());
+        let db = database_path(first.path());
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        Repository::open(&db)
+            .unwrap()
+            .register(&task, WhenBusy::GlobalLimit(1))
+            .unwrap();
+        let mut engine = Engine {
+            address,
+            fingerprint: String::new(),
+            primary: first_workspace.id.clone(),
+            workspaces: Mutex::new(BTreeMap::from([
+                (first_workspace.id.clone(), first_workspace),
+                (second_workspace.id.clone(), second_workspace.clone()),
+            ])),
+            registration: Mutex::new(()),
+            stopping: Arc::new(AtomicBool::new(false)),
+            work: Mutex::new(0),
+            global_limit: 1,
+            scheduler: Scheduler::default(),
+            activity_cache: Mutex::new(BTreeMap::new()),
+            queue_publication: Mutex::new(None),
+            websockets: AtomicUsize::new(0),
+            last_request: Mutex::new(Instant::now()),
+        };
+        assert_eq!(engine.activity().ready.len(), 1);
+        assert!(engine.scheduler.admit(&engine, &second_workspace).is_none());
+        engine.global_limit = 2;
+        assert!(engine.scheduler.admit(&engine, &second_workspace).is_some());
     }
 }

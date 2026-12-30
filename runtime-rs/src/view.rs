@@ -11,6 +11,7 @@ use crate::{
     state::TaskState,
 };
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{path::Path, thread::sleep, time::Duration};
 
@@ -149,13 +150,13 @@ pub fn queue_message(place: &QueuePlace) -> String {
     let id = &front.id;
     let action = match front.reason {
         "waiting_for_user" => format!(
-            "Espera resposta: use `resume {id} --message` ou `orchestrator_message`, ou `cancel {id}`."
+            "Espera resposta: use `task resume {id} --message` ou `orchestrator_message`, ou `task cancel {id}`."
         ),
-        "interrupted" => format!("Foi interrompida: use `resume {id}` ou `cancel {id}`."),
+        "interrupted" => format!("Foi interrompida: use `task resume {id}` ou `task cancel {id}`."),
         "paused" => format!(
-            "Parou por falta do ai-host: use `resume {id}` quando ele voltar, ou `cancel {id}`."
+            "Parou por falta do ai-host: use `task resume {id}` quando ele voltar, ou `task cancel {id}`."
         ),
-        "stopped" => format!("Parou sem ponto de retomada: use `cancel {id}`."),
+        "stopped" => format!("Parou sem ponto de retomada: use `task cancel {id}`."),
         "starting" => "Está iniciando.".into(),
         "finishing" => "Está liberando o projeto.".into(),
         "queued" => "Também está na fila.".into(),
@@ -182,11 +183,98 @@ pub fn queued_status(id: &str, place: &QueuePlace) -> Value {
     })
 }
 
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct StatusCursor {
+    version: u8,
+    task_id: String,
+    state: TaskState,
+    iteration: i64,
+    stage: Option<String>,
+    transition: Option<i64>,
+    stage_started: Option<i64>,
+    pub(crate) interrupted: bool,
+    pub(crate) paused: bool,
+}
+
+impl StatusCursor {
+    pub(crate) fn decode(text: &str, id: &str) -> Result<Self> {
+        serde_json::from_str::<Self>(text)
+            .ok()
+            .filter(|cursor| cursor.version == 1 && cursor.task_id == id)
+            .ok_or_else(|| crate::Error::Usage("cursor inválido para esta tarefa".into()))
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.state.is_terminal()
+            || self.state == TaskState::WaitingForUser
+            || self.interrupted
+            || self.paused
+    }
+}
+
+pub(crate) fn status_cursor(repo: &Repository, project: &Path, id: &str) -> Result<StatusCursor> {
+    let task = repo.require(id)?;
+    let interrupted = is_interrupted(project, &task);
+    Ok(StatusCursor {
+        version: 1,
+        task_id: task.id.clone(),
+        state: task.status,
+        iteration: task.iteration,
+        stage: repo.current_stage(id)?,
+        transition: repo
+            .last_event(id, "state_changed")?
+            .map(|event| event.sequence),
+        stage_started: repo
+            .last_event(id, "subtask_started")?
+            .map(|event| event.sequence),
+        interrupted,
+        paused: interrupted && checkpoint::paused(&task).is_some(),
+    })
+}
+
+pub(crate) fn status_with_cursor(
+    repo: &Repository,
+    project: &Path,
+    id: &str,
+    cursor: &StatusCursor,
+    details: bool,
+) -> Result<Value> {
+    let mut out = status_inner(repo, project, id, details)?;
+    if !details {
+        out["iteration"] = json!(cursor.iteration);
+        if out.get("queue_position").is_none() {
+            out["queue_position"] = Value::Null;
+        }
+    }
+    let next_action = if cursor.state.is_terminal() {
+        "orchestrator_result"
+    } else if cursor.state == TaskState::WaitingForUser {
+        "orchestrator_message"
+    } else if cursor.paused || cursor.interrupted {
+        "orchestrator_resume"
+    } else if matches!(
+        out["blocked_reason"].as_str(),
+        Some("waiting_for_user" | "paused" | "interrupted" | "stopped")
+    ) {
+        "Verifique a tarefa da frente indicada na mensagem."
+    } else {
+        "Chame orchestrator_status com wait_seconds: 50 e este cursor."
+    };
+    out["next_action"] = json!(next_action);
+    out["cursor"] = json!(serde_json::to_string(cursor)?);
+    Ok(out)
+}
+
 pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
+    status_inner(repo, project, id, true)
+}
+
+fn status_inner(repo: &Repository, project: &Path, id: &str, details: bool) -> Result<Value> {
     let mut task = repo.require(id)?;
     if task.status == TaskState::Queued {
         if let Some(place) = repo.queue_place(id)? {
-            return Ok(queued_status(id, &place));
+            let out = queued_status(id, &place);
+            return Ok(if details { out } else { compact_status(out) });
         }
         task = repo.require(id)?;
     }
@@ -259,6 +347,20 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
             ),
         },
     };
+    if !details {
+        let mut out = json!({
+            "task_id": task.id, "status": task.status, "terminal": terminal,
+            "interrupted": interrupted, "paused": paused.is_some(), "message": message,
+            "iteration": task.iteration, "current_stage": repo.current_stage(id)?,
+            "current_step": if suite_step.is_null() { step } else { suite_step },
+            "queue_position": null,
+        });
+        if waiting {
+            out["question"] = analysis["user_question"].clone();
+            out["options"] = analysis["user_options"].clone();
+        }
+        return Ok(out);
+    }
     let chain = repo.list_chain(id)?;
     let current_stage = chain
         .iter()
@@ -299,6 +401,26 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
         out["options"] = analysis["user_options"].clone();
     }
     Ok(out)
+}
+
+fn compact_status(mut out: Value) -> Value {
+    if let Some(fields) = out.as_object_mut() {
+        fields.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "task_id"
+                    | "status"
+                    | "terminal"
+                    | "current_stage"
+                    | "current_step"
+                    | "queue_position"
+                    | "blocked_reason"
+                    | "blocked_by"
+                    | "message"
+            )
+        });
+    }
+    out
 }
 
 pub fn events(repo: &Repository, id: &str, since: i64, limit: usize) -> Result<Value> {

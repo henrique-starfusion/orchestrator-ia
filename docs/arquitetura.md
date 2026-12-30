@@ -90,14 +90,14 @@ decide para onde encaminhar.
   runtime Rust. Os subcomandos legados sem paridade são recusados pelo launcher.
 - Todo o resto (`install`, `update`, `verify`, `repair`, `uninstall`, `status`,
   `analyze`, `global-tools`, `route`, `dispatch`, `legacy`) vai para o
-  PowerShell (`runInstaller`, `bin/orchestrator.js:372`).
+  PowerShell (`runInstaller` em `bin/orchestrator.js`).
 
 Duas decisões defensivas importam para operação:
 
 - **Rust**: procura `ORCHESTRATOR_RUNTIME_BIN`, depois o binário de release do
   pacote e por fim `~/.orchestrator-ia/bin`. Não consulta o PATH e não recorre ao Python.
 - **PowerShell**: tenta o nome nu e depois caminhos absolutos em
-  `System32` e `Sysnative` (`findPowerShell`, `bin/orchestrator.js:272-294`),
+  `System32` e `Sysnative` (`findPowerShell` em `bin/orchestrator.js`),
   porque shells de agente chegam com PATH incompleto.
 
 O launcher passa os argumentos diretamente ao executável, sem shell, e envia
@@ -303,4 +303,4 @@ O detalhe tabela a tabela está em `dados.md`.
    `TaskRepository.transition` (`tasks/repository.py:235`), que revalida o
    estado no banco antes de gravar.
 4. **O instalador nunca é chamado pelo runtime**: o wrapper Node escolhe um ou
-   outro, nunca os dois na mesma invocação (`bin/orchestrator.js:431-443`).
+   outro, nunca os dois na mesma invocação (`main` em `bin/orchestrator.js`).

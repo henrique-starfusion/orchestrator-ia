@@ -63,7 +63,7 @@ enum Command {
         #[arg(long)]
         project: Option<String>,
     },
-    /// Consulta tarefas, sem alterar nada.
+    /// Consulta, retoma ou cancela tarefas.
     #[command(subcommand)]
     Task(TaskCommand),
     /// Confere o projeto e o acesso ao ai-host, sem usar um modelo.
@@ -135,6 +135,20 @@ struct RunOptions {
 
 #[derive(Subcommand)]
 enum TaskCommand {
+    /// Continua uma tarefa parada ou que espera uma resposta.
+    Resume {
+        task_id: String,
+        #[arg(long, allow_hyphen_values = true)]
+        message: Option<String>,
+        #[command(flatten)]
+        options: RunOptions,
+    },
+    /// Cancela uma tarefa.
+    Cancel {
+        task_id: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
     List {
         #[arg(long)]
         project: Option<String>,
@@ -574,7 +588,11 @@ fn print_summary(summary: &Summary) -> Result<()> {
         for option in analysis["user_options"].as_array().into_iter().flatten() {
             writeln!(out, "- {}", option.as_str().unwrap_or_default())?;
         }
-        writeln!(out, "responda com: resume {} --message \"...\"", task.id)?;
+        writeln!(
+            out,
+            "responda com: task resume {} --message \"...\"",
+            task.id
+        )?;
     }
     if let Some(message) = &summary.paused {
         writeln!(out, "\n{message}")?;
@@ -613,7 +631,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             task_id,
             message,
             options,
-        } => execute(options, WhenBusy::Refuse, |repo, project, options| {
+        }
+        | Command::Task(TaskCommand::Resume {
+            task_id,
+            message,
+            options,
+        }) => execute(options, WhenBusy::Refuse, |repo, project, options| {
             let mut task = match message {
                 Some(message) => request::answer(repo, &task_id, &message)?,
                 None => checkpoint::interrupted(repo, project, &task_id)?,
@@ -681,7 +704,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             project,
             fresh,
         } => work(&task_id, &project, fresh),
-        Command::Cancel { task_id, project } => {
+        Command::Cancel { task_id, project }
+        | Command::Task(TaskCommand::Cancel { task_id, project }) => {
             let project = workspace::resolve_project(project.as_deref())?;
             let database = workspace::database_path(&project);
             if !database.is_file() {
@@ -703,6 +727,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
 fn query(command: TaskCommand) -> Result<ExitCode> {
     let missing = |id: &str| Error::TaskNotFound(id.to_owned());
     let shown = match command {
+        TaskCommand::Resume { .. } | TaskCommand::Cancel { .. } => {
+            unreachable!("operações de escrita são tratadas antes da consulta")
+        }
         TaskCommand::Watch {
             task_id,
             project,

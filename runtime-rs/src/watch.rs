@@ -1,5 +1,5 @@
 //! Acompanhamento ao vivo. O fluxo grava eventos no banco e este leitor os transforma em
-//! linhas, para `task watch`, para `run` e `resume` em primeiro plano e para o log de `work`.
+//! linhas, para `task watch`, para `run` e `task resume` em primeiro plano e para o log de `work`.
 
 use crate::{
     Error, Result,
@@ -352,15 +352,15 @@ pub fn follow(repo: &Repository, project: &Path, id: &str, options: &Options) ->
     notice(&match end {
         End::Completed | End::Failed => format!("tarefa {id} terminou: {}", task.status),
         End::Question => format!(
-            "a tarefa espera uma resposta: veja a pergunta com `task status {id}` e responda com `resume {id} --message`"
+            "a tarefa espera uma resposta: veja a pergunta com `task status {id}` e responda com `task resume {id} --message`"
         ),
         End::Paused => checkpoint::paused(&task)
-            .unwrap_or_else(|| format!("a tarefa parou; continue com `resume {id}`")),
+            .unwrap_or_else(|| format!("a tarefa parou; continue com `task resume {id}`")),
         End::Dead if checkpoint::can_recover(project, id, task.iteration) => {
-            format!("o processo da tarefa morreu; continue de onde parou com `resume {id}`")
+            format!("o processo da tarefa morreu; continue de onde parou com `task resume {id}`")
         }
         End::Dead => format!(
-            "o processo da tarefa morreu e não há ponto para `resume`; encerre-a com `cancel {id}`"
+            "o processo da tarefa morreu e não há ponto para `task resume`; encerre-a com `task cancel {id}`"
         ),
         End::TimedOut => format!("parei de acompanhar; a tarefa continua em {}", task.status),
     })?;

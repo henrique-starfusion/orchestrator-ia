@@ -72,6 +72,9 @@ orchestrator task logs <id>
 orchestrator task artifacts <id>
 ```
 
+`orchestrator resume <id>` e `orchestrator cancel <id>` são atalhos para
+`orchestrator task resume <id>` e `orchestrator task cancel <id>`.
+
 Opções de `run`: `--project`, `--max-iterations`, `--timeout`, `--planner`, `--executor`, `--validator`, `--json`, `--background` e `--no-queue`. A CLI aceita `--profile balanced` e `--verbose` por compatibilidade; outros perfis e opções como `--dry-run`, `--scope`, `--loop` e `--fake-agents` são recusados.
 
 Use `task status <id> --text` para ver a cadeia de estágios em texto, com uma
@@ -436,7 +439,11 @@ Resultado em `.orchestrator/agents/probe-results.json`.
 |---|---|
 | 0 | Sucesso |
 | 1 | Erro de execução, preflight, validação ou comparação inválida (upgrade) |
-| 2 | Comando inválido |
+| 2 | Comando ou argumento inválido |
+| 3 | Tarefa à espera de resposta |
+| 4 | ai-host não respondeu; no wrapper `orchestrator`, também indica que o runtime ou o PowerShell necessário não foi encontrado |
+| 5 | Comando indisponível no runtime Rust |
+| 130 | Operação interrompida por Ctrl+C |
 | 6 | `.orchestrator/VERSION` > `VERSION` do pacote |
 
 ---

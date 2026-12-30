@@ -99,7 +99,7 @@ pub struct Summary {
     /// Relato do último executor.
     pub report: String,
     pub warnings: BTreeSet<String>,
-    /// Preenchido quando a tarefa parou à espera do ai-host e `resume` a continua.
+    /// Preenchido quando a tarefa parou à espera do ai-host e `task resume` a continua.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused: Option<String>,
 }
@@ -338,7 +338,7 @@ impl Flow<'_> {
             }
             return Err(Error::Usage(format!(
                 "a tarefa {} caiu sem deixar um ponto de retomada. O que ela alterou está no \
-                 projeto; encerre-a com `cancel {0}` e peça de novo",
+                 projeto; encerre-a com `task cancel {0}` e peça de novo",
                 task.id
             )));
         };

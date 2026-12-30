@@ -23,6 +23,10 @@ modelos canônicos.
 
 ## Suíte do runtime (pytest)
 
+Apesar de pertencer à suíte Python, `test_0489_engine_server.py` precisa do
+binário do runtime Rust. Na raiz do repositório, compile-o antes de rodar o
+pytest: `cargo build --release --manifest-path runtime-rs/Cargo.toml`.
+
 Configuração em `runtime/pyproject.toml`, seção `tool.pytest.ini_options`:
 `asyncio_mode = "auto"`, `testpaths = ["tests"]`, `pythonpath = ["src"]`.
 Dependências de desenvolvimento: `pytest>=8.0` e `pytest-asyncio>=0.23`.

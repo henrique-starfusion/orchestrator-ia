@@ -89,8 +89,8 @@ resultados nem escreve em `.wolf`.
 cargo build --release
 orchestrator-runtime-rs run --prompt "..."            # o fluxo inteiro
 orchestrator-runtime-rs run --background --prompt "..." # volta logo; a tarefa segue sozinha
-orchestrator-runtime-rs resume <id> --message "..."   # responde a uma pergunta e continua
-orchestrator-runtime-rs cancel <id>
+orchestrator-runtime-rs task resume <id> --message "..."   # responde a uma pergunta e continua
+orchestrator-runtime-rs task cancel <id>
 orchestrator-runtime-rs agent run --role executor --model claude/default --prompt "..."
 orchestrator-runtime-rs task list|status|result|logs|artifacts <id>  # somente leitura
 orchestrator-runtime-rs task watch <id>               # acompanha ao vivo até terminar ou parar
@@ -136,6 +136,16 @@ claude mcp add orchestrator-ia-rs -- <caminho>/orchestrator-runtime-rs mcp --pro
 
 Os nomes são os do servidor em Python. O argumento `workspace` só aceita pastas dentro do
 projeto em que o servidor foi aberto. Para alterar código, use `orchestrator_run`.
+
+Após `orchestrator_run`, chame `orchestrator_status` com `task_id` e
+`wait_seconds: 50`. Passe o `cursor` da resposta anterior na próxima chamada
+para não perder mudanças entre consultas. A espera termina quando o estado,
+o estágio ou a volta muda, a tarefa para ou pede resposta, ou o prazo vence.
+Sinais de vida e passos comuns não encerram a espera. São permitidas até oito
+esperas simultâneas por servidor MCP. Use `details: true` para incluir a cadeia
+e os últimos passos; sem os parâmetros novos, o formato antigo é preservado.
+Se `orchestrator_run` avisar que a tarefa pode cair com a sessão, use
+`orchestrator_resume` caso isso aconteça.
 
 Diferenças em relação ao Python:
 
@@ -372,8 +382,9 @@ trava, esse prazo não libera o projeto.
   histórico for reescrito ou a branch mudar, o resultado traz um aviso.
 - Nomes de arquivo com acento são reconhecidos. O Python recebe o nome escapado pelo git.
 - `task list` e `task status` só leem no Rust. `orchestrator_status` pode avançar a fila.
-  `task status --json` e `orchestrator_status` mostram `chain` e `current_stage`;
-  `task status --text` mostra o estado e a tentativa de cada estágio.
+  `task status --json` e a resposta MCP em formato legado ou com `details: true`
+  mostram `chain` e `current_stage`; `task status --text` mostra o estado e a
+  tentativa de cada estágio.
 - Cada subtarefa tem sua própria linha em `agent_runs`. O estágio abre uma execução
   lógica do runtime antes de começar; quando há chamada de modelo, ela assume essa
   linha e grava o resultado ao fim. Execuções puramente internas não contam como
@@ -445,7 +456,7 @@ orquestrador do projeto, que as migrações dele o convertem.
 | Aprendizado na memória | implementado |
 | Execução paralela | falta |
 | Segundo plano, `task status`, `task result`, `health` | pronto |
-| Servidor MCP | 13 ferramentas disponíveis; recursos, prompts e sessões não implementados |
+| Servidor MCP | 13 ferramentas por stdio, com espera cancelável e cursor em `orchestrator_status`; HTTP, notificações de progresso, recursos, prompts e sessões ainda não implementados |
 | Retomada de tarefa interrompida | Implementada; execução de modelo interrompida fica `failed` com motivo, sem alterar o fechamento das execuções internas |
 | Acompanhamento ao vivo: `task watch` | pronto |
 | Fila FIFO por projeto | pronto; execução paralela por escopo fora do escopo |
