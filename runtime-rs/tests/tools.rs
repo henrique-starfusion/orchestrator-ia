@@ -127,6 +127,34 @@ fn a_shorter_fence_cannot_close_a_code_block() {
 }
 
 #[test]
+fn skip_findings_distinguish_test_apis_from_iteration() {
+    for (path, line, expected) in [
+        ("tests/Values.cs", "itens.Skip(1)", false),
+        ("tests/Values.cs", "list.Skip(1)", false),
+        ("tests/Values.cs", "t.Skip(1)", false),
+        ("tests/values.rs", "lines.skip(1)", false),
+        ("tests/values.rs", "t.skip(1)", false),
+        ("tests/values.rs", ".skip(1)", false),
+        ("tests/values_test.go", "t.Skip(\"motivo\")", true),
+        ("tests/Values.cs", "Assert.Skip(\"motivo\")", true),
+        ("tests/values.test.ts", "this.skip()", true),
+        ("tests/values.test.ts", "it.skip('caso', run)", true),
+        ("tests/Values.cs", "[Fact(Skip = \"motivo\")]", true),
+        ("tests/values.rs", "#[ignore]", true),
+    ] {
+        let diff = format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+{line}\n"
+        );
+        let found = integrity::analyze(&diff);
+        assert_eq!(
+            found.iter().any(|finding| finding.kind == "tests_skipped"),
+            expected,
+            "{path}: {line}: {found:?}"
+        );
+    }
+}
+
+#[test]
 fn diff_content_is_not_mistaken_for_a_header() {
     let diff = "diff --git a/tests/a.sql b/tests/a.sql\n--- a/tests/a.sql\n+++ b/tests/a.sql\n\
                 @@ -1,2 +1 @@\n--- comentário\n+++ i;\n-assert x\n";

@@ -63,6 +63,44 @@ fn status_and_event_pages_keep_progress_and_heartbeat_semantics() {
     assert_eq!(status["progress"][11]["type"], "agent_completed");
 }
 
+#[test]
+fn chain_events_do_not_displace_recent_agent_progress() {
+    use orchestrator_runtime::{repository::Event, view};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = Repository::open(&dir.path().join("o.db")).unwrap();
+    let task = TaskRecord::new("acompanhar cadeia", &dir.path().to_string_lossy());
+    repo.create(&task).unwrap();
+    repo.add_event(&task.id, &Event::new("agent_started", json!({})))
+        .unwrap();
+    for index in 0..12 {
+        repo.add_event(
+            &task.id,
+            &Event::new(
+                "agent_progress",
+                json!({"tool": "read_file", "target": index.to_string()}),
+            ),
+        )
+        .unwrap();
+    }
+    for index in 0..45 {
+        repo.add_event(
+            &task.id,
+            &Event::new("subtask_ready", json!({"subtask_id": index})),
+        )
+        .unwrap();
+    }
+    let status = view::status(&repo, dir.path(), &task.id).unwrap();
+    let sequences: Vec<_> = status["progress"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["sequence"].as_i64().unwrap())
+        .collect();
+    assert_eq!(sequences, (2..=13).collect::<Vec<_>>());
+}
+
 fn note() -> TransitionNote<'static> {
     TransitionNote::new("teste")
 }

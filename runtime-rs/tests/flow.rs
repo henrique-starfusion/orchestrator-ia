@@ -167,6 +167,13 @@ fn project_guidance_selects_paths_with_punctuation_and_bold_markup() {
         "cores.txt!",
         "**cores.txt**",
         "**cores.txt**?",
+        "“cores.txt”",
+        "‘cores.txt’",
+        "*cores.txt*",
+        "_cores.txt_",
+        "cores.txt:10-20",
+        "**cores.txt:10-20**",
+        "*cores.txt*:10-20",
     ] {
         let dir = project();
         let path = dir.path();
@@ -201,6 +208,131 @@ fn project_guidance_selects_paths_with_punctuation_and_bold_markup() {
             );
         }
     }
+}
+
+#[test]
+fn project_guidance_honors_exclusions_and_ignores_generic_verbs() {
+    let dir = project();
+    let path = dir.path();
+    let rules = path.join(".cursor/rules");
+    fs::create_dir_all(&rules).unwrap();
+    for (name, fields) in [
+        (
+            "excluded",
+            "description: Padrão alternativo\nglobs: ['src/g*.py', 'src/sample.py', '!src/gerado.py']",
+        ),
+        (
+            "language",
+            "description: Padrão estrutural\nglobs: '**/sample.py'",
+        ),
+        ("neutral", "description: Implemente cabeçalhos"),
+        ("specific", "description: Ordenação estável"),
+    ] {
+        fs::write(
+            rules.join(format!("{name}.mdc")),
+            format!("---\n{fields}\n---\n"),
+        )
+        .unwrap();
+    }
+    let (summary, bodies) = start(
+        path,
+        task(path, "Implemente ordenação em src/gerado.py usando Python."),
+        models(),
+        vec![
+            text("plano"),
+            write("src/gerado.py", "valor = 1\n"),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    assert_eq!(summary.unwrap().task.status, TaskState::Completed);
+    let instructions = bodies[0]["instructions"].as_str().unwrap();
+    let (selected, by_file) = instructions.split_once("\nRegras por arquivo:").unwrap();
+    assert!(
+        selected.contains("language.mdc — Padrão estrutural"),
+        "{instructions}"
+    );
+    assert!(
+        selected.contains("specific.mdc — Ordenação estável"),
+        "{instructions}"
+    );
+    assert!(
+        by_file.contains("excluded.mdc (src/g*.py, src/sample.py, !src/gerado.py)"),
+        "{instructions}"
+    );
+    assert!(
+        !instructions.contains("Padrão alternativo"),
+        "{instructions}"
+    );
+    assert!(!instructions.contains("neutral.mdc"), "{instructions}");
+}
+
+#[test]
+fn project_guidance_caps_file_rules_in_bytes_and_counts_omissions() {
+    let dir = project();
+    let path = dir.path();
+    for folder in [".cursor/rules", ".claude/rules"] {
+        fs::create_dir_all(path.join(folder)).unwrap();
+        for index in 0..30 {
+            let name = if folder == ".claude/rules" {
+                "claude"
+            } else {
+                "cursor"
+            };
+            let glob = format!("{}/{name}{index:02}.svg", "ç".repeat(180));
+            fs::write(
+                path.join(format!("{folder}/{name}{index:02}.mdc")),
+                format!("---\nglobs: '{glob}'\n---\n"),
+            )
+            .unwrap();
+        }
+    }
+    fs::write(
+        path.join(".cursor/rules/always.mdc"),
+        "---\nalwaysApply: true\n---\n",
+    )
+    .unwrap();
+    let (summary, bodies) = start(
+        path,
+        task(path, "Grave o valor em valor.txt"),
+        models(),
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    assert_eq!(summary.unwrap().task.status, TaskState::Completed);
+    let instructions = bodies[0]["instructions"].as_str().unwrap();
+    let block = &instructions[instructions.find("\n\nRegras do projeto:").unwrap()..];
+    assert!(block.len() <= 6144, "{} bytes", block.len());
+    assert!(
+        block.contains(".cursor/rules/always.mdc [sempre]"),
+        "{block}"
+    );
+    let mut omitted = Vec::new();
+    let mut total = 0;
+    for folder in [".claude/rules", ".cursor/rules"] {
+        let prefix = format!("- {folder}/");
+        let listed = block
+            .lines()
+            .filter(|line| line.starts_with(&prefix) && line.ends_with(".svg)"))
+            .count();
+        total += listed;
+        if listed < 30 {
+            omitted.push(format!("{folder} ({})", 30 - listed));
+        }
+    }
+    assert!((1..60).contains(&total));
+    let expected = format!(
+        "Itens não listados: {} regra(s): {}",
+        60 - total,
+        omitted.join(", ")
+    );
+    assert!(block.lines().any(|line| line == expected), "{block}");
 }
 
 #[test]
@@ -879,6 +1011,170 @@ fn a_chain_advance_error_keeps_the_task_transition_and_rolls_back_stage_events()
     );
     assert!(events.iter().all(|e| e.data["stage"] != "plan"
         || !matches!(e.kind.as_str(), "subtask_ready" | "subtask_started")));
+}
+
+#[test]
+fn a_stage_does_not_start_before_its_dependency_is_done() {
+    let dir = project();
+    let path = dir.path();
+    let db_path = database_path(path);
+    Repository::open(&db_path).unwrap();
+    let db = Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_plan_ready BEFORE UPDATE OF status ON subtasks
+         WHEN NEW.stage = 'plan' AND NEW.status = 'READY'
+         BEGIN SELECT RAISE(ABORT, 'reject_plan_ready'); END;",
+    )
+    .unwrap();
+    let (summary, _) = run(
+        path,
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+    );
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert!(
+        summary.warnings.iter().any(|w| w.contains("não está DONE")),
+        "{:?}",
+        summary.warnings
+    );
+    let repo = Repository::open(&db_path).unwrap();
+    assert!(
+        !repo
+            .list_events(&summary.task.id)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "subtask_started" && e.data["stage"] == "execute")
+    );
+    let statuses = db
+        .prepare("SELECT status FROM subtasks WHERE task_id = ?1 AND stage = 'execute'")
+        .unwrap()
+        .query_map([&summary.task.id], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(!statuses.is_empty());
+    assert!(
+        statuses.iter().all(|status| status == "SKIPPED"),
+        "{statuses:?}"
+    );
+}
+
+#[test]
+fn a_second_model_call_in_the_stage_gets_a_new_chain_attempt() {
+    let dir = project();
+    let path = dir.path();
+    let mut replies = vec![text("plano")];
+    replies.extend(outage(1));
+    replies.extend([write("valor.txt", "1"), done(), verdict(true, &[])]);
+    let (summary, _) = run(path, replies);
+    assert_eq!(summary.task.status, TaskState::Completed);
+    let db = Connection::open(database_path(path)).unwrap();
+    let rows = db.prepare("SELECT id, attempt, status, replaces_id, agent_run_id, payload_json FROM subtasks WHERE task_id = ?1 AND stage = 'execute' ORDER BY attempt").unwrap()
+        .query_map([&summary.task.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?))).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let [first, second] = rows.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!((first.1, first.2.as_str()), (1, "FAILED"));
+    let payload: Value = serde_json::from_str(&first.5).unwrap();
+    assert_eq!(payload["error"], "nova tentativa do estágio execute");
+    assert_eq!(
+        (second.1, second.2.as_str(), second.3),
+        (2, "DONE", Some(first.0))
+    );
+    assert_ne!(first.4, second.4);
+}
+
+#[test]
+fn a_failed_executor_without_edits_records_the_subtask_failure_cause() {
+    let dir = project();
+    let path = dir.path();
+    let mut request = task(path, "Grave o valor em valor.txt");
+    request.constraints.maximum_iterations = 1;
+    let (summary, _) = start(
+        path,
+        request,
+        models(),
+        vec![text("plano"), text("não é JSON")],
+        &mut |_| {},
+    );
+    let summary = summary.unwrap();
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    assert!(summary.changed_files.is_empty());
+    let db = Connection::open(database_path(path)).unwrap();
+    let (status, payload): (String, String) = db.query_row(
+        "SELECT status, payload_json FROM subtasks WHERE task_id = ?1 AND stage = 'execute' ORDER BY id LIMIT 1",
+        [&summary.task.id], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!(status, "FAILED");
+    let payload: Value = serde_json::from_str(&payload).unwrap();
+    assert!(
+        payload["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("AGENT-FAILED: executor"),
+        "{payload}"
+    );
+}
+
+#[test]
+fn chain_claim_warnings_reach_the_live_report_and_result() {
+    for role in ["planner", "executor", "validator"] {
+        let dir = project();
+        let path = dir.path();
+        let db_path = database_path(path);
+        Repository::open(&db_path).unwrap();
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER reject_claim BEFORE UPDATE OF agent ON agent_runs
+                 WHEN NEW.role = '{role}'
+                 BEGIN SELECT RAISE(ABORT, 'reject_claim'); END;"
+            ))
+            .unwrap();
+        let mut live = Vec::new();
+        let (summary, _) = start(
+            path,
+            task(path, "Grave o valor em valor.txt"),
+            models(),
+            vec![
+                text("plano"),
+                write("valor.txt", "1"),
+                done(),
+                verdict(true, &[]),
+            ],
+            &mut |line| live.push(line.to_owned()),
+        );
+        let summary = summary.unwrap();
+        assert_eq!(summary.task.status, TaskState::Completed, "{role}");
+        assert!(
+            live.iter().any(|line| line.contains("reject_claim")),
+            "{role}: {live:?}"
+        );
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|line| line.contains("reject_claim")),
+            "{role}: {:?}",
+            summary.warnings
+        );
+        let repo = Repository::open(&db_path).unwrap();
+        let result = orchestrator_runtime::view::result(&repo, &summary.task.id).unwrap();
+        assert!(
+            result["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("reject_claim")),
+            "{role}: {result}"
+        );
+    }
 }
 
 #[test]
@@ -1728,6 +2024,43 @@ fn status_shows_the_running_suite_in_both_phases() {
     assert_eq!(starts[1].data["phase"], "");
 }
 
+#[test]
+fn the_validator_only_sees_a_skip_warning_for_a_test_api() {
+    for (line, expected) in [
+        ("itens.Skip(1);", false),
+        ("Assert.Skip(\"motivo\");", true),
+    ] {
+        let dir = project();
+        let path = dir.path();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(path.join(".gitignore"), ".orchestrator/\n").unwrap();
+        let (summary, bodies) = run(
+            path,
+            vec![
+                text("plano"),
+                write("tests/Values.cs", &format!("{line}\n")),
+                calls(&[(
+                    "run_command",
+                    json!({"command": "git add -- tests/Values.cs"}),
+                )]),
+                done(),
+                verdict(true, &[]),
+            ],
+        );
+        assert_eq!(summary.task.status, TaskState::Completed);
+        let seen = prompt(bodies.last().unwrap());
+        assert!(seen.contains(line), "{seen}");
+        assert_eq!(seen.contains("teste(s) desligado(s)"), expected, "{seen}");
+    }
+}
+
 /// Issue #30: o executor commita e a árvore fica limpa.
 #[test]
 fn committed_work_reaches_the_validator() {
@@ -2313,6 +2646,52 @@ fn a_paused_validator_resumes_without_the_executor() {
 }
 
 #[test]
+fn a_temporary_memory_index_created_during_execution_is_not_a_change() {
+    let dir = project();
+    let path = dir.path();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let memory = path.join(".orchestrator/memory");
+    fs::create_dir_all(&memory).unwrap();
+    let mut observed = false;
+    let (summary, bodies) = start(
+        path,
+        task(path, "Grave o valor em valor.txt"),
+        models(),
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |line| {
+            if line == "  write_file valor.txt" {
+                observed = true;
+                fs::write(memory.join(".index-x"), "temporário").unwrap();
+                fs::write(path.join("notas.txt"), "alteração externa").unwrap();
+            }
+        },
+    );
+    assert!(observed);
+    let summary = summary.unwrap();
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert!(
+        summary.changed_files.iter().eq(["notas.txt", "valor.txt"]),
+        "{:?}",
+        summary.changed_files
+    );
+    let seen = prompt(bodies.last().unwrap());
+    assert!(seen.contains("notas.txt"), "{seen}");
+    assert!(!seen.contains(".index-"), "{seen}");
+}
+
+#[test]
 fn runtime_learning_files_do_not_count_as_changes_before_or_after_resume() {
     let dir = project();
     let path = dir.path();
@@ -2488,6 +2867,75 @@ fn a_crash_after_a_resume_does_not_return_the_time_spent() {
     let reason = Some("maximum_duration_seconds");
     assert_eq!(summary.task.error.as_deref(), reason);
     assert!(bodies.is_empty());
+}
+
+#[test]
+fn resuming_keeps_the_interrupted_internal_test_run_completed() {
+    let dir = project();
+    let path = dir.path();
+    let request = task(path, "Implemente o valor em valor.txt");
+    let id = request.id.clone();
+    crash(
+        path,
+        request,
+        vec![text("plano"), write("valor.txt", "1"), done()],
+        "[TESTING]",
+        &mut |_| {},
+    );
+    let (summary, _) = resume(path, &id, vec![done(), verdict(true, &[])]);
+    assert_eq!(summary.task.status, TaskState::Completed);
+    let db = Connection::open(database_path(path)).unwrap();
+    let (status, finished): (String, Option<String>) = db.query_row(
+        "SELECT a.status, a.finished_at FROM subtasks s JOIN agent_runs a ON a.id = s.agent_run_id WHERE s.task_id = ?1 AND s.stage = 'test' AND a.agent = 'runtime' ORDER BY s.attempt LIMIT 1",
+        [&id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(status, "completed");
+    assert!(finished.is_some());
+}
+
+#[test]
+fn resuming_without_time_closes_the_interrupted_model_as_failed() {
+    use orchestrator_runtime::repository::Event;
+
+    let dir = project();
+    let path = dir.path();
+    let request = task(path, "Implemente o valor em valor.txt");
+    let id = request.id.clone();
+    let limit = request.constraints.maximum_duration_seconds;
+    crash(
+        path,
+        request,
+        vec![text("plano"), write("valor.txt", "1")],
+        "  write_file valor.txt",
+        &mut |_| {},
+    );
+    let db_path = database_path(path);
+    let mut repo = Repository::open(&db_path).unwrap();
+    repo.add_event(
+        &id,
+        &Event::new("loop_progress", json!({"spent_s": limit - 30})),
+    )
+    .unwrap();
+    let (summary, bodies) = resume(path, &id, vec![]);
+    assert_eq!(summary.task.status, TaskState::Incomplete);
+    assert!(bodies.is_empty());
+    let db = Connection::open(db_path).unwrap();
+    let (status, finished, reason): (String, Option<String>, String) = db.query_row(
+        "SELECT status, finished_at, stderr FROM agent_runs WHERE task_id = ?1 AND role = 'executor' AND agent <> 'runtime' ORDER BY id LIMIT 1",
+        [&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).unwrap();
+    assert_eq!(status, "failed");
+    assert!(finished.is_some());
+    assert!(reason.contains("antes de o agente terminar"), "{reason}");
+    let meta: String = db
+        .query_row(
+            "SELECT meta_json FROM memories WHERE task_id = ?1 AND kind = 'learning'",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let meta: Value = serde_json::from_str(&meta).unwrap();
+    assert_eq!(meta["roles"]["executor"], "codex/default (falhou)");
 }
 
 #[test]

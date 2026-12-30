@@ -244,8 +244,6 @@ impl Repository {
         Ok(tx.commit()?)
     }
 
-    /// Leitura do estado, gravação e evento na mesma transação: um cancelamento
-    /// concorrente ganha ou perde por inteiro, sem evento de transição que não houve.
     pub(crate) fn create_chain(&mut self, task: &TaskRecord) -> Result<Option<String>> {
         let loop_id = task.analysis.as_ref().and_then(|a| a["loop"].as_str());
         let tx = self.write()?;
@@ -296,6 +294,8 @@ impl Repository {
         })).collect())
     }
 
+    /// Leitura do estado, gravação e evento na mesma transação: um cancelamento
+    /// concorrente ganha ou perde por inteiro, sem evento de transição que não houve.
     pub fn transition(
         &mut self,
         task: &mut TaskRecord,
@@ -1719,6 +1719,22 @@ fn advance_chain(conn: &Connection, id: &str, state: TaskState) -> Result<()> {
     }
     let now = now_iso();
     for row in rows.iter_mut().filter(|r| r.status == "RUNNING") {
+        let interrupted: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_runs WHERE id = ?1 AND finished_at IS NULL AND agent <> 'runtime')",
+            [row.run],
+            |r| r.get(0),
+        )?;
+        if interrupted {
+            fail_chain_row(
+                conn,
+                id,
+                row,
+                &now,
+                "o processo foi encerrado antes de o agente terminar",
+            )?;
+            row.status = "FAILED".into();
+            continue;
+        }
         conn.execute("UPDATE agent_runs SET status = 'completed', finished_at = ?2 WHERE id = ?1 AND finished_at IS NULL", params![row.run, now])?;
         conn.execute(
             "UPDATE subtasks SET status = 'DONE', finished_at = ?2 WHERE id = ?1",

@@ -19,9 +19,25 @@ static SKIP: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
         r"(?i)(@pytest\.mark\.skip|@unittest\.skip|pytest\.skip\(|",
         r"\b(it|test|describe)\.skip\s*\(|\bxit\s*\(|\bxdescribe\s*\(|",
-        r"\[Ignore|\[Skip|Skip\s*=|\.Skip\(|t\.Skip\(|@Ignore|#\[ignore)",
+        r"\[Ignore|\[Skip|Skip\s*=|@Ignore|#\[ignore)",
     ))
 });
+static XUNIT_SKIP: LazyLock<Regex> = LazyLock::new(|| regex(r"\bAssert\.Skip\s*\("));
+static GO_SKIP: LazyLock<Regex> = LazyLock::new(|| regex(r"\b(?:(?:t|b|f|tb)|T\(\))\.Skip\s*\("));
+static JS_SKIP: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"\b(?:this|t|ctx|context|suite)\.skip\s*\("));
+
+fn skips_test(path: &str, line: &str) -> bool {
+    SKIP.is_match(line)
+        || match path.rsplit_once('.').map(|(_, ext)| ext) {
+            Some("cs") => XUNIT_SKIP.is_match(line),
+            Some("go") => GO_SKIP.is_match(line),
+            Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts") => {
+                JS_SKIP.is_match(line)
+            }
+            _ => false,
+        }
+}
 static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
     regex(r"(def\s+test_\w+|\bit\s*\(|\btest\s*\(|\[Fact\]|\[Theory\]|func\s+Test\w+|#\[test\])")
 });
@@ -73,7 +89,7 @@ pub fn analyze(diff: &str) -> Vec<Finding> {
         } else if let Some(added) = line.strip_prefix('+') {
             file.asserts.1 += usize::from(ASSERT.is_match(added));
             file.declarations.1 += usize::from(DECLARATION.is_match(added));
-            if SKIP.is_match(added) {
+            if skips_test(&file.path, added) {
                 file.skips.push(added.trim().chars().take(120).collect());
             }
         } else if let Some(removed) = line.strip_prefix('-') {

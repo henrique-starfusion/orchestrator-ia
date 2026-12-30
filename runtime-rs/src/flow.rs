@@ -131,6 +131,7 @@ struct Run {
     resumed: bool,
     tracker: Tracker,
     guidance: std::cell::RefCell<Option<GuidanceSelection>>,
+    chain_warnings: std::cell::RefCell<BTreeSet<String>>,
 }
 
 impl Run {
@@ -236,6 +237,7 @@ impl Flow<'_> {
         let mut run = Run {
             tracker,
             guidance: Default::default(),
+            chain_warnings: Default::default(),
             analysis: analysis::analyze(&task.prompt, &root_entries(self.project)),
             task,
             memories: vec![],
@@ -277,6 +279,7 @@ impl Flow<'_> {
         if paused.is_none() {
             Checkpoint::remove(self.project, &id);
         }
+        run.done.warnings.append(run.chain_warnings.get_mut());
         let mut summary = Summary {
             task: run.task,
             changed_files: run.done.changed,
@@ -379,6 +382,7 @@ impl Flow<'_> {
     }
 
     fn checkpoint(&self, run: &mut Run) -> Result<()> {
+        run.done.warnings.append(run.chain_warnings.get_mut());
         run.done.spent_seconds = run.spent();
         run.done.save(self.project, &run.task.id)
     }
@@ -1258,7 +1262,9 @@ impl Flow<'_> {
             &started_at,
         )?;
         if let Some(warning) = warning {
+            let warning = run.tracker.safe(&warning);
             (self.report)(&warning);
+            run.chain_warnings.borrow_mut().insert(warning);
         }
         let Self { repo, report, .. } = self;
         let tracker = &run.tracker;

@@ -511,27 +511,48 @@ fn brace_paths(glob: &str) -> Vec<String> {
 const PATH_MATCH: usize = 10_000;
 
 pub(crate) fn path_tokens(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| c.is_whitespace() || "\"'`()[]<>,;".contains(c))
-        .map(|token| {
-            fn strip_location(mut token: &str) -> &str {
-                for _ in 0..2 {
-                    match token.rsplit_once(':') {
-                        Some((path, number))
-                            if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) =>
-                        {
-                            token = path;
-                        }
-                        _ => break,
-                    }
-                }
-                token
-            }
+    fn digits(text: &str) -> bool {
+        !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+    }
 
-            let token = strip_location(token.trim_end_matches(['.', ':', '?', '!']));
+    fn clean(mut token: &str) -> &str {
+        token = token.trim_end_matches(['.', ':', '?', '!']);
+        for _ in 0..2 {
+            let Some((path, location)) = token.rsplit_once(':') else {
+                break;
+            };
+            if !digits(location)
+                && !location
+                    .split_once('-')
+                    .is_some_and(|(first, last)| digits(first) && digits(last))
+            {
+                break;
+            }
+            token = path;
+        }
+        token
+    }
+
+    text.split(|c: char| c.is_whitespace() || "\"'`()[]<>,;“”‘’".contains(c))
+        .map(|token| {
+            let token = clean(token);
+            for marker in ["***", "**", "*", "__", "_"] {
+                let Some(inner) = token
+                    .strip_prefix(marker)
+                    .and_then(|inner| inner.strip_suffix(marker))
+                else {
+                    continue;
+                };
+                let inner = clean(inner);
+                if inner.is_empty()
+                    || (marker == "*" && inner.contains('*'))
+                    || (marker.starts_with('_') && Path::new(inner).extension().is_none())
+                {
+                    continue;
+                }
+                return inner;
+            }
             token
-                .strip_prefix("**")
-                .and_then(|inner| inner.strip_suffix("**"))
-                .map_or(token, strip_location)
         })
 }
 
@@ -829,6 +850,11 @@ pub fn select(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn path_tokens_preserve_unpaired_markup_and_globs() {
+        let paths = "__init__.py _parcial.rs *.txt **/*.ts src/*.rs";
+        assert!(super::path_tokens(paths).eq(paths.split_whitespace()));
+    }
     use super::*;
 
     #[test]

@@ -39,7 +39,9 @@ chamada de agente do fluxo. Entram regras `alwaysApply` e até seis outras regra
 relevantes, até doze agentes e até cinco skills por padrão. Os tetos das seções
 são 6 KiB para regras e 3 KiB para cada uma das demais. O texto informa quantos
 itens ficaram de fora e suas pastas. `task watch` mostra as escolhas registradas
-em eventos `routing_decided`, com segredos ocultos nos caminhos.
+em eventos `routing_decided`, com segredos ocultos nos caminhos. Caminhos citados
+entre aspas retas ou curvas, com itálico ou negrito, ou com linhas como
+`cores.txt:10-20`, também entram na seleção.
 
 O pedido do usuário e as instruções do orquestrador prevalecem sobre as
 convenções do projeto. Não se delega nem se chama outro orquestrador; commit,
@@ -171,7 +173,15 @@ Uma tarefa que caiu aparece com `interrupted: true` em `task status`. `resume <i
 último veredito e os arquivos já alterados, e recomeça só a volta interrompida. O prazo total
 não é renovado: conta o tempo de execução até o último sinal de vida, gravado a cada 30
 segundos, ou até o último ponto de retomada, o que for maior. O que mudar no projeto entre a
-queda e a retomada conta como alteração da tarefa.
+queda e a retomada conta como alteração da tarefa. Ao sair do estágio interrompido,
+o Rust encerra a execução ainda aberta de um modelo como `failed`, com o motivo;
+o aprendizado não a conta como sucesso. Execuções internas (`runtime`) continuam
+sendo encerradas como `completed` ao avançar de estágio, como no Python.
+
+Avisos de falha ao abrir as execuções da cadeia saem no acompanhamento ao vivo e
+nos avisos do resultado. A revisão de integridade alerta sobre chamadas que desligam
+testes, como `t.Skip` em Go e `Assert.Skip` em C#, não sobre o `Skip` do LINQ nem o
+`skip` de iteradores Rust.
 
 Uma tarefa que parou porque o ai-host não respondeu também aparece com `interrupted: true`,
 e ainda com `paused: true`, o erro `ai_host_unavailable` e uma mensagem que explica a parada,
@@ -392,15 +402,15 @@ orquestrador do projeto, que as migrações dele o convertem.
 | `task list`, `logs`, `artifacts` | pronto |
 | Planejar, desenvolver, testar, validar e corrigir: `run` e `resume` | pronto, testado contra servidor simulado |
 | Eventos com sequência e Runs (0.4.87) | pronto |
-| Cadeia de estágios em `subtasks` (0.4.88) | Paridade verificada para conclusão, correção, cancelamento e falha, com e sem roteiro: linhas, dependências, tentativas, `agent_runs` e eventos; subtarefas paralelas em worktrees ficam fora do escopo |
+| Cadeia de estágios em `subtasks` (0.4.88) | Paridade para conclusão, correção, cancelamento e falha, com e sem roteiro; no Rust, avisos de abertura também aparecem no resultado. Subtarefas paralelas em worktrees ainda faltam |
 | Engine Server (0.4.89) | falta |
 | Teste com o ai-host real | usado no Windows nas rodadas deste repositório |
-| Skills, regras e agentes do projeto nos prompts | pronto |
+| Skills, regras e agentes do projeto nos prompts | Implementado; exclusões de globs e limite em bytes cobertos por testes de prompt. Skills globais do usuário não são consultadas |
 | Aprendizado na memória | implementado |
 | Execução paralela | falta |
 | Segundo plano, `task status`, `task result`, `health` | pronto |
 | Servidor MCP | 13 ferramentas disponíveis; recursos, prompts e sessões não implementados |
-| Retomada de tarefa interrompida | pronto |
+| Retomada de tarefa interrompida | Implementada; execução de modelo interrompida fica `failed` com motivo, sem alterar o fechamento das execuções internas |
 | Acompanhamento ao vivo: `task watch` | pronto |
 | Fila FIFO por projeto | pronto; execução paralela por escopo fora do escopo |
 | Troca em `bin/orchestrator.js` e distribuição do binário | falta |
