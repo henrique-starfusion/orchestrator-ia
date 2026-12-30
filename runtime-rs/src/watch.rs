@@ -120,6 +120,9 @@ fn stage(data: &Value) -> Option<String> {
 
 /// O evento em uma linha, ainda sem ocultar segredos. `None` para o que só `--verbose` mostra.
 fn describe(event: &StoredEvent, verbose: bool) -> Option<String> {
+    if event.kind.starts_with("subtask_") {
+        return None;
+    }
     let data = &event.data;
     let field = |name: &str| data[name].as_str().filter(|s| !s.is_empty());
     let role = event.role.as_deref().unwrap_or("agente");

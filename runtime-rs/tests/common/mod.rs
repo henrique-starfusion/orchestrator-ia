@@ -6,7 +6,7 @@ use std::{
     net::{TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{JoinHandle, sleep},
     time::Duration,
@@ -16,6 +16,7 @@ pub type Reply = (u16, Value);
 
 #[derive(Default)]
 struct Signals {
+    received: AtomicUsize,
     stop: AtomicBool,
     /// Um pedido está parado, à espera de `release`.
     holding: AtomicBool,
@@ -69,6 +70,7 @@ impl Server {
                         let (body, stream) = receive(stream);
                         let hold = held.contains(&bodies.len());
                         bodies.push(body);
+                        seen.received.store(bodies.len(), Ordering::SeqCst);
                         if hold {
                             pending.push((stream, reply));
                             if bodies.len() == held.end {
@@ -99,6 +101,11 @@ impl Server {
     #[allow(dead_code)]
     pub fn is_holding(&self) -> bool {
         self.signals.holding.load(Ordering::SeqCst)
+    }
+
+    #[allow(dead_code)]
+    pub fn received(&self) -> usize {
+        self.signals.received.load(Ordering::SeqCst)
     }
 
     #[allow(dead_code)]

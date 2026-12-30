@@ -396,7 +396,10 @@ fn cli_and_mcp_queue_in_fifo_order_and_watch_follows_the_handoff() {
             .collect();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0]["data"]["queue_position"], position);
-        assert_eq!(query(path, "status", id)["queue_position"], position);
+        let status = query(path, "status", id);
+        assert_eq!(status["queue_position"], position);
+        assert_eq!(status.get("current_stage"), Some(&Value::Null));
+        assert_eq!(status["chain"], json!([]));
         assert_eq!(
             client.ok("orchestrator_status", json!({"task_id": id}))["blocked_by"],
             front
@@ -430,6 +433,17 @@ fn cli_and_mcp_queue_in_fifo_order_and_watch_follows_the_handoff() {
     lines.read_to_string(&mut rest).unwrap();
     assert!(watch.wait().unwrap().success(), "{rest}");
     assert!(rest.contains("COMPLETED"), "{rest}");
+    assert_eq!(
+        rest.lines()
+            .filter(|line| line.contains("etapa EXECUTING"))
+            .count(),
+        1,
+        "{rest}"
+    );
+    assert!(
+        !rest.contains("subtarefa ") && !rest.contains("subtask_"),
+        "{rest}"
+    );
 
     let bounds = |id: &str| {
         let logs = query(path, "logs", id);
@@ -577,12 +591,70 @@ fn a_question_is_answered_over_mcp() {
 }
 
 #[test]
+fn stage_chain_is_visible_in_mcp_and_both_cli_formats() {
+    let dir = project();
+    let path = dir.path();
+    let host = Server::holding(replies(), 0);
+    let mut client = Client::open(command(path, &host.url));
+    let task = client.ok(
+        "orchestrator_run",
+        json!({"objective": "Grave o valor em valor.txt"}),
+    );
+    let id = task["task_id"].as_str().unwrap();
+    wait_for("planejador com cadeia aberta", || host.is_holding());
+
+    let mcp = client.ok("orchestrator_status", json!({"task_id": id}));
+    let cli = |format: &str| {
+        let output = command(path, &host.url)
+            .args(["task", "status", id, format])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output
+    };
+    let status = json_of(&cli("--json"));
+    assert_eq!(mcp["current_stage"], "plan");
+    assert_eq!(status["current_stage"], "plan");
+    assert_eq!(mcp["chain"], status["chain"]);
+    assert_eq!(status["chain"].as_array().unwrap().len(), 6);
+    let text = String::from_utf8(cli("--text").stdout).unwrap();
+    let stages: Vec<_> = text.lines().skip(1).collect();
+    assert_eq!(
+        stages,
+        [
+            "analyze: DONE (tentativa 1)",
+            "plan: RUNNING (tentativa 1)",
+            "execute: PENDING (tentativa 1)",
+            "test: PENDING (tentativa 1)",
+            "validate: PENDING (tentativa 1)",
+            "document: PENDING (tentativa 1)",
+        ]
+    );
+
+    host.release();
+    assert_delivered(path, id);
+    let terminal = json_of(&cli("--json"));
+    host.finish();
+    assert_eq!(terminal.get("current_stage"), Some(&Value::Null));
+    assert!(
+        terminal["chain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["status"] == "DONE")
+    );
+}
+
+#[test]
 fn a_task_can_be_cancelled_over_mcp() {
     let dir = project();
     let host = Server::holding(replies(), 0);
     let mut client = Client::open(command(dir.path(), &host.url));
     let task = client.ok("orchestrator_run", json!({"objective": "Grave o valor"}));
     let id = task["task_id"].as_str().unwrap();
+    wait_for("planejador da tarefa a cancelar", || host.is_holding());
+    let active = client.ok("orchestrator_status", json!({"task_id": id}));
+    assert_eq!(active["current_stage"], "plan");
     client.ok(
         "orchestrator_cancel",
         json!({"task_id": id, "reason": "mudei de ideia"}),
@@ -590,6 +662,12 @@ fn a_task_can_be_cancelled_over_mcp() {
     let status = wait_for_the_end(dir.path(), id);
     assert_eq!(status["status"], "CANCELLED");
     assert_eq!(status["error"], "mudei de ideia");
+    assert_eq!(status.get("current_stage"), Some(&Value::Null));
+    let chain = status["chain"].as_array().unwrap();
+    assert_eq!(chain.len(), 6);
+    assert_eq!(chain[0]["status"], "DONE");
+    assert!(chain[1..].iter().all(|row| row["status"] == "CANCELLED"));
+    host.release();
 }
 
 #[test]
@@ -974,6 +1052,73 @@ fn mcp_delegate_rejects_a_fifth_concurrent_request() {
             .iter()
             .all(|body| body["input"].to_string().contains("Revise o catálogo"))
     );
+}
+
+#[test]
+fn mcp_delegate_reuses_slots_after_success_failure_and_cancellation() {
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+
+    let args =
+        |objective: String| json!({"agent":"claude", "role":"planner", "objective":objective});
+    let dir = project();
+    let mut scripted = vec![text("revisão concluída"); 6];
+    scripted.extend(vec![
+        (
+            401,
+            json!({"error":{"code":"simulado","message":"falhou"}})
+        );
+        6
+    ]);
+    let host = Server::start(scripted);
+    let mut client = Client::open(command(dir.path(), &host.url));
+    for index in 0..12 {
+        let objective = format!("Revise o catálogo {index}");
+        let (content, failed) = client.call("orchestrator_delegate", args(objective));
+        let result: Value = serde_json::from_str(&content).unwrap_or_else(|_| panic!("{content}"));
+        assert_eq!(failed, index >= 6, "{result}");
+        assert_eq!(
+            result["status"],
+            if index < 6 { "completed" } else { "failed" }
+        );
+    }
+    let bodies = host.finish();
+    for (index, body) in bodies.iter().enumerate() {
+        assert!(
+            body["input"]
+                .to_string()
+                .contains(&format!("Revise o catálogo {index}"))
+        );
+    }
+
+    let dir = project();
+    // Mantenha as chamadas antigas retidas para verificar que não seguram as vagas.
+    let host = Server::holding_first(vec![text("resposta tardia"); 6], 6);
+    let mut client = Client::open(command(dir.path(), &host.url));
+    let db = database_path(dir.path());
+    for index in 1..=6 {
+        let input = client.server.stdin.as_mut().unwrap();
+        writeln!(input, "{}", json!({"jsonrpc":"2.0", "id":index, "method":"tools/call", "params":{"name":"orchestrator_delegate", "arguments":args(format!("Confira o catálogo {index}"))}})).unwrap();
+        wait_for("modelo recebeu a delegação", || host.received() == index);
+        writeln!(input, "{}", json!({"jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":index}})).unwrap();
+        wait_for("registro final da delegação cancelada", || {
+            Repository::open_read_only(&db)
+                .ok()
+                .flatten()
+                .and_then(|repo| repo.list_tasks(10).ok())
+                .is_some_and(|tasks| {
+                    tasks.len() == index
+                        && tasks.iter().all(|task| task.status.as_str() == "CANCELLED")
+                })
+        });
+    }
+    host.release();
+    for (index, body) in host.finish().iter().enumerate() {
+        assert!(
+            body["input"]
+                .to_string()
+                .contains(&format!("Confira o catálogo {}", index + 1))
+        );
+    }
 }
 
 #[test]

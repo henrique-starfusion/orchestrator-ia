@@ -246,17 +246,80 @@ impl Repository {
 
     /// Leitura do estado, gravação e evento na mesma transação: um cancelamento
     /// concorrente ganha ou perde por inteiro, sem evento de transição que não houve.
+    pub(crate) fn create_chain(&mut self, task: &TaskRecord) -> Result<Option<String>> {
+        let loop_id = task.analysis.as_ref().and_then(|a| a["loop"].as_str());
+        let tx = self.write()?;
+        let warning = chain_savepoint(&tx, || {
+            if !chain_rows(&tx, &task.id)?.is_empty() {
+                return Ok(());
+            }
+            let specs = crate::chain::specs(loop_id);
+            let mut stage = "";
+            let mut dependency = None;
+            let mut last = None;
+            for (index, spec) in specs.iter().enumerate() {
+                if spec.stage != stage {
+                    stage = spec.stage;
+                    dependency = last;
+                }
+                let position = (index + 1) as i64;
+                tx.execute(
+                    "INSERT INTO subtasks (task_id, role, description, status, payload_json, stage, position, depends_on, attempt) VALUES (?1, ?2, ?3, 'PENDING', ?4, ?5, ?6, ?7, 1)",
+                    params![task.id, spec.role, spec.description, dumps(&spec.payload)?, stage, position, dependency],
+                )?;
+                let id = tx.last_insert_rowid();
+                last = Some(id);
+                let mut event = Event::new(
+                    "subtask_created",
+                    json!({
+                        "subtask_id": id, "stage": stage, "position": position,
+                        "depends_on": dependency, "loop": loop_id,
+                        "summary": format!("subtarefa {stage} criada ({position}/{})", specs.len()),
+                    }),
+                );
+                event.role = Some(spec.role.into());
+                insert_event(&tx, &task.id, &event)?;
+            }
+            advance_chain(&tx, &task.id, task.status)
+        })?;
+        tx.commit()?;
+        Ok(warning)
+    }
+
+    pub(crate) fn list_chain(&self, task_id: &str) -> Result<Vec<Value>> {
+        Ok(chain_rows(&self.conn, task_id)?.into_iter().map(|row| json!({
+            "id": row.id, "task_id": task_id, "stage": row.stage, "role": row.role,
+            "description": row.description, "status": row.status, "position": row.position,
+            "depends_on": row.depends_on, "attempt": row.attempt, "replaces_id": row.replaces_id,
+            "started_at": row.started_at, "finished_at": row.finished_at,
+            "agent_run_id": row.run, "payload": row.payload,
+        })).collect())
+    }
+
     pub fn transition(
         &mut self,
         task: &mut TaskRecord,
         to: TaskState,
         note: TransitionNote<'_>,
     ) -> Result<()> {
+        for warning in self.transition_with_chain_warnings(task, to, note)? {
+            eprintln!("{warning}");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn transition_with_chain_warnings(
+        &mut self,
+        task: &mut TaskRecord,
+        to: TaskState,
+        note: TransitionNote<'_>,
+    ) -> Result<Vec<String>> {
         let tx = self.write()?;
-        let next = transition(&tx, task, to, note)?;
+        let mut warnings = Vec::new();
+        let next = transition_inner(&tx, task, to, note, &mut warnings)?;
         tx.commit()?;
         *task = next;
-        Ok(())
+        Ok(warnings)
     }
 
     /// Registra a chegada e, quando necessário, coloca a tarefa na fila na mesma transação.
@@ -534,6 +597,111 @@ impl Repository {
         Ok(tx.commit()?)
     }
 
+    pub(crate) fn fail_running_subtasks(
+        &mut self,
+        task_id: &str,
+        error: &str,
+    ) -> Result<Option<String>> {
+        let tx = self.write()?;
+        let warning = chain_savepoint(&tx, || {
+            let now = now_iso();
+            for row in chain_rows(&tx, task_id)? {
+                if row.status == "RUNNING" {
+                    fail_chain_row(&tx, task_id, &row, &now, error)?;
+                }
+            }
+            Ok(())
+        })?;
+        tx.commit()?;
+        Ok(warning)
+    }
+
+    pub(crate) fn begin_chain_agent_runs(
+        &mut self,
+        task_id: &str,
+        role: &str,
+        agent: &str,
+        model: &str,
+        cwd: &str,
+        started_at: &str,
+    ) -> Result<(Vec<i64>, Option<String>)> {
+        let tx = self.write()?;
+        let mut ids = Vec::new();
+        let warning = chain_savepoint(&tx, || {
+            let Some(task) = get_task(&tx, task_id)? else {
+                return Ok(());
+            };
+            if task.status.is_terminal() {
+                return Ok(());
+            }
+            let running = |rows: Vec<ChainRow>| {
+                rows.into_iter()
+                    .filter(|row| row.status == "RUNNING")
+                    .collect::<Vec<_>>()
+            };
+            let mut group = running(chain_rows(&tx, task_id)?);
+            let mut claimed = false;
+            for row in &group {
+                claimed |= tx
+                    .query_row(
+                        "SELECT agent <> 'runtime' FROM agent_runs WHERE id = ?1",
+                        [row.run],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+            }
+            if claimed {
+                let now = now_iso();
+                for row in &group {
+                    let error = format!("nova tentativa do estágio {}", row.stage);
+                    fail_chain_row(&tx, task_id, row, &now, &error)?;
+                }
+                advance_chain(&tx, task_id, task.status)?;
+                group = running(chain_rows(&tx, task_id)?);
+            }
+            for row in group {
+                let id = row.run.ok_or_else(|| {
+                    Error::Usage(format!("subtarefa {} sem execução vinculada", row.id))
+                })?;
+                if tx.execute(
+                    "UPDATE agent_runs SET role = ?2, agent = ?3, model = ?4, command_json = '[]', cwd = ?5, started_at = ?6 WHERE id = ?1 AND agent = 'runtime' AND finished_at IS NULL",
+                    params![id, role, agent, model, cwd, started_at],
+                )? != 1 {
+                    return Err(Error::Usage(format!("execução {id} indisponível para a subtarefa {}", row.id)));
+                }
+                ids.push(id);
+            }
+            Ok(())
+        })?;
+        tx.commit()?;
+        if warning.is_some() {
+            ids.clear();
+        }
+        Ok((ids, warning))
+    }
+
+    pub(crate) fn finish_chain_agent_runs(
+        &mut self,
+        task_id: &str,
+        ids: &[i64],
+        run: &AgentRun<'_>,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return self.add_agent_run(task_id, run);
+        }
+        let tx = self.write()?;
+        let now = now_iso();
+        let changed = dumps(run.changed_files)?;
+        for id in ids {
+            tx.execute(
+                "UPDATE agent_runs SET model = ?2, finished_at = ?3, exit_code = ?4, timed_out = ?5, stdout = ?6, stderr = ?7, status = ?8, changed_files_json = ?9 WHERE id = ?1 AND finished_at IS NULL",
+                params![id, run.model, now, i64::from(run.error.is_some()), i64::from(run.timed_out), run.text, run.error.unwrap_or_default(), run.status, changed],
+            )?;
+        }
+        Ok(tx.commit()?)
+    }
+
     pub fn add_agent_run(&mut self, task_id: &str, run: &AgentRun<'_>) -> Result<()> {
         Self::insert_agent_run(&self.conn, task_id, run)
     }
@@ -738,16 +906,64 @@ impl Repository {
         id: &str,
     ) -> Result<std::collections::BTreeMap<String, String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT role, model FROM agent_runs WHERE task_id = ?1 AND status = 'completed' ORDER BY rowid",
+            "SELECT role, model, status FROM agent_runs WHERE task_id = ?1 \
+             AND agent <> 'runtime' AND model IS NOT NULL \
+             AND status IN ('completed', 'failed') ORDER BY rowid",
         )?;
-        let rows = stmt.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let rows = stmt.query_map([id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut roles = std::collections::BTreeMap::new();
+        let mut completed = BTreeSet::new();
+        let mut failed = BTreeSet::new();
+        for row in rows {
+            let (role, model, status) = row?;
+            if status == "completed" {
+                completed.insert((role.clone(), model.clone()));
+                roles.insert(role, model);
+            } else {
+                failed.insert((role, model));
+            }
+        }
+        for (role, model) in failed.difference(&completed) {
+            let entry = roles.entry(role.clone()).or_insert_with(String::new);
+            if !entry.is_empty() {
+                entry.push_str(", ");
+            }
+            entry.push_str(model);
+            entry.push_str(" (falhou)");
+        }
+        Ok(roles)
     }
 
     /// Memórias com mais palavras em comum com o pedido, entre as 100 mais recentes.
     pub fn search_memories(&self, query: &str, limit: usize) -> Result<Vec<String>> {
         Ok(self
-            .ranked_memories(query, &["learning".into(), "episode".into()], limit, true)?
+            .ranked_memories(
+                query,
+                &["learning".into(), "episode".into()],
+                limit,
+                true,
+                false,
+            )?
+            .into_iter()
+            .map(|(_, _, content)| content)
+            .collect())
+    }
+
+    pub(crate) fn context_memories(&self, query: &str, limit: usize) -> Result<Vec<String>> {
+        Ok(self
+            .ranked_memories(
+                query,
+                &["learning".into(), "episode".into()],
+                limit,
+                true,
+                true,
+            )?
             .into_iter()
             .map(|(_, _, content)| content)
             .collect())
@@ -759,7 +975,7 @@ impl Repository {
         types: &[String],
         limit: usize,
     ) -> Result<Vec<(String, Option<String>, String)>> {
-        self.ranked_memories(query, types, limit, false)
+        self.ranked_memories(query, types, limit, false, false)
     }
 
     fn ranked_memories(
@@ -768,11 +984,27 @@ impl Repository {
         types: &[String],
         limit: usize,
         context: bool,
+        prioritize_blockers: bool,
     ) -> Result<Vec<(String, Option<String>, String)>> {
         let words = |text: &str| {
-            let mut words = crate::guidance::words(text);
-            words.remove("src");
-            words
+            // Preserve standalone uses such as `PDF`, but not the suffix of `report.pdf`.
+            let mut normalized = String::new();
+            for path in crate::guidance::path_tokens(text) {
+                let basename = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                let stem = basename.rsplit_once('.').filter(|(stem, ext)| {
+                    !stem.is_empty() && !ext.is_empty() && ext.chars().all(char::is_alphanumeric)
+                });
+                normalized.push_str(if let Some((stem, _)) = stem {
+                    &path[..path.len() - basename.len() + stem.len()]
+                } else {
+                    path
+                });
+                normalized.push(' ');
+            }
+            crate::guidance::words(&normalized)
+                .into_iter()
+                .filter(|word| word != "src" && !crate::guidance::generic_request_verb(word))
+                .collect::<BTreeSet<_>>()
         };
         let query = words(query);
         if query.is_empty() {
@@ -835,6 +1067,44 @@ impl Repository {
                     meta["session_digest"]
                         .as_str()
                         .map_or(content, str::to_owned)
+                } else {
+                    content
+                };
+                let content = if prioritize_blockers && kind == "learning" {
+                    let blockers: Vec<_> = meta["blockers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .filter(|text| !text.trim().is_empty())
+                        .take(5)
+                        .collect();
+                    if blockers.is_empty() {
+                        content
+                    } else {
+                        let budget = 580 / blockers.len();
+                        let blockers = blockers
+                            .into_iter()
+                            .map(|text| {
+                                let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                                line[..line.floor_char_boundary(budget)].to_owned()
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        let mut lines: Vec<_> = content
+                            .lines()
+                            .filter(|line| !line.starts_with("blockers: "))
+                            .map(str::to_owned)
+                            .collect();
+                        let index = lines
+                            .iter()
+                            .position(|line| {
+                                line.starts_with("status:") || line.starts_with("status=")
+                            })
+                            .map_or(0, |index| index + 1);
+                        lines.insert(index, format!("blockers: {blockers}"));
+                        lines.join("\n")
+                    }
                 } else {
                     content
                 };
@@ -956,7 +1226,7 @@ impl Repository {
                      AND type = 'loop_progress' ORDER BY id DESC LIMIT 1) \
                  UNION ALL \
                  SELECT id FROM (SELECT id FROM task_events WHERE task_id = ?1 \
-                     AND type <> 'loop_progress' ORDER BY id DESC LIMIT 40) \
+                     AND type <> 'loop_progress' AND type NOT GLOB 'subtask_*' ORDER BY id DESC LIMIT 40) \
              ) ORDER BY sequence",
             [task_id],
         )
@@ -1359,8 +1629,176 @@ fn sync_run(conn: &Connection, task: &TaskRecord) -> Result<()> {
     Ok(())
 }
 
-/// Tarefa terminada não deixa estágio em execução. Esta versão não cria a cadeia de
-/// subtarefas, mas pode encerrar uma tarefa do Python que tem a sua.
+#[derive(Clone)]
+struct ChainRow {
+    id: i64,
+    role: String,
+    stage: String,
+    description: String,
+    status: String,
+    position: Option<i64>,
+    depends_on: Option<i64>,
+    attempt: i64,
+    replaces_id: Option<i64>,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+    run: Option<i64>,
+    payload: Value,
+}
+
+fn chain_rows(conn: &Connection, id: &str) -> Result<Vec<ChainRow>> {
+    Ok(conn.prepare(
+        "SELECT id, role, stage, description, status, position, depends_on, coalesce(attempt, 1), replaces_id, started_at, finished_at, agent_run_id, payload_json FROM subtasks WHERE task_id = ?1 AND stage IS NOT NULL ORDER BY position, id",
+    )?.query_map([id], |r| Ok(ChainRow {
+        id: r.get(0)?, role: r.get(1)?, stage: r.get(2)?, description: r.get(3)?,
+        status: r.get(4)?, position: r.get(5)?, depends_on: r.get(6)?, attempt: r.get(7)?,
+        replaces_id: r.get(8)?, started_at: r.get(9)?, finished_at: r.get(10)?,
+        run: r.get(11)?, payload: from_json(r, 12)?.unwrap_or_else(|| json!({})),
+    }))?.collect::<rusqlite::Result<_>>()?)
+}
+
+fn chain_savepoint(
+    conn: &Connection,
+    action: impl FnOnce() -> Result<()>,
+) -> Result<Option<String>> {
+    conn.execute_batch("SAVEPOINT stage_chain")?;
+    let warning = match action() {
+        Ok(()) => None,
+        Err(error) => {
+            conn.execute_batch("ROLLBACK TO stage_chain")?;
+            Some(format!("Falha ao gravar cadeia de subtarefas: {error}"))
+        }
+    };
+    conn.execute_batch("RELEASE stage_chain")?;
+    Ok(warning)
+}
+
+fn chain_event(
+    conn: &Connection,
+    id: &str,
+    row: &ChainRow,
+    status: &str,
+    kind: &str,
+) -> Result<()> {
+    let mut event = Event::new(
+        kind,
+        json!({
+            "subtask_id": row.id, "stage": row.stage, "position": row.position,
+            "depends_on": row.depends_on, "attempt": row.attempt, "status": status,
+            "summary": format!("subtarefa {}: {status}", row.stage),
+        }),
+    );
+    event.role = Some(row.role.clone());
+    event.agent_run_id = row.run.map(|run| run.to_string());
+    insert_event(conn, id, &event)
+}
+
+fn fail_chain_row(
+    conn: &Connection,
+    id: &str,
+    row: &ChainRow,
+    now: &str,
+    error: &str,
+) -> Result<()> {
+    conn.execute("UPDATE agent_runs SET status = 'failed', finished_at = ?2, stderr = coalesce(nullif(stderr, ''), ?3) WHERE id = ?1 AND finished_at IS NULL", params![row.run, now, error])?;
+    let limited: String = error.chars().take(500).collect();
+    conn.execute("UPDATE subtasks SET status = 'FAILED', finished_at = ?2, payload_json = json_set(coalesce(nullif(payload_json, ''), '{}'), '$.error', ?3) WHERE id = ?1", params![row.id, now, limited])?;
+    chain_event(conn, id, row, "FAILED", "subtask_failed")
+}
+
+fn advance_chain(conn: &Connection, id: &str, state: TaskState) -> Result<()> {
+    let Some(stage) = crate::chain::entry(state) else {
+        return Ok(());
+    };
+    let mut rows = chain_rows(conn, id)?;
+    if rows
+        .iter()
+        .any(|r| r.status == "RUNNING" && r.stage == stage)
+    {
+        return Ok(());
+    }
+    let now = now_iso();
+    for row in rows.iter_mut().filter(|r| r.status == "RUNNING") {
+        conn.execute("UPDATE agent_runs SET status = 'completed', finished_at = ?2 WHERE id = ?1 AND finished_at IS NULL", params![row.run, now])?;
+        conn.execute(
+            "UPDATE subtasks SET status = 'DONE', finished_at = ?2 WHERE id = ?1",
+            params![row.id, now],
+        )?;
+        row.status = "DONE".into();
+        chain_event(conn, id, row, "DONE", "subtask_completed")?;
+    }
+    let Some(attempt) = rows
+        .iter()
+        .filter(|r| r.stage == stage)
+        .map(|r| r.attempt)
+        .max()
+    else {
+        return Ok(());
+    };
+    let mut group: Vec<_> = rows
+        .iter()
+        .filter(|r| r.stage == stage && r.attempt == attempt)
+        .cloned()
+        .collect();
+    if group
+        .iter()
+        .any(|r| !matches!(r.status.as_str(), "PENDING" | "READY"))
+    {
+        for row in &mut group {
+            let dependency = rows
+                .iter()
+                .filter(|r| r.stage != stage && r.position < row.position)
+                .max_by_key(|r| (r.position, r.id))
+                .map(|r| r.id);
+            conn.execute("INSERT INTO subtasks (task_id, role, description, status, payload_json, stage, position, depends_on, attempt, replaces_id) SELECT task_id, role, description, 'PENDING', payload_json, stage, position, ?2, ?3, id FROM subtasks WHERE id = ?1", params![row.id, dependency, attempt + 1])?;
+            row.id = conn.last_insert_rowid();
+            row.attempt += 1;
+            row.depends_on = dependency;
+            row.run = None;
+            row.status = "PENDING".into();
+            chain_event(conn, id, row, "PENDING", "subtask_created")?;
+        }
+    }
+    for row in &mut group {
+        if row.status == "PENDING" {
+            if let Some(dependency) = row.depends_on {
+                let mut latest = rows.iter().find(|r| r.id == dependency);
+                while let Some(next) = latest.and_then(|r| {
+                    rows.iter()
+                        .find(|next| next.replaces_id == Some(r.id) && next.id > r.id)
+                }) {
+                    latest = Some(next);
+                }
+                if !latest.is_some_and(|r| r.status == "DONE") {
+                    return Err(Error::Usage(format!(
+                        "subtarefa {}: dependência {dependency} não está DONE",
+                        row.id
+                    )));
+                }
+            }
+            conn.execute(
+                "UPDATE subtasks SET status = 'READY' WHERE id = ?1",
+                [row.id],
+            )?;
+            chain_event(conn, id, row, "READY", "subtask_ready")?;
+        }
+        if row.run.is_none() {
+            let command = dumps(&[
+                "internal",
+                row.payload["executor"]
+                    .as_str()
+                    .unwrap_or("orchestrator_runtime.tasks.service"),
+            ])?;
+            conn.execute("INSERT INTO agent_runs (task_id, role, agent, command_json, started_at, status, timed_out, stdout, stderr, changed_files_json) VALUES (?1, ?2, 'runtime', ?3, ?4, 'running', 0, '', '', '[]')", params![id, row.role, command, now])?;
+            row.run = Some(conn.last_insert_rowid());
+        }
+        conn.execute("UPDATE subtasks SET status = 'RUNNING', started_at = coalesce(started_at, ?2), agent_run_id = ?3 WHERE id = ?1", params![row.id, now, row.run])?;
+        chain_event(conn, id, row, "RUNNING", "subtask_started")?;
+    }
+    Ok(())
+}
+
+/// Tarefa terminada não deixa estágio em execução, inclusive em cadeias do Python.
 fn close_chain(conn: &Connection, task_id: &str, end: TaskState) -> Result<()> {
     struct Stage {
         id: i64,
@@ -1438,6 +1876,21 @@ fn transition(
     to: TaskState,
     note: TransitionNote<'_>,
 ) -> Result<TaskRecord> {
+    let mut warnings = Vec::new();
+    let next = transition_inner(conn, task, to, note, &mut warnings)?;
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+    Ok(next)
+}
+
+fn transition_inner(
+    conn: &Connection,
+    task: &mut TaskRecord,
+    to: TaskState,
+    note: TransitionNote<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<TaskRecord> {
     if let Some(fresh) = get_task(conn, &task.id)? {
         task.status = fresh.status;
         task.cancel_requested |= fresh.cancel_requested;
@@ -1463,8 +1916,29 @@ fn transition(
     if let Some(error) = note.error {
         next.error = Some(error.to_owned());
     }
-    if to.is_terminal() {
-        close_chain(conn, &task.id, to)?;
+    if to.is_terminal()
+        && let Some(warning) = chain_savepoint(conn, || close_chain(conn, &task.id, to))?
+    {
+        warnings.push(warning);
+        if let Some(warning) = chain_savepoint(conn, || {
+            let now = now_iso();
+            let (running, unopened, run_status) = match to {
+                TaskState::Completed => ("DONE", "SKIPPED", "completed"),
+                TaskState::Cancelled => ("CANCELLED", "CANCELLED", "cancelled"),
+                _ => ("FAILED", "CANCELLED", "failed"),
+            };
+            conn.execute(
+                "UPDATE agent_runs SET status = ?2, finished_at = ?3 WHERE finished_at IS NULL AND id IN (SELECT agent_run_id FROM subtasks WHERE task_id = ?1 AND stage IS NOT NULL AND status = 'RUNNING')",
+                params![task.id, run_status, now],
+            )?;
+            conn.execute(
+                "UPDATE subtasks SET status = CASE WHEN status = 'RUNNING' THEN ?2 ELSE ?3 END, finished_at = coalesce(finished_at, ?4) WHERE task_id = ?1 AND stage IS NOT NULL AND status IN ('PENDING', 'READY', 'RUNNING')",
+                params![task.id, running, unopened, now],
+            )?;
+            Ok(())
+        })? {
+            warnings.push(warning);
+        }
     }
     save_task(conn, &mut next)?;
     let mut event = Event::new(
@@ -1477,6 +1951,11 @@ fn transition(
     );
     event.agent = note.agent.map(str::to_owned);
     insert_event(conn, &task.id, &event)?;
+    if !to.is_terminal()
+        && let Some(warning) = chain_savepoint(conn, || advance_chain(conn, &task.id, to))?
+    {
+        warnings.push(warning);
+    }
     Ok(next)
 }
 

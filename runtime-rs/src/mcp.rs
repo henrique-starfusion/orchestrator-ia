@@ -177,7 +177,7 @@ fn start_delegate<W: Write + Send + 'static>(
         ));
     }
     slots.fetch_add(1, Ordering::AcqRel);
-    let slot = Arc::new(DelegationSlot(slots.clone()));
+    let slot = DelegationSlot(slots.clone());
     let delegation = match Delegation::prepare(project, arguments) {
         Ok(delegation) => Arc::new(delegation),
         Err(error) => {
@@ -196,16 +196,13 @@ fn start_delegate<W: Write + Send + 'static>(
     let (send, receive) = mpsc::sync_channel(1);
     let worker = delegation.clone();
     let worker_stop = stopped.clone();
-    let worker_slot = slot.clone();
     thread::spawn(move || {
-        let _slot = worker_slot;
         let result = worker.execute(&worker_stop);
         let _ = send.send(result);
     });
     let active = active.clone();
     let output = output.clone();
     thread::spawn(move || {
-        let _slot = slot;
         let expired = || Error::AgentDeadline(delegation.timeout.as_secs());
         let result = loop {
             if stopped.load(Ordering::Acquire) {
@@ -233,6 +230,8 @@ fn start_delegate<W: Write + Send + 'static>(
         } else {
             result
         };
+        // A chamada HTTP cancelada ainda pode estar retornando. Só o supervisor ocupa a vaga.
+        drop(slot);
         let (value, failed) = delegation.finish(&started, result);
         if !cancelled {
             let _ = write_reply(&output, delegate_reply(id, value.to_string(), failed));

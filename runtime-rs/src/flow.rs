@@ -477,8 +477,19 @@ impl Flow<'_> {
         run.task.analysis = Some(analysis);
         self.repo.save(&mut run.task)?;
 
+        match self.repo.create_chain(&run.task) {
+            Ok(Some(warning)) => {
+                run.done.warnings.insert(warning);
+            }
+            Err(error) => {
+                run.done
+                    .warnings
+                    .insert(format!("Falha ao criar cadeia de subtarefas: {error}"));
+            }
+            Ok(None) => {}
+        }
         self.move_to(run, TaskState::RetrievingMemory, "memory lookup", None)?;
-        let memories = self.repo.search_memories(&run.task.prompt, 3)?;
+        let memories = self.repo.context_memories(&run.task.prompt, 3)?;
         run.memories = memories
             .into_iter()
             .map(|memory| crate::redact::multiline(&memory, Some(self.host.token())))
@@ -613,7 +624,12 @@ impl Flow<'_> {
         if run.done.changed.is_empty()
             && let Some(error) = &run.done.unfinished
         {
-            let issue = Issue::blocking("AGENT-FAILED", format!("{}: {error}", role.name()));
+            let description = run.tracker.safe(&format!("{}: {error}", role.name()));
+            let cause = format!("AGENT-FAILED: {description}");
+            if let Some(warning) = self.repo.fail_running_subtasks(&run.task.id, &cause)? {
+                run.done.warnings.insert(run.tracker.safe(&warning));
+            }
+            let issue = Issue::blocking("AGENT-FAILED", description);
             run.done.verdict = Some(Verdict::rejected(issue, "o agente falhou sem alterar nada"));
             run.done.tests.clear();
             return self.decide(run);
@@ -1173,13 +1189,24 @@ impl Flow<'_> {
             "{prompt}\n\nPrazo: {} min. Sem a resposta final dentro dele, o seu relato se perde.",
             timeout.as_secs().div_ceil(60)
         );
+        let root = dunce::canonicalize(self.project).unwrap_or_else(|_| self.project.to_owned());
+        let mut known = run.done.changed.clone();
+        for text in run
+            .task
+            .requirements
+            .iter()
+            .map(String::as_str)
+            .chain(run.done.plan.as_deref())
+        {
+            known.extend(crate::guidance::mentioned_paths(&root, text));
+        }
         let guidance = crate::guidance::select(
             self.project,
             &self.policies,
             role,
             &run.task.prompt,
             &run.analysis.languages,
-            &run.done.changed,
+            &known,
         );
         let selection = (guidance.rules, guidance.skills, guidance.ignored);
         if (!guidance.text.is_empty() || !selection.2.is_empty() || run.guidance.borrow().is_some())
@@ -1222,6 +1249,17 @@ impl Flow<'_> {
             max_rounds: MAX_ROUNDS,
             format,
         };
+        let (run_ids, warning) = self.repo.begin_chain_agent_runs(
+            id,
+            role.name(),
+            provider(model),
+            model,
+            &self.project.to_string_lossy(),
+            &started_at,
+        )?;
+        if let Some(warning) = warning {
+            (self.report)(&warning);
+        }
         let Self { repo, report, .. } = self;
         let tracker = &run.tracker;
         let begin = |what: &str| tracker.start(Lane::Agent, what, Some(role.name()), Some(model));
@@ -1326,8 +1364,9 @@ impl Flow<'_> {
         } else {
             answered.join(", ")
         };
-        self.repo.add_agent_run(
+        self.repo.finish_chain_agent_runs(
             id,
+            &run_ids,
             &AgentRun {
                 role: role.name(),
                 agent: provider(model),
@@ -1388,7 +1427,12 @@ impl Flow<'_> {
             agent: agent.as_deref(),
             ..TransitionNote::new(reason)
         };
-        self.repo.transition(&mut run.task, to, note)?;
+        for warning in self
+            .repo
+            .transition_with_chain_warnings(&mut run.task, to, note)?
+        {
+            run.done.warnings.insert(run.tracker.safe(&warning));
+        }
         run.tracker.enter(to.as_str(), run.task.iteration);
         (self.report)(&format!("[{to}]"));
         Ok(())
@@ -1400,7 +1444,12 @@ impl Flow<'_> {
             error,
             ..TransitionNote::new(reason)
         };
-        self.repo.transition(&mut run.task, to, note)?;
+        for warning in self
+            .repo
+            .transition_with_chain_warnings(&mut run.task, to, note)?
+        {
+            run.done.warnings.insert(run.tracker.safe(&warning));
+        }
         let kind = match to {
             TaskState::Completed => "task_completed",
             _ => "task_incomplete",
@@ -1486,6 +1535,9 @@ impl Flow<'_> {
                         })
                 })
                 .map(|issue| {
+                    if issue.id == "AGENT-UNFINISHED" {
+                        return "AGENT-UNFINISHED: o executor encerrou sem concluir".to_owned();
+                    }
                     line(&format!("{}: {}", issue.id, issue.description))
                         .chars()
                         .take(400)

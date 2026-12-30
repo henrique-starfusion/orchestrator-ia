@@ -201,47 +201,76 @@ def check_suites(tmp: Path) -> None:
         same(f"suítes em '{name}'", got, python(project, ["api"] if changed else []))
 
 
+def host_text(content: str) -> dict:
+    return {"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": content}]}
+
+
+def host_run(project: Path, prompt: str, replies: list[dict | int | None], *, expected_exit: int = 0) -> dict:
+    """Executa o binário contra um ai-host local com respostas roteirizadas."""
+    class Host(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if not replies:
+                self.send_error(400, "roteiro de respostas esgotado")
+                return
+            reply = replies.pop(0)
+            if reply is None:
+                db_path = project / ".orchestrator/data/orchestrator.db"
+                with sqlite3.connect(db_path) as db:
+                    task_id, = db.execute("SELECT id FROM tasks").fetchone()
+                run("orchestrator-runtime-rs", "cancel", task_id, "--project", str(project))
+            if isinstance(reply, int):
+                self.send_error(reply)
+                return
+            body = json.dumps({"status": "completed", "output": [reply or host_text("")]}).encode()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                if reply is not None:
+                    raise
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    (project / ".orchestrator").mkdir(parents=True)
+    (project / "README.md").write_text("# x\n", encoding="utf-8")
+    host = "localhost"
+    with HTTPServer((host, 0), Host) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            env = {
+                "ORCHESTRATOR_AI_HOST_URL": f"http://{host}:{server.server_port}/v1",
+                "ORCHESTRATOR_AI_HOST_TOKEN": "".join(chr(c) for c in range(65, 97)),
+            }
+            result = subprocess.run(
+                [str(BIN / "orchestrator-runtime-rs"), "run", "--json", "--project",
+                 str(project), "--prompt", prompt],
+                capture_output=True, encoding="utf-8", env=os.environ | env, timeout=90,
+            )
+            assert result.returncode == expected_exit, (result.stdout, result.stderr)
+            assert not replies, f"respostas não consumidas: {replies!r}"
+            return json.loads(result.stdout)
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 def check_run(tmp: Path) -> None:
     """O binário de ponta a ponta, e o Python lendo a tarefa que ele deixou."""
-
-    def text(content: str) -> dict:
-        return {"type": "message", "role": "assistant",
-                "content": [{"type": "output_text", "text": content}]}
-
     write = {"type": "function_call", "call_id": "c1", "name": "write_file",
              "arguments": json.dumps({"path": "valor.txt", "content": "1"})}
     report = {"status": "done", "summary": "gravei", "remaining": [], "question": "", "options": []}
     verdict = {"approved": True, "score": 0.95, "blocking_issues": [],
                "non_blocking_issues": [], "summary": "ok"}
-    replies = [text("plano"), write, text(json.dumps(report)), text(json.dumps(verdict))]
-
-    class Host(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            self.rfile.read(int(self.headers["Content-Length"]))
-            body = json.dumps({"status": "completed", "output": [replies.pop(0)]}).encode()
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *_: object) -> None:
-            pass
-
     project = tmp / "fluxo"
-    (project / ".orchestrator").mkdir(parents=True)
-    (project / "README.md").write_text("# x\n")
-    server = HTTPServer(("127.0.0.1", 0), Host)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    credential = "".join(chr(c) for c in range(65, 97))
-    env = {
-        "ORCHESTRATOR_AI_HOST_URL": f"http://127.0.0.1:{server.server_port}/v1",
-        "ORCHESTRATOR_AI_HOST_TOKEN": credential,
-    }
-    with mock.patch.dict(os.environ, env):
-        raw = run("orchestrator-runtime-rs", "run", "--json", "--project", str(project),
-                  "--prompt", "Implemente valor.txt")
-    server.shutdown()
-    written = json.loads(raw)
+    written = host_run(project, "Implemente valor.txt", [
+        host_text("plano"), write, host_text(json.dumps(report)), host_text(json.dumps(verdict)),
+    ])
     repo = TaskRepository(str(project / ".orchestrator/data/orchestrator.db"))
     task = repo.get(written["task"]["id"])
     assert task is not None
@@ -389,6 +418,152 @@ def check_chain(tmp: Path) -> None:
     same("cancelar uma tarefa com estágios abertos", ended(by_rust), ended(by_python))
 
 
+def chain_snapshot(repo: TaskRepository, db_path: Path, task_id: str) -> tuple:
+    chain = repo.list_chain(task_id)
+    assert chain, "o runtime não criou a cadeia"
+    row_ids = {row["id"]: i for i, row in enumerate(chain, 1)}
+    with sqlite3.connect(db_path) as db:
+        db.row_factory = sqlite3.Row
+        runs = [dict(row) for row in db.execute(
+            "SELECT * FROM agent_runs WHERE task_id = ? ORDER BY id", (task_id,)
+        )]
+    run_ids = {row["id"]: i for i, row in enumerate(runs, 1)}
+    linked = [row["agent_run_id"] for row in chain if row["agent_run_id"] is not None]
+    assert len(linked) == len(set(linked)) and set(linked) == set(run_ids)
+    assert all(row["status"] not in {"PENDING", "READY", "RUNNING"} for row in chain)
+    for row in chain:
+        assert row.pop("task_id") == task_id
+        row["id"] = row_ids[row["id"]]
+        for key in ("depends_on", "replaces_id"):
+            if row[key] is not None:
+                row[key] = row_ids[row[key]]
+        if row["agent_run_id"] is not None:
+            row["agent_run_id"] = run_ids[row["agent_run_id"]]
+        for key in ("started_at", "finished_at"):
+            row[key] = bool(row[key])
+    for row in runs:
+        assert row.pop("task_id") == task_id
+        row["id"] = run_ids[row["id"]]
+        for key in ("started_at", "finished_at"):
+            row[key] = bool(row[key])
+        row["command_json"] = json.loads(row["command_json"])
+        if row["changed_files_json"] is not None:
+            row["changed_files_json"] = json.loads(row["changed_files_json"])
+        if row["cwd"]:
+            row["cwd"] = Path(row["cwd"]).resolve() == db_path.parents[2].resolve()
+    events = []
+    for event in repo.list_events(task_id):
+        if event["type"] == "state_changed":
+            events.append((event["type"], event["data"]["to"]))
+        elif event["type"].startswith("subtask_"):
+            assert event["task_id"] == event["run_id"] == task_id
+            assert event["workspace_id"]
+            data = dict(event["data"])
+            data["subtask_id"] = row_ids[data["subtask_id"]]
+            if data["depends_on"] is not None:
+                data["depends_on"] = row_ids[data["depends_on"]]
+            linked_run = event["agent_run_id"]
+            events.append((event["type"], event["role"], event["agent"],
+                           None if linked_run is None else run_ids[int(linked_run)], data))
+    return chain, runs, events
+
+
+def check_created_chains(tmp: Path) -> None:
+    """O Rust roda o fluxo; o repositório Python recebe os mesmos estímulos."""
+    report = json.dumps({"status": "done", "summary": "gravei", "remaining": [],
+                         "question": "", "options": []})
+
+    def verdict(approved: bool) -> str:
+        return json.dumps({"approved": approved, "score": 0.95 if approved else 0.4,
+                           "blocking_issues": [] if approved else ["ajuste o valor"],
+                           "non_blocking_issues": [], "summary": "conferi"})
+
+    def write(value: str) -> dict:
+        return {"type": "function_call", "call_id": f"write-{value}", "name": "write_file",
+                "arguments": json.dumps({"path": "valor.txt", "content": value})}
+
+    for loop_id in (None, "bug"):
+        prompt = ("/loop-bug " if loop_id else "") + "Grave o valor em valor.txt"
+        for case in ("completed", "corrected", "cancelled", "failed"):
+            rust_project = tmp / f"rust-chain-{loop_id}-{case}"
+            replies = [host_text("plano")]
+            if case == "cancelled":
+                replies.append(None)
+            elif case == "failed":
+                replies.append(401)
+            else:
+                replies += [write("1"), host_text(report), host_text(verdict(case != "corrected"))]
+                if case == "corrected":
+                    replies += [write("2"), host_text(report), host_text(verdict(True))]
+            terminal = {"cancelled": TaskState.CANCELLED, "failed": TaskState.FAILED}.get(
+                case, TaskState.COMPLETED
+            )
+            written = host_run(rust_project, prompt, replies,
+                               expected_exit=int(terminal != TaskState.COMPLETED))
+            rust_task = written["task"]
+            assert rust_task["status"] == terminal.value, written
+            rust_db = rust_project / ".orchestrator/data/orchestrator.db"
+            rust_repo = TaskRepository(str(rust_db))
+            rust = chain_snapshot(rust_repo, rust_db, rust_task["id"])
+
+            python_project = tmp / f"python-chain-{loop_id}-{case}"
+            python_db = python_project / ".orchestrator/data/orchestrator.db"
+            python_db.parent.mkdir(parents=True)
+            repo = TaskRepository(str(python_db))
+            task = TaskRecord(prompt=prompt, project_path=str(python_project))
+            repo.create(task)
+
+            def move(state: TaskState) -> None:
+                repo.transition(task, state, reason="paridade")
+
+            def agent(role: str, output: str | None, *, failed: bool = False) -> None:
+                provider = "claude" if role in {"planner", "validator"} else "codex"
+                runs = repo.begin_agent_runs(task.id, role=role, agent=provider,
+                                             model=f"{provider}/default", command_json="[]",
+                                             cwd=str(python_project), started_at=task.updated_at)
+                assert runs
+                if output is not None:
+                    for run_id in runs:
+                        repo.finish_agent_run(
+                            run_id, finished_at=task.updated_at, exit_code=int(failed),
+                            timed_out=False, stdout=output, stderr=rust_task["error"] if failed else "",
+                            status="failed" if failed else "completed",
+                            changed_files_json=json.dumps(["valor.txt"] if role in {"executor", "corrector"}
+                                                          and not failed else []),
+                        )
+
+            move(TaskState.ANALYZING)
+            repo.create_chain(task.id, [s.as_row() for s in chain_stages(LOOPS.get(loop_id))], loop=loop_id)
+            repo.advance_chain(task.id, task.status)
+            move(TaskState.RETRIEVING_MEMORY)
+            move(TaskState.PLANNING)
+            move(TaskState.SELECTING_AGENTS)
+            agent("planner", "plano")
+            move(TaskState.EXECUTING)
+            if case == "cancelled":
+                agent("executor", None)
+            elif case == "failed":
+                agent("executor", "", failed=True)
+            else:
+                agent("executor", report)
+                move(TaskState.TESTING)
+                move(TaskState.VALIDATING)
+                agent("validator", verdict(case != "corrected"))
+                if case == "corrected":
+                    move(TaskState.CORRECTING)
+                    move(TaskState.EXECUTING)
+                    agent("corrector", report)
+                    move(TaskState.TESTING)
+                    move(TaskState.VALIDATING)
+                    agent("validator", verdict(True))
+                move(TaskState.UPDATING_DOCUMENTATION)
+                move(TaskState.CONSOLIDATING)
+            move(terminal)
+            python = chain_snapshot(repo, python_db, task.id)
+            for field, actual, expected in zip(("cadeia", "agent_runs", "eventos"), rust, python):
+                same(f"{field}: {case}, roteiro={loop_id}", actual, expected)
+
+
 def check_queue(tmp: Path) -> None:
     from orchestrator_runtime.tasks.service import TaskService
 
@@ -467,6 +642,7 @@ def main() -> None:
         check_cli(Path(raw))
         check_run(Path(raw))
         check_chain(Path(raw))
+        check_created_chains(Path(raw))
 
 
 if __name__ == "__main__":

@@ -40,6 +40,22 @@ fn project_guidance_reaches_each_model_without_sending_file_bodies() {
             "---\ndescription: Padrões de interface\nglobs: [\"**/*.ts\"]\n---\nCORPO_DA_INTERFACE",
         ),
         (
+            ".cursor/rules/texto.mdc",
+            "---\ndescription: Formato cromático\nglobs: '**/*.txt'\n---\nCORPO_DA_REGRA",
+        ),
+        (
+            ".cursor/rules/planta.mdc",
+            "---\ndescription: Traçado espacial\nglobs: 'mapa.svg'\n---\nCORPO_DA_REGRA",
+        ),
+        (
+            ".cursor/rules/ausente.mdc",
+            "---\ndescription: Formato tabular\nglobs: '**/*.csv'\n---\nCORPO_DA_REGRA",
+        ),
+        (
+            ".cursor/rules/excecao.mdc",
+            "---\ndescription: Formato alternativo\nglobs: ['**/*.txt', '!cores.txt']\n---\nCORPO_DA_REGRA",
+        ),
+        (
             ".orchestrator/skills/gravacao/SKILL.md",
             "---\nname: gravacao\ndescription: Como gravar com segurança\n---\nCORPO_DA_SKILL",
         ),
@@ -52,14 +68,17 @@ fn project_guidance_reaches_each_model_without_sending_file_bodies() {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, contents).unwrap();
     }
-    let request = task(path, "Implemente uma rotina para gravar o valor");
+    let request = task(
+        path,
+        "Implemente uma rotina para gravar o valor em cores.txt.",
+    );
     let id = request.id.clone();
     let (result, bodies) = start(
         path,
         request,
         models(),
         vec![
-            text("plano"),
+            text("Criar `mapa.svg`"),
             write("src/value.ts", "export const value = 1;"),
             done(),
             verdict(false, &["src/value.ts:1: ajuste o valor"]),
@@ -81,10 +100,38 @@ fn project_guidance_reaches_each_model_without_sending_file_bodies() {
         assert!(instructions.contains("Convenção obrigatória"));
         assert!(!instructions.contains("CORPO_DA_"));
         assert!(!instructions.contains("CORPO_DO_"));
-        assert_eq!(
-            instructions.contains(".cursor/rules/interfaces.md"),
-            index >= 3
-        );
+        for (rule, description, globs, selected) in [
+            ("texto.mdc", "Formato cromático", "**/*.txt", true),
+            ("planta.mdc", "Traçado espacial", "mapa.svg", index > 0),
+            (
+                "interfaces.md",
+                "Padrões de interface",
+                "**/*.ts",
+                index >= 3,
+            ),
+            ("ausente.mdc", "Formato tabular", "**/*.csv", false),
+            (
+                "excecao.mdc",
+                "Formato alternativo",
+                "**/*.txt, !cores.txt",
+                false,
+            ),
+        ] {
+            let shown = if selected {
+                format!("- .cursor/rules/{rule} — {description}")
+            } else {
+                assert!(
+                    !instructions.contains(description),
+                    "turno {index}: {instructions}"
+                );
+                format!("- .cursor/rules/{rule} ({globs})")
+            };
+            assert!(
+                instructions.lines().any(|line| line == shown),
+                "turno {index}: falta {shown}\n{instructions}"
+            );
+        }
+        assert!(instructions.contains("leia antes de criar ou alterar"));
         for text in [
             ".orchestrator/skills/gravacao/SKILL.md",
             "Como gravar com segurança",
@@ -111,6 +158,49 @@ fn project_guidance_reaches_each_model_without_sending_file_bodies() {
             .unwrap()
             .contains(&json!(".cursor/rules/interfaces.md"))
     );
+}
+
+#[test]
+fn project_guidance_selects_paths_with_punctuation_and_bold_markup() {
+    for citation in [
+        "cores.txt?",
+        "cores.txt!",
+        "**cores.txt**",
+        "**cores.txt**?",
+    ] {
+        let dir = project();
+        let path = dir.path();
+        let rules = path.join(".cursor/rules");
+        fs::create_dir_all(&rules).unwrap();
+        fs::write(
+            rules.join("texto.mdc"),
+            "---\ndescription: Formato cromático\nglobs: '**/*.txt'\n---\n",
+        )
+        .unwrap();
+        let (result, bodies) = start(
+            path,
+            task(path, &format!("Implemente a lista em {citation}")),
+            models(),
+            vec![
+                text("Preparar a lista"),
+                write("cores.txt", "azul"),
+                done(),
+                verdict(true, &[]),
+            ],
+            &mut |_| {},
+        );
+        assert_eq!(result.unwrap().task.status, TaskState::Completed);
+        assert_eq!(bodies.len(), 4);
+        for (turn, body) in bodies.iter().enumerate() {
+            let instructions = body["instructions"].as_str().unwrap();
+            assert!(
+                instructions
+                    .lines()
+                    .any(|line| line == "- .cursor/rules/texto.mdc — Formato cromático"),
+                "{citation}, turno {turn}: {instructions}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -595,6 +685,258 @@ fn watching_the_output_does_not_change_it() {
     assert_eq!(watched.code, plain.code);
 }
 
+#[test]
+fn a_completed_task_persists_its_stage_chain() {
+    let dir = project();
+    let path = dir.path();
+    let (summary, _) = start(
+        path,
+        task(path, "Grave o valor em valor.txt"),
+        models(),
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    let task = summary.unwrap().task;
+    assert_eq!(task.status, TaskState::Completed);
+    let db = Connection::open(database_path(path)).unwrap();
+    let mut stmt = db.prepare(
+        "SELECT stage, status, attempt, agent_run_id FROM subtasks WHERE task_id = ?1 AND stage IS NOT NULL ORDER BY position, id",
+    ).unwrap();
+    let rows: Vec<_> = stmt
+        .query_map([&task.id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        rows.iter()
+            .map(|row| row.0.as_str())
+            .eq(["analyze", "plan", "execute", "test", "validate", "document"]),
+        "{rows:?}"
+    );
+    let mut runs = std::collections::BTreeSet::new();
+    for (stage, status, attempt, run) in rows {
+        assert_eq!(status, "DONE", "{stage}");
+        assert_eq!(attempt, 1, "{stage}");
+        assert!(
+            runs.insert(run.expect("estágio deve apontar para sua execução")),
+            "{stage}"
+        );
+    }
+}
+
+#[test]
+fn a_scripted_correction_persists_sibling_attempts_and_ordered_events() {
+    let dir = project();
+    let path = dir.path();
+    let (summary, _) = start(
+        path,
+        task(path, "/loop-bug Corrija o erro em valor.txt"),
+        models(),
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(false, &["ajuste o valor"]),
+            write("valor.txt", "2"),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    let task = summary.unwrap().task;
+    assert_eq!(task.status, TaskState::Completed);
+    let db = Connection::open(database_path(path)).unwrap();
+    let steps = &orchestrator_runtime::loops::get("bug").unwrap().stages;
+    let mut runs = std::collections::BTreeSet::new();
+    let repo = Repository::open(&database_path(path)).unwrap();
+    let events = repo.list_events(&task.id).unwrap();
+    let execute_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM subtasks WHERE task_id = ?1 AND stage = 'execute'",
+            [&task.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(execute_count, (steps.len() * 2) as i64);
+    for (index, expected) in steps.iter().enumerate() {
+        let mut previous = None;
+        for attempt in [1, 2] {
+            let (id, status, dependency, replaced, run, payload): (i64, String, i64, Option<i64>, i64, String) = db.query_row(
+                "SELECT id, status, depends_on, replaces_id, agent_run_id, payload_json FROM subtasks WHERE task_id = ?1 AND stage = 'execute' AND position = ?2 AND attempt = ?3",
+                rusqlite::params![task.id, index as i64 + 3, attempt],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            ).unwrap();
+            assert_eq!(status, "DONE");
+            assert_eq!(replaced, previous);
+            assert!(runs.insert(run), "execução compartilhada: {run}");
+            let preceding_stage: String = db
+                .query_row(
+                    "SELECT stage FROM subtasks WHERE id = ?1",
+                    [dependency],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(preceding_stage, "plan");
+            let payload: Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(payload["loop_step"], json!(index + 1));
+            assert_eq!(payload["loop_step_total"], json!(steps.len()));
+            assert_eq!(payload["loop_step_text"], json!(expected));
+            let history: Vec<_> = events
+                .iter()
+                .filter(|e| e.kind.starts_with("subtask_") && e.data["subtask_id"] == id)
+                .collect();
+            assert_eq!(
+                history.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+                [
+                    "subtask_created",
+                    "subtask_ready",
+                    "subtask_started",
+                    "subtask_completed"
+                ]
+            );
+            for (event, status) in history[1..].iter().zip(["READY", "RUNNING", "DONE"]) {
+                assert_eq!(event.role.as_deref(), Some("executor"));
+                assert_eq!(
+                    event.data,
+                    json!({"subtask_id": id, "stage": "execute", "position": index + 3, "depends_on": dependency, "attempt": attempt, "status": status, "summary": format!("subtarefa execute: {status}")})
+                );
+            }
+            assert_eq!(
+                history[2].agent_run_id.as_deref(),
+                Some(run.to_string().as_str())
+            );
+            previous = Some(id);
+        }
+    }
+}
+
+#[test]
+fn a_chain_advance_error_keeps_the_task_transition_and_rolls_back_stage_events() {
+    let dir = project();
+    let path = dir.path();
+    let db_path = database_path(path);
+    Repository::open(&db_path).unwrap();
+    Connection::open(&db_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_plan_ready BEFORE UPDATE OF status ON subtasks
+             WHEN NEW.stage = 'plan' AND NEW.status = 'READY'
+             BEGIN SELECT RAISE(ABORT, 'reject_plan_ready'); END;",
+        )
+        .unwrap();
+    let request = task(path, "Grave o valor em valor.txt");
+    let id = request.id.clone();
+    let (summary, _) = start(
+        path,
+        request,
+        models(),
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    let summary = summary.unwrap();
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert!(
+        summary
+            .warnings
+            .iter()
+            .any(|w| w.contains("reject_plan_ready")),
+        "{:?}",
+        summary.warnings
+    );
+    let repo = Repository::open(&db_path).unwrap();
+    let events = repo.list_events(&id).unwrap();
+    let planning = events
+        .iter()
+        .position(|e| e.kind == "state_changed" && e.data["to"] == "PLANNING")
+        .unwrap();
+    let next_transition = events[planning + 1..]
+        .iter()
+        .position(|e| e.kind == "state_changed")
+        .unwrap()
+        + planning
+        + 1;
+    assert!(
+        events[planning + 1..next_transition]
+            .iter()
+            .all(|e| !e.kind.starts_with("subtask_"))
+    );
+    assert!(events.iter().all(|e| e.data["stage"] != "plan"
+        || !matches!(e.kind.as_str(), "subtask_ready" | "subtask_started")));
+}
+
+#[test]
+fn a_chain_creation_error_rolls_back_subtasks_but_not_the_task() {
+    let dir = project();
+    let path = dir.path();
+    let request = task(path, "Grave o valor em valor.txt");
+    let id = request.id.clone();
+    let db_path = database_path(path);
+    Repository::open(&db_path).unwrap();
+    Connection::open(&db_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_second_stage BEFORE INSERT ON subtasks
+             WHEN NEW.stage = 'plan' BEGIN SELECT RAISE(ABORT, 'reject_second_stage'); END;",
+        )
+        .unwrap();
+    let (summary, _) = start(
+        path,
+        request,
+        models(),
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    let summary = summary.unwrap();
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert!(
+        summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("reject_second_stage")),
+        "{:?}",
+        summary.warnings
+    );
+    let db = Connection::open(db_path).unwrap();
+    let rows: i64 = db
+        .query_row(
+            "SELECT count(*) FROM subtasks WHERE task_id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0);
+    let events: i64 = db
+        .query_row(
+            "SELECT count(*) FROM task_events WHERE task_id = ?1 AND type GLOB 'subtask_*'",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(events, 0);
+}
+
 fn count(project: &Path, table: &str) -> i64 {
     Connection::open(database_path(project))
         .unwrap()
@@ -676,7 +1018,16 @@ fn plans_develops_tests_validates_and_corrects() {
     // Uma antes da tarefa e uma por volta.
     assert_eq!(count(dir.path(), "test_runs"), 3);
     assert_eq!(count(dir.path(), "validation_rounds"), 2);
-    assert_eq!(count(dir.path(), "agent_runs"), 5);
+    assert_eq!(count(dir.path(), "agent_runs"), 9);
+    let model_runs: i64 = Connection::open(database_path(dir.path()))
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM agent_runs WHERE agent <> 'runtime'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(model_runs, 5);
     let memories: Vec<String> = Connection::open(database_path(dir.path()))
         .unwrap()
         .prepare("SELECT kind FROM memories WHERE task_id = ?1 ORDER BY kind")
@@ -858,6 +1209,120 @@ fn an_invalid_learning_index_is_preserved_without_failing_the_task() {
         ))
         .is_file()
     );
+}
+
+#[test]
+fn unrelated_memories_do_not_reach_the_planner_by_extension_or_generic_verb() {
+    for (old, request) in [
+        ("Revise mcp-teste.txt", "Confira cores.txt"),
+        ("Revise **mcp-teste.txt**", "Confira **cores.txt**"),
+        ("Revise mcp-teste.txt:10:5", "Confira cores.txt:10:5"),
+        (
+            "Revise **mcp-teste.txt**:10:5",
+            "Confira **cores.txt**:10:5",
+        ),
+        ("Atualize o relatório de vendas", "Atualize a tela de login"),
+    ] {
+        let dir = project();
+        let path = dir.path();
+        drop(Repository::open(&database_path(path)).unwrap());
+        Connection::open(database_path(path))
+            .unwrap()
+            .execute(
+                "INSERT INTO memories (kind, content) VALUES ('episode', ?1)",
+                [format!("prompt={old}")],
+            )
+            .unwrap();
+        let (result, bodies) = start(
+            path,
+            task(path, request),
+            models(),
+            vec![
+                text("plano"),
+                write("entrega.md", "resultado"),
+                done(),
+                verdict(true, &[]),
+            ],
+            &mut |_| {},
+        );
+        assert_eq!(result.unwrap().task.status, TaskState::Completed);
+        assert!(!prompt(&bodies[0]).contains(old), "{}", prompt(&bodies[0]));
+    }
+}
+
+#[test]
+fn memory_context_preserves_blockers_and_caps_each_record_at_1024_bytes() {
+    let dir = project();
+    let path = dir.path();
+    let db = database_path(path);
+    drop(Repository::open(&db).unwrap());
+    let digest = format!(
+        "task_id: anterior\nstatus: INCOMPLETE\narquivos: {}\nFORA_DO_LIMITE",
+        "ç".repeat(550)
+    );
+    Connection::open(db)
+        .unwrap()
+        .execute(
+            "INSERT INTO memories (kind, content, meta_json) VALUES ('learning', '', ?1)",
+            [json!({
+                "objective": "Ordenação do catálogo",
+                "session_digest": digest,
+                "blockers": ["Reproduzir o empate entre produtos"],
+            })
+            .to_string()],
+        )
+        .unwrap();
+    let (result, bodies) = start(
+        path,
+        task(path, "Confira a ordenação do catálogo"),
+        models(),
+        vec![
+            text("plano"),
+            write("entrega.md", "resultado"),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    assert_eq!(result.unwrap().task.status, TaskState::Completed);
+    for body in &bodies[..2] {
+        let content = prompt(body);
+        let record = content.split_once("- Registro anterior:\n").unwrap().1;
+        let record = record
+            .lines()
+            .map_while(|line| line.strip_prefix("    "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            (1023..=1024).contains(&record.len()),
+            "{} bytes",
+            record.len()
+        );
+        assert!(
+            record.contains("Reproduzir o empate entre produtos"),
+            "{record}"
+        );
+        assert!(!record.contains("FORA_DO_LIMITE"));
+    }
+}
+
+#[test]
+fn learning_records_the_model_when_all_its_runs_fail() {
+    let dir = project();
+    let path = dir.path();
+    let (summary, bodies) = run(path, vec![error(401)]);
+    assert_eq!(summary.task.status, TaskState::Failed);
+    let model = bodies[0]["model"].as_str().unwrap();
+    let db = Connection::open(database_path(path)).unwrap();
+    let meta: String = db
+        .query_row(
+            "SELECT meta_json FROM memories WHERE task_id = ?1 AND kind = 'learning'",
+            [&summary.task.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let meta: Value = serde_json::from_str(&meta).unwrap();
+    assert_eq!(meta["roles"]["planner"], format!("{model} (falhou)"));
 }
 
 #[test]
@@ -1704,9 +2169,22 @@ fn a_crash_while_resuming_keeps_the_iteration_and_the_stage() {
 
         // Duas quedas antes de a retomada chegar a um agente.
         let repo = Repository::open(&database_path(path)).unwrap();
+        let db = Connection::open(database_path(path)).unwrap();
+        let running = || {
+            db.prepare(
+                "SELECT DISTINCT stage FROM subtasks WHERE task_id = ?1 AND status = 'RUNNING'",
+            )
+            .unwrap()
+            .query_map([&stopped.id], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        assert_eq!(running(), [if validator { "validate" } else { "execute" }]);
         for at in ["[RETRIEVING_MEMORY]", "[SELECTING_AGENTS]"] {
             let request = checkpoint::interrupted(&repo, path, &stopped.id).unwrap();
             crash(path, request, vec![], at, &mut |_| {});
+            assert!(running().len() <= 1, "{at}: {:?}", running());
         }
 
         let replies = if validator {
@@ -1719,6 +2197,12 @@ fn a_crash_while_resuming_keeps_the_iteration_and_the_stage() {
         assert_eq!(summary.task.status, TaskState::Completed);
         assert_eq!(summary.task.iteration, 2);
         assert_eq!(bodies.len(), expected);
+        let open: i64 = db.query_row(
+            "SELECT count(*) FROM subtasks WHERE task_id = ?1 AND status IN ('PENDING', 'READY', 'RUNNING')",
+            [&stopped.id],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(open, 0);
         if !validator {
             assert_eq!(bodies[0]["model"], "codex/default");
             assert!(prompt(&bodies[0]).contains("problema apontado"));
@@ -1772,7 +2256,52 @@ fn a_paused_validator_resumes_without_the_executor() {
     let (stopped, _) = run(path, replies);
     assert_eq!(stopped.task.status, TaskState::Validating);
     assert_eq!(count(path, "validation_rounds"), 0);
+    let db = Connection::open(database_path(path)).unwrap();
+    let chain = || {
+        db.prepare("SELECT id, stage, status, attempt, replaces_id FROM subtasks WHERE task_id = ?1 ORDER BY id")
+            .unwrap()
+            .query_map([&stopped.task.id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?, row.get::<_, Option<i64>>(4)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let before = chain();
+    assert_eq!(
+        before
+            .iter()
+            .filter(|row| row.2 == "RUNNING")
+            .map(|row| row.1.as_str())
+            .collect::<Vec<_>>(),
+        ["validate"]
+    );
     let (summary, bodies) = resume(path, &stopped.task.id, vec![verdict(true, &[])]);
+    let after = chain();
+    assert!(
+        after
+            .iter()
+            .all(|row| !matches!(row.2.as_str(), "PENDING" | "READY" | "RUNNING"))
+    );
+    for old in &before {
+        assert!(
+            after
+                .iter()
+                .any(|row| row.0 == old.0 && row.1 == old.1 && row.3 == old.3)
+        );
+    }
+    let original = before
+        .iter()
+        .filter(|row| row.1 == "validate")
+        .max_by_key(|row| row.3)
+        .unwrap();
+    let retried: Vec<_> = after
+        .iter()
+        .filter(|row| row.1 == "validate" && row.3 > original.3)
+        .collect();
+    assert_eq!(retried.len(), 1);
+    assert_eq!(retried[0].3, original.3 + 1);
+    assert_eq!(retried[0].4, Some(original.0));
     assert_eq!(summary.task.status, TaskState::Completed);
     assert_eq!(summary.task.iteration, 1);
     assert_eq!(summary.report, "fiz");
@@ -1781,6 +2310,46 @@ fn a_paused_validator_resumes_without_the_executor() {
     assert_eq!(bodies[0]["model"], "claude/default");
     // Base, antes da parada e de novo na retomada.
     assert_eq!(count(path, "test_runs"), 3);
+}
+
+#[test]
+fn runtime_learning_files_do_not_count_as_changes_before_or_after_resume() {
+    let dir = project();
+    let path = dir.path();
+    let files = [
+        ".orchestrator/memory/learnings/sidecar.md",
+        ".orchestrator/memory/index.json",
+        ".orchestrator/memory/.index-sidecar",
+    ];
+    let mut replies = vec![text("plano"), write("valor.txt", "1"), done()];
+    replies.extend(outage(4));
+    let mut wrote = false;
+    let (result, _) = start(
+        path,
+        task(path, "Implemente o valor em valor.txt"),
+        models(),
+        replies,
+        &mut |line| {
+            if line == "executor: codex/default" && !wrote {
+                for file in files {
+                    let target = path.join(file);
+                    fs::create_dir_all(target.parent().unwrap()).unwrap();
+                    fs::write(target, "{}").unwrap();
+                }
+                wrote = true;
+            }
+        },
+    );
+    assert!(wrote);
+    let stopped = result.unwrap();
+    assert_eq!(stopped.task.status, TaskState::Validating);
+    assert!(stopped.changed_files.iter().eq(["valor.txt"]));
+    let (summary, bodies) = resume(path, &stopped.task.id, vec![verdict(true, &[])]);
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert!(summary.changed_files.iter().eq(["valor.txt"]));
+    for file in files {
+        assert!(!prompt(&bodies[0]).contains(file));
+    }
 }
 
 #[test]
@@ -1795,7 +2364,7 @@ fn a_paused_validator_does_not_approve_unfinished_work() {
         report(
             "needs_decision",
             "metade",
-            json!({"question": "Qual valor?"}),
+            json!({"question": "MARCADOR_PRIVADO_DO_EXECUTOR"}),
         ),
     ];
     replies.extend(outage(4));
@@ -1805,6 +2374,27 @@ fn a_paused_validator_does_not_approve_unfinished_work() {
     assert_eq!(summary.task.status, TaskState::Incomplete);
     let issues = summary.validation.unwrap().blocking_issues;
     assert!(issues.iter().any(|issue| issue.id == "AGENT-UNFINISHED"));
+    let db = Connection::open(database_path(path)).unwrap();
+    let stored: String = db
+        .query_row(
+            "SELECT content || meta_json FROM memories WHERE task_id = ?1 AND kind = 'learning'",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let digest = summary.task.analysis.as_ref().unwrap()["session_digest"]
+        .as_str()
+        .unwrap();
+    for value in [
+        stored.as_str(),
+        digest,
+        &fs::read_to_string(path.join(orchestrator_runtime::learnings::relative_path(&id)))
+            .unwrap(),
+        &fs::read_to_string(path.join(".orchestrator/memory/index.json")).unwrap(),
+    ] {
+        assert!(!value.contains("MARCADOR_PRIVADO_DO_EXECUTOR"), "{value}");
+    }
+    assert!(stored.contains("AGENT-UNFINISHED"));
 }
 
 #[test]
@@ -2442,6 +3032,19 @@ fn a_refused_token_fails_the_task_at_once() {
     let dir = project();
     let (summary, _) = run(dir.path(), vec![error(401)]);
     assert_eq!(summary.task.status, TaskState::Failed);
+    let db = Connection::open(database_path(dir.path())).unwrap();
+    let mut stmt = db
+        .prepare("SELECT stage, status FROM subtasks WHERE task_id = ?1 ORDER BY position, id")
+        .unwrap();
+    let stages: Vec<(String, String)> = stmt
+        .query_map([&summary.task.id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(stages.len(), 6);
+    assert_eq!(stages[0], ("analyze".into(), "DONE".into()));
+    assert_eq!(stages[1], ("plan".into(), "FAILED".into()));
+    assert!(stages[2..].iter().all(|(_, state)| state == "CANCELLED"));
     assert!(summary.task.error.unwrap().contains("401"));
 }
 

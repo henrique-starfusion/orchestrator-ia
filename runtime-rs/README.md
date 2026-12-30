@@ -359,6 +359,21 @@ trava, esse prazo não libera o projeto.
   histórico for reescrito ou a branch mudar, o resultado traz um aviso.
 - Nomes de arquivo com acento são reconhecidos. O Python recebe o nome escapado pelo git.
 - `task list` e `task status` só leem no Rust. `orchestrator_status` pode avançar a fila.
+  `task status --json` e `orchestrator_status` mostram `chain` e `current_stage`;
+  `task status --text` mostra o estado e a tentativa de cada estágio.
+- Cada subtarefa tem sua própria linha em `agent_runs`. O estágio abre uma execução
+  lógica do runtime antes de começar; quando há chamada de modelo, ela assume essa
+  linha e grava o resultado ao fim. Execuções puramente internas não contam como
+  execuções de modelo.
+- Ao verificar se uma dependência está `DONE`, o Rust segue a cadeia de substituições
+  até a tentativa mais recente, sem alterar a dependência registrada originalmente.
+- As regras por arquivo dão prioridade a globs que casam com caminhos conhecidos do
+  pedido, dos requisitos, do plano ou das alterações. Os prompts também listam, dentro
+  do limite de contexto, regras por arquivo não selecionadas para leitura antes de
+  editar um caminho correspondente.
+- A memória não considera apenas extensão de arquivo ou verbo genérico como sinal de
+  relevância. Os bloqueios vêm antes dos detalhes que podem ser cortados pelo limite
+  de contexto.
 - O Python pode ler a fila do Rust, mas não respeita suas travas. Não execute os dois
   runtimes simultaneamente no mesmo projeto. A tarefa iniciada pela fila herda o
   ambiente do processo que a iniciou.
@@ -377,7 +392,7 @@ orquestrador do projeto, que as migrações dele o convertem.
 | `task list`, `logs`, `artifacts` | pronto |
 | Planejar, desenvolver, testar, validar e corrigir: `run` e `resume` | pronto, testado contra servidor simulado |
 | Eventos com sequência e Runs (0.4.87) | pronto |
-| Cadeia de estágios em `subtasks` (0.4.88) | encerra a do Python; ainda não cria a própria |
+| Cadeia de estágios em `subtasks` (0.4.88) | Paridade verificada para conclusão, correção, cancelamento e falha, com e sem roteiro: linhas, dependências, tentativas, `agent_runs` e eventos; subtarefas paralelas em worktrees ficam fora do escopo |
 | Engine Server (0.4.89) | falta |
 | Teste com o ai-host real | usado no Windows nas rodadas deste repositório |
 | Skills, regras e agentes do projeto nos prompts | pronto |

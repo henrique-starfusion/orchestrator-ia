@@ -423,8 +423,28 @@ fn discover(root: &Path, folders: &[&'static str], kind: Kind) -> Vec<Entry> {
     result
 }
 
+pub(crate) fn generic_request_verb(word: &str) -> bool {
+    matches!(
+        word,
+        "criar"
+            | "crie"
+            | "atualizar"
+            | "atualize"
+            | "corrigir"
+            | "corrija"
+            | "alterar"
+            | "altere"
+            | "adicionar"
+            | "adicione"
+            | "escrever"
+            | "escreva"
+            | "implementar"
+            | "implemente"
+    )
+}
+
 pub(crate) fn words(text: &str) -> BTreeSet<String> {
-    const STOP: &str = "com que uma dos das por sem não nao são sao nas nos pelo pela aos the and for are was not para como sobre todos todas quando porque projeto arquivo arquivos usar deve esse essa isso mais pode fazer regra regras padrao padrão padroes padrões with that this from your have will";
+    const STOP: &str = "tem ser foi seu sua entre cada com que uma dos das por sem não nao são sao nas nos pelo pela aos the and for are was not para como sobre todos todas quando porque projeto arquivo arquivos usar deve esse essa isso mais pode fazer regra regras padrao padrão padroes padrões with that this from your have will";
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|word| word.chars().count() >= 3)
         .map(str::to_lowercase)
@@ -488,6 +508,64 @@ fn brace_paths(glob: &str) -> Vec<String> {
     Vec::new()
 }
 
+const PATH_MATCH: usize = 10_000;
+
+pub(crate) fn path_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c.is_whitespace() || "\"'`()[]<>,;".contains(c))
+        .map(|token| {
+            fn strip_location(mut token: &str) -> &str {
+                for _ in 0..2 {
+                    match token.rsplit_once(':') {
+                        Some((path, number))
+                            if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) =>
+                        {
+                            token = path;
+                        }
+                        _ => break,
+                    }
+                }
+                token
+            }
+
+            let token = strip_location(token.trim_end_matches(['.', ':', '?', '!']));
+            token
+                .strip_prefix("**")
+                .and_then(|inner| inner.strip_suffix("**"))
+                .map_or(token, strip_location)
+        })
+}
+
+pub(crate) fn mentioned_paths(root: &Path, text: &str) -> BTreeSet<String> {
+    path_tokens(text)
+        .filter_map(|token| {
+            if token.is_empty()
+                || token.contains("://")
+                || token.contains(['*', '?', '{', '}', '!'])
+            {
+                return None;
+            }
+            let normalized = token.replace('\\', "/");
+            if normalized.split('/').any(|part| part == "..") {
+                return None;
+            }
+            let path = Path::new(&normalized);
+            let path = if path.is_absolute() {
+                path.strip_prefix(root).ok()?
+            } else {
+                if normalized.contains(':') || path.has_root() {
+                    return None;
+                }
+                path.strip_prefix("./").unwrap_or(path)
+            };
+            let path = path.to_str()?.replace('\\', "/");
+            (Path::new(&path).extension().is_some()
+                || (path.contains('/') && !path.ends_with('/'))
+                || root.join(&path).is_file())
+            .then_some(path)
+        })
+        .collect()
+}
+
 fn score(
     root: &Path,
     entry: &Entry,
@@ -495,9 +573,13 @@ fn score(
     languages: &[String],
     changed: &BTreeSet<String>,
 ) -> usize {
-    let relevant = words(&format!("{} {}", entry.meta.name, entry.meta.description))
-        .intersection(prompt)
-        .count();
+    let mut terms = words(&entry.meta.name);
+    terms.extend(
+        words(&entry.meta.description)
+            .into_iter()
+            .filter(|word| !generic_request_verb(word)),
+    );
+    let relevant = terms.intersection(prompt).count();
     let mut builder = GitignoreBuilder::new(root);
     for glob in &entry.meta.globs {
         let _ = builder.add_line(None, glob);
@@ -506,6 +588,15 @@ fn score(
         return relevant;
     };
     let matches = |path: &str| patterns.matched(path, false).is_ignore();
+    if changed.iter().any(|file| matches(file)) {
+        return PATH_MATCH + relevant;
+    }
+    if changed
+        .iter()
+        .any(|file| patterns.matched(file, false).is_whitelist())
+    {
+        return 0;
+    }
     let mut filenames = GitignoreBuilder::new(root);
     let mut language_paths = GitignoreBuilder::new(root);
     for glob in &entry.meta.globs {
@@ -546,9 +637,7 @@ fn score(
                 .as_ref()
                 .is_some_and(|patterns| patterns.matched(&sample, false).is_ignore())
         });
-    relevant
-        + 3 * usize::from(language_match)
-        + 10_000 * usize::from(changed.iter().any(|file| matches(file)))
+    relevant + 3 * usize::from(language_match)
 }
 
 fn section(
@@ -570,7 +659,7 @@ fn section(
     let mut selected: Vec<_> = ranked
         .into_iter()
         .filter(|((always, points), _)| {
-            if *always {
+            if *always || (label == "regra" && *points >= PATH_MATCH) {
                 return true;
             }
             if *points == 0 || relevant >= limit {
@@ -581,7 +670,16 @@ fn section(
         })
         .map(|((always, _), entry)| (always, entry))
         .collect();
-    let render = |selected: &[(bool, &Entry)], descriptions: usize| {
+    let mut file_rules: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            label == "regra"
+                && !entry.meta.globs.is_empty()
+                && !selected.iter().any(|(_, chosen)| chosen.path == entry.path)
+        })
+        .collect();
+    file_rules.sort_by(|a, b| a.path.cmp(&b.path));
+    let render = |selected: &[(bool, &Entry)], descriptions: usize, file_rules: &[&Entry]| {
         let mut counts = BTreeMap::new();
         for entry in &entries {
             *counts.entry(entry.folder).or_insert(0_usize) += 1;
@@ -606,7 +704,21 @@ fn section(
                 out.push_str(&desc);
             }
         }
-        if entries.len() > selected.len() {
+        if !file_rules.is_empty() {
+            out.push_str("\nRegras por arquivo: leia antes de criar ou alterar um arquivo que case com os globs.");
+            for entry in file_rules {
+                *counts.get_mut(entry.folder).unwrap() -= 1;
+                let globs = entry.meta.globs.join(", ");
+                let mut chars = globs.chars().map(|c| if c.is_control() { ' ' } else { c });
+                let mut shown: String = chars.by_ref().take(200).collect();
+                if chars.next().is_some() {
+                    shown.push('…');
+                }
+                out.push_str(&format!("\n- {} ({shown})", entry.path));
+            }
+        }
+        let omitted = entries.len() - selected.len() - file_rules.len();
+        if omitted > 0 {
             let folders = counts
                 .into_iter()
                 .filter(|(_, count)| *count > 0)
@@ -614,20 +726,22 @@ fn section(
                 .collect::<Vec<_>>()
                 .join(", ");
             out.push_str(&format!(
-                "\nItens não listados: {} {label}(s): {folders}",
-                entries.len() - selected.len()
+                "\nItens não listados: {omitted} {label}(s): {folders}"
             ));
         }
         out
     };
     let mut descriptions = selected.len();
-    let mut out = render(&selected, descriptions);
+    let mut out = render(&selected, descriptions, &file_rules);
     while out.len() > cap && descriptions > 0 {
         descriptions -= 1;
-        out = render(&selected, descriptions);
+        out = render(&selected, descriptions, &file_rules);
+    }
+    while out.len() > cap && file_rules.pop().is_some() {
+        out = render(&selected, 0, &file_rules);
     }
     while out.len() > cap && selected.pop().is_some() {
-        out = render(&selected, 0);
+        out = render(&selected, 0, &file_rules);
     }
     (
         out,
@@ -657,8 +771,10 @@ pub fn select(
     let Ok(root) = dunce::canonicalize(project) else {
         return Guidance::default();
     };
+    let mut known = mentioned_paths(&root, prompt);
+    known.extend(changed.iter().cloned());
     let words = words(prompt);
-    let rank = |entry: &Entry| score(&root, entry, &words, languages, changed);
+    let rank = |entry: &Entry| score(&root, entry, &words, languages, &known);
     let mut ignored = Vec::new();
     let mut discover = |folders: &[&'static str], kind| {
         let entries = discover(&root, folders, kind);

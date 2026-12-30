@@ -131,7 +131,7 @@ fn steps(task: &TaskRecord, events: &[StoredEvent], interrupted: bool) -> (Value
 }
 
 fn is_progress(event: &StoredEvent) -> bool {
-    event.kind != HEARTBEAT_EVENT
+    event.kind != HEARTBEAT_EVENT && !event.kind.starts_with("subtask_")
 }
 
 pub fn queue_message(place: &QueuePlace) -> String {
@@ -172,6 +172,7 @@ pub fn queued_status(id: &str, place: &QueuePlace) -> Value {
         "blocked_reason": place.front.as_ref().map(|front| front.reason),
         "message": queue_message(place), "error": null,
         "current_step": null, "current_suite_step": null,
+        "chain": [], "current_stage": null,
         "next_poll_after_seconds": POLL_SECONDS,
     })
 }
@@ -253,7 +254,13 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
             ),
         },
     };
+    let chain = repo.list_chain(id)?;
+    let current_stage = chain
+        .iter()
+        .find(|row| row["status"] == "RUNNING")
+        .map(|row| row["stage"].clone());
     let mut out = json!({
+        "chain": chain, "current_stage": current_stage,
         "task_id": task.id, "status": task.status, "terminal": terminal, "interrupted": interrupted,
         "message": message,
         "iteration": task.iteration,

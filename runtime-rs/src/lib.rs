@@ -7,6 +7,7 @@ pub mod agent;
 pub mod ai_host;
 pub mod analysis;
 pub mod background;
+mod chain;
 pub mod checkpoint;
 mod conversation;
 pub mod documentation;

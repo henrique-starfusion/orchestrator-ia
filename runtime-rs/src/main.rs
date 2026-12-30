@@ -130,11 +130,15 @@ enum TaskCommand {
         #[arg(long, default_value_t = 50)]
         limit: u32,
     },
-    /// Estado, agente ativo e últimos passos, em JSON.
+    /// Estado, agente ativo, cadeia de subtarefas e últimos passos.
     Status {
         task_id: String,
         #[arg(long)]
         project: Option<String>,
+        #[arg(long, conflicts_with = "text")]
+        json: bool,
+        #[arg(long)]
+        text: bool,
     },
     /// O que a tarefa entregou, em JSON.
     Result {
@@ -713,10 +717,48 @@ fn query(command: TaskCommand) -> Result<ExitCode> {
             }
             Ok(())
         }
-        TaskCommand::Status { task_id, project } => {
+        TaskCommand::Status {
+            task_id,
+            project,
+            json: _,
+            text,
+        } => {
             let path = workspace::resolve_project(project.as_deref())?;
             let repo = open(project.as_deref())?.ok_or_else(|| missing(&task_id))?;
-            print_json(&view::status(&repo, &path, &task_id)?)
+            let status = view::status(&repo, &path, &task_id)?;
+            if !text {
+                return print_json(&status).map(|()| ExitCode::SUCCESS);
+            }
+            let mut out = io::stdout().lock();
+            writeln!(
+                out,
+                "{} — {}",
+                task_id,
+                status["status"].as_str().unwrap_or_default()
+            )?;
+            let mut stages = Vec::<(&str, i64, Vec<&str>)>::new();
+            for row in status["chain"].as_array().into_iter().flatten() {
+                let stage = row["stage"].as_str().unwrap_or_default();
+                let attempt = row["attempt"].as_i64().unwrap_or(1);
+                let state = row["status"].as_str().unwrap_or_default();
+                if let Some((_, latest, states)) =
+                    stages.iter_mut().find(|(name, _, _)| *name == stage)
+                {
+                    if attempt > *latest {
+                        *latest = attempt;
+                        states.clear();
+                    }
+                    if attempt == *latest && !states.contains(&state) {
+                        states.push(state);
+                    }
+                } else {
+                    stages.push((stage, attempt, vec![state]));
+                }
+            }
+            for (stage, attempt, states) in stages {
+                writeln!(out, "{stage}: {} (tentativa {attempt})", states.join(" / "))?;
+            }
+            Ok(())
         }
         TaskCommand::Result { task_id, project } => {
             let repo = open(project.as_deref())?.ok_or_else(|| missing(&task_id))?;
