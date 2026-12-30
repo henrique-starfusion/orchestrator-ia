@@ -473,14 +473,17 @@ fn refuses_an_older_schema() {
         .unwrap()
         .execute_batch("CREATE TABLE task_events (id INTEGER, task_id TEXT)")
         .unwrap();
-    assert!(matches!(
-        Repository::open(&path),
-        Err(Error::OlderSchema(_))
-    ));
-    assert!(matches!(
-        Repository::open_read_only(&path),
-        Err(Error::OlderSchema(_))
-    ));
+    for result in [
+        Repository::open(&path).map(|_| ()),
+        Repository::open_read_only(&path).map(|_| ()),
+    ] {
+        let Err(error @ Error::OlderSchema(_)) = result else {
+            panic!("esperava recusa do banco antigo");
+        };
+        let message = error.to_string();
+        assert!(message.contains("orchestrator update"), "{message}");
+        assert!(message.contains("Python"), "{message}");
+    }
 }
 
 #[test]

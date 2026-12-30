@@ -502,6 +502,7 @@ try {
                 Write-Host '[INFO] Propagacao ignorada (-NoPropagate ou ORCHESTRATOR_PROPAGATING).'
             }
 
+            if (-not $DryRun) { Show-RuntimeBinaryStatus -PackageRoot $packageRootResolved }
             Write-Host '[OK] Update concluido.'
             Write-Host ("[OK] Workspace: {0} | Pacote: {1}" -f (Read-WorkspaceVersion -ProjectPath $projectRoot), $packageVersion)
             exit 0
@@ -931,6 +932,7 @@ try {
         Register-OrchestratorProject -ProjectPath $projectRoot -Version (Read-WorkspaceVersion -ProjectPath $projectRoot) | Out-Null
     }
 
+    if (-not $DryRun) { Show-RuntimeBinaryStatus -PackageRoot $packageRootResolved }
     Write-Host '[OK] Install-Orchestrator concluido.'
     exit 0
 }

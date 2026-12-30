@@ -224,6 +224,44 @@ impl Client {
 }
 
 #[test]
+fn node_runtime_install_reports_the_real_binary_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let launcher = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/orchestrator.js");
+    let original = env!("CARGO_BIN_EXE_orchestrator-runtime-rs");
+    let destination = root
+        .path()
+        .join(".orchestrator-ia/bin")
+        .join(Path::new(original).file_name().unwrap());
+    let node = || {
+        let mut command = Command::new("node");
+        command
+            .arg(&launcher)
+            .current_dir(root.path())
+            .env("HOME", root.path())
+            .env("USERPROFILE", root.path())
+            .env("ORCHESTRATOR_RUNTIME_BIN", &destination);
+        command
+    };
+    let installed = node()
+        .args(["runtime", "install", "--from", original])
+        .output()
+        .unwrap();
+    assert!(installed.status.success(), "{installed:?}");
+    let identity = Command::new(&destination).arg("identity").output().unwrap();
+    assert!(identity.status.success(), "{identity:?}");
+    let identity = json_of(&identity);
+    let status = node().args(["runtime", "status"]).output().unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let stdout = String::from_utf8(status.stdout).unwrap();
+    for field in ["runtime_version", "code_fingerprint"] {
+        assert!(
+            stdout.contains(identity[field].as_str().unwrap()),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
 fn node_launcher_initializes_mcp_and_reports_the_same_identity() {
     let project = project();
     let catalog = json!({"data": [{"id": "claude/default"}, {"id": "codex/default"}]});
@@ -250,6 +288,16 @@ fn node_launcher_initializes_mcp_and_reports_the_same_identity() {
             );
         command
     };
+    let status = node().args(["runtime", "status"]).output().unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let status_text = String::from_utf8(status.stdout).unwrap();
+    assert!(
+        status_text
+            .lines()
+            .any(|line| line == "ai-host: configurado")
+    );
+    assert!(!status_text.contains(&host.url));
+    assert!(!status_text.contains("segredo"));
     let mut server = node()
         .args(["mcp", "serve", "--transport", "stdio"])
         .stdin(Stdio::piped())
@@ -617,6 +665,37 @@ fn mcp_status_wait_ignores_ordinary_progress_and_detects_changes_since_cursor() 
     assert_ne!(changed["cursor"], next_stage_attempt["cursor"]);
     assert_delivered(dir.path(), id);
     assert!(host.finish()[0]["input"].to_string().contains(objective));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_open_mcp_can_launch_a_task_after_atomic_runtime_replacement() {
+    let dir = project();
+    let host = Server::start(replies());
+    let binary = env!("CARGO_BIN_EXE_orchestrator-runtime-rs");
+    let installed = dir.path().join("installed-runtime");
+    let staged = dir.path().join("staged-runtime");
+    fs::copy(binary, &installed).unwrap();
+    fs::copy(binary, &staged).unwrap();
+    let config = command(dir.path(), &host.url);
+    let mut installed_command = Command::new(&installed);
+    installed_command.current_dir(dir.path());
+    for (key, value) in config.get_envs() {
+        if let Some(value) = value {
+            installed_command.env(key, value);
+        } else {
+            installed_command.env_remove(key);
+        }
+    }
+    let mut client = Client::open(installed_command);
+    assert_eq!(client.ask("ping", json!({}))["id"], 7);
+    fs::rename(staged, installed).unwrap();
+    let task = client.ok(
+        "orchestrator_run",
+        json!({"objective": "Grave o valor em valor.txt"}),
+    );
+    assert_delivered(dir.path(), task["task_id"].as_str().unwrap());
+    host.finish();
 }
 
 #[test]

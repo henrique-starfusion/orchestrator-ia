@@ -133,11 +133,23 @@ usam modelos, configure o ai-host em `~/.orchestrator-ia/ai-host.env`.
 
 | Sintoma | Ação |
 |---|---|
-| Código 4: executável não encontrado | Confira os caminhos impressos no stderr. No clone, rode `cargo build --release` em `runtime-rs`. Se `ORCHESTRATOR_RUNTIME_BIN` estiver definido, corrija-o ou remova-o para usar a busca padrão. |
+| Código 4: executável não encontrado | Execute `orchestrator runtime install` e confira `orchestrator runtime status`. Se `ORCHESTRATOR_RUNTIME_BIN` estiver definido, corrija-o ou remova-o para usar a busca padrão. |
 | Código 4: tarefa pausada por falta de resposta do ai-host | Confira `orchestrator health` e retome com `orchestrator task resume` quando o ai-host voltar. |
 | Código 5: comando indisponível | `task create`, `task run`, MCP por HTTP, `mcp status`, `mcp doctor` e `cursor configure`, `verify` e `print-config` ainda não estão disponíveis. Use MCP por stdio. |
 | Ferramentas MCP ausentes no chat | Confira a configuração stdio e reinicie o cliente. Compare `version --json` com `orchestrator_handshake` para verificar o binário. |
-| Banco anterior à versão 0.4.88 | Converta o banco com as migrações do projeto antes de usar o runtime Rust. |
+| Banco anterior à versão 0.4.88 | Na pasta do projeto, execute `orchestrator update` para migrar ao atualizar a versão do workspace. A conversão ainda precisa de Python 3.11 ou superior. |
+
+Se a versão do workspace já estiver atual mas o banco ainda for antigo, `update`
+não reaplica as migrações. Faça uma cópia de segurança do banco e execute, a
+partir da raiz do pacote em PowerShell (ajuste o caminho do workspace):
+
+```powershell
+$projeto = (Resolve-Path '../meu-projeto').Path
+& ./package/migrations/0.4.86-to-0.4.87.ps1 -ProjectPath $projeto
+if ($LASTEXITCODE -ne 0) { throw 'Falha na primeira migração' }
+& ./package/migrations/0.4.87-to-0.4.88.ps1 -ProjectPath $projeto
+if ($LASTEXITCODE -ne 0) { throw 'Falha na segunda migração' }
+```
 
 ```bat
 orchestrator-ia.bat status -ProjectPath C:\dev\projeto

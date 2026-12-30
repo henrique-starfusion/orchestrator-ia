@@ -237,7 +237,7 @@ Sempre por nome lógico. Nenhum valor aparece nesta documentação.
 | `CLAUDECODE`, `CLAUDE_PROJECT_DIR` | Sinais de que o chamador é Claude Code | Setadas pelo próprio CLI | Sessão Claude Code | `callers.py:80-83` |
 | `CURSOR_*`, `TERM_PROGRAM` | Sinais de que o chamador é o Cursor | Setadas pelo Cursor | Sessão Cursor | `callers.py:85-88` |
 | `CODEX_HOME` | Sinal de que o chamador é o Codex | Setada pelo Codex | Sessão Codex | `callers.py:90-91` |
-| `ORCHESTRATOR_RUNTIME_BIN` | Caminho explícito do executável Rust; se inválido, a busca termina com código 4 | Não | Launcher Node | `bin/runtime.js` |
+| `ORCHESTRATOR_RUNTIME_BIN` | Caminho explícito do executável Rust; tem precedência sobre o binário instalado por `orchestrator runtime install`. Se inválido, a busca termina com código 4 | Não | Launcher Node | `bin/runtime.js` |
 
 O executor de processos **reescreve linhas com cara de segredo** antes de
 gravar log: qualquer linha com `API_KEY`, `TOKEN`, `SECRET`, `PASSWORD` ou

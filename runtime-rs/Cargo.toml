@@ -13,6 +13,11 @@ name = "orchestrator_runtime"
 name = "orchestrator-runtime-rs"
 path = "src/main.rs"
 
+[profile.dev.package.sha2]
+# Dev and test binaries hash the full executable during MCP and server startup.
+# Keep the hash implementation optimized so concurrent startup does not starve tests.
+opt-level = 3
+
 [dependencies]
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6.10", features = ["derive"] }

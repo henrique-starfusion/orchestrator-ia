@@ -6,9 +6,11 @@ Comandos verificados contra `bin/orchestrator.js` e `bin/runtime.js` (roteamento
 ## Pré-requisitos
 
 - **Node 18 ou superior**.
-- **Runtime Rust**, sem fallback para Python. No clone, execute `cargo build --release`
-  em `runtime-rs`. O pacote npm ainda não distribui o binário. Veja a
-  [ordem de busca do executável](cli-reference.md).
+- **Runtime Rust**, sem fallback para Python. Instale com
+  `orchestrator runtime install --build` (requer Cargo) ou use `--from` com
+  um binário local compatível. `install` e `update` avisam se faltar um
+  binário compatível, mas não compilam automaticamente. Veja a
+  [referência da CLI](cli-reference.md#instalar-e-conferir-o-runtime-em-rust).
 - **ai-host** configurado em `~/.orchestrator-ia/ai-host.env` para acessar modelos.
 - **PowerShell 5.1 ou superior** para o instalador
   (`scripts/Install-Orchestrator.ps1:1`).

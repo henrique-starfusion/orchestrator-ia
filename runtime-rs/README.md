@@ -4,11 +4,24 @@ Reescrita de `runtime/` (Python) e motor padrão do comando `orchestrator`, sem
 fallback para Python. O trabalho acontece na máquina do usuário e os modelos
 são acessados pelo ai-host, configurado em `~/.orchestrator-ia/ai-host.env`.
 
-A versão do binário Rust é independente da versão do pacote npm. Para usar no
-clone, execute `cargo build --release` neste diretório. A CLI procura primeiro
-`ORCHESTRATOR_RUNTIME_BIN`, depois `runtime-rs/target/release` do pacote e por
-fim `~/.orchestrator-ia/bin`. O binário é `orchestrator-runtime-rs` (`.exe` no
-Windows). O pacote npm ainda não distribui o binário.
+A versão do binário Rust é independente da versão do pacote npm. O pacote inclui
+as fontes; `install` e `update` avisam quando falta um binário compatível, sem
+compilar automaticamente. Com Cargo e a toolchain do projeto disponíveis, rode:
+
+```sh
+orchestrator runtime install --build
+orchestrator runtime status
+```
+
+A compilação ocorre em uma pasta temporária e pode baixar dependências do Cargo.
+Para instalar sem compilar, aponte `orchestrator runtime install --from` para um
+binário local já compilado. O comando confere a versão antes de trocar o arquivo
+em `~/.orchestrator-ia/bin`. A CLI procura `ORCHESTRATOR_RUNTIME_BIN` primeiro,
+depois `runtime-rs/target/release` e por fim a instalação no perfil. O nome é
+`orchestrator-runtime-rs` (`.exe` no Windows). Reinicie os clientes MCP abertos
+após a troca. No clone, também é possível usar `cargo build --release` diretamente.
+O status mostra o binário selecionado, a versão, a impressão digital e apenas o
+estado da configuração do ai-host, sem testar a conexão.
 
 ## Como o trabalho é dividido
 
@@ -438,8 +451,10 @@ O servidor ignora o conteúdo das mensagens do cliente e limita mensagens e quad
 
 ## Situação
 
-Base de comparação: runtime Python 0.4.89. Banco anterior à 0.4.88 é recusado: atualize o
-orquestrador do projeto, que as migrações dele o convertem.
+Base de comparação: runtime Python 0.4.89. O Rust recusa bancos anteriores à
+0.4.88. Rode `orchestrator update` na pasta do projeto para aplicar as migrações
+na atualização da versão do workspace. A conversão ainda requer Python 3.11
+ou superior.
 
 | Parte | Situação |
 |---|---|
@@ -461,7 +476,7 @@ orquestrador do projeto, que as migrações dele o convertem.
 | Acompanhamento ao vivo: `task watch` | pronto |
 | Fila FIFO por projeto | pronto; execução paralela por escopo fora do escopo |
 | Troca em `bin/orchestrator.js` | pronto, sem fallback para Python; expõe `health` e `agents`, e usa `identity` em `version --json` |
-| Distribuição do binário | falta |
+| Distribuição do binário | Fontes no pacote; instalação local por `runtime install --build` ou `--from`. A publicação de binários pré-compilados ainda falta. |
 | CLI legada sem paridade | `task create`, `task run`, MCP HTTP, `mcp status`, `mcp doctor` e `cursor configure`, `verify`, `print-config` saem com código 5 |
 
 ## Verificação

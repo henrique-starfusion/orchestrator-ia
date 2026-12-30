@@ -21,6 +21,14 @@ pytest. O teste pytest `test_0486_protocol_contract.py` faz o sentido inverso:
 valida fixtures com Pydantic e falha se os schemas comitados divergirem dos
 modelos canônicos.
 
+## Verificação do runtime Rust distribuído
+
+`tests/Test-RuntimeInstall.ps1` cobre instalação, rejeição de versões
+incompatíveis, status, a troca com o executável antigo aberto no Windows e o
+conteúdo do pacote com `npm pack --dry-run`. `tests/Test-RuntimeCheck.ps1`
+confere os avisos de `install` e `update` em um workspace temporário. Os testes
+de instalação do runtime usam um perfil temporário, não o perfil real.
+
 ## Suíte do runtime (pytest)
 
 Apesar de pertencer à suíte Python, `test_0489_engine_server.py` precisa do

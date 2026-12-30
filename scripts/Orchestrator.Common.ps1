@@ -796,6 +796,49 @@ function Resolve-CommandExecutable {
     return $all[0]
 }
 
+function Show-RuntimeBinaryStatus {
+    param([Parameter(Mandatory = $true)][string]$PackageRoot)
+
+    if ($env:ORCHESTRATOR_PROPAGATING -eq '1') { return }
+    $cli = Join-Path $PackageRoot 'bin/orchestrator.js'
+    $hint = 'node "{0}" runtime install' -f $cli
+    try {
+        $windowsHost = $env:OS -eq 'Windows_NT'
+        $name = 'orchestrator-runtime-rs'
+        $userHome = $env:HOME
+        if ($windowsHost) {
+            $name += '.exe'
+            $userHome = $env:USERPROFILE
+        }
+        if (-not $userHome) { $userHome = $HOME }
+        $installed = Join-Path $userHome ".orchestrator-ia/bin/$name"
+        $source = Join-Path $PackageRoot 'runtime-rs'
+        $packageBin = Join-Path $source "target/release/$name"
+        $candidate = $installed
+        if ($env:ORCHESTRATOR_RUNTIME_BIN) {
+            $candidate = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:ORCHESTRATOR_RUNTIME_BIN)
+            if ($candidate -ne $installed) { $hint += '; corrija ou remova ORCHESTRATOR_RUNTIME_BIN para usar o binario instalado' }
+        }
+        elseif (Test-Path -LiteralPath $packageBin -PathType Leaf) {
+            $candidate = $packageBin
+            $hint += '; atualize ou remova tambem o binario de runtime-rs/target/release, que tem precedencia'
+        }
+        $manifest = Get-Content -LiteralPath (Join-Path $source 'Cargo.toml') -Raw -Encoding UTF8
+        $section = [regex]::Match($manifest, '(?m)^\[package\][ \t]*\r?\n(?<body>(?:[^\[]|(?<!\n)\[)*)')
+        $expected = [regex]::Match($section.Groups['body'].Value, '(?m)^\s*version\s*=\s*"([^"]+)"').Groups[1].Value
+        if (-not $expected) { throw 'Versao do runtime ausente no manifesto Cargo.' }
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $probe = Invoke-ExternalCommand -FilePath $candidate -ArgumentList @('--version') -TimeoutSeconds 15
+            $actual = [regex]::Match($probe.stdout.Trim(), '(?:^|[ \t])v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)$').Groups[1].Value
+            if ($probe.exit_code -eq 0 -and $actual -ceq $expected) { return }
+        }
+        Write-Host "[AVISO] Runtime Rust ausente, incompativel ou sem resposta (esperado: $expected). Execute: $hint"
+    }
+    catch {
+        Write-Host "[AVISO] Nao foi possivel conferir o runtime Rust. Execute: $hint"
+    }
+}
+
 function Invoke-ExternalCommand {
     param(
         [Parameter(Mandatory = $true)]

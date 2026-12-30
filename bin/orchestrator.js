@@ -36,6 +36,8 @@ Disponível no runtime em Rust:
   orchestrator mcp serve [--transport stdio]
   orchestrator agents [--json]
   orchestrator health
+  orchestrator runtime install [--build | --from <arquivo>]
+  orchestrator runtime status
   orchestrator version [--json]   # versão + fingerprint (detecta MCP stale)
 
 Ainda não disponível no runtime em Rust:
@@ -109,7 +111,7 @@ function parseArgs(argv) {
   const known = new Set([
     'init', 'i', 'install', 'verify', 'update', 'upgrade', 'repair', 'uninstall',
     'status', 'analyze', 'skills', 'global-tools', 'route', 'dispatch', 'legacy',
-    'run', 'task', 'resume', 'cancel', 'server', 'tools', 'mcp', 'cursor', 'agents', 'health', 'version',
+    'run', 'task', 'resume', 'cancel', 'server', 'tools', 'mcp', 'cursor', 'agents', 'health', 'version', 'runtime',
   ]);
 
   if (known.has(first) || !first.startsWith('-')) {
@@ -131,7 +133,7 @@ function parseArgs(argv) {
     }
   }
 
-  if (runtimeCommands.has(out.command)) {
+  if (out.command === 'runtime' || runtimeCommands.has(out.command)) {
     out.runtimeArgs = args;
     return out;
   }
@@ -320,6 +322,7 @@ function main() {
   }
 
   if (parsed.command === 'version') return printVersion(parsed.versionJson);
+  if (parsed.command === 'runtime') return require('./runtime-install').runRuntimeManagement(parsed.runtimeArgs);
   if (runtimeCommands.has(parsed.command)) return runRuntime(parsed);
 
   runInstaller(parsed);

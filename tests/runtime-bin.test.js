@@ -8,14 +8,11 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { once } = require('node:events');
 
+const { removeWithRetry } = require('./runtime-helpers');
+
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orchestrator-cli-'));
-  t.after(() => new Promise((resolve, reject) => {
-    fs.rm(root, { recursive: true, force: true, maxRetries: 120, retryDelay: 10 }, (error) => {
-      if (error) reject(error);
-      else resolve();
-    });
-  }));
+  t.after(() => removeWithRetry(root, true));
   const home = path.join(root, 'home');
   const project = path.join(root, 'project');
   for (const dir of ['home', 'project', 'package']) fs.mkdirSync(path.join(root, dir));
@@ -66,7 +63,7 @@ function copyRuntime(dir) {
   return exe;
 }
 
-test('runtime lookup respects override, release and home; ignores debug and PATH', (t) => {
+test('runtime lookup respects override, release and home; ignores debug and PATH', async (t) => {
   const { env, project, pkg, home, run } = fixture(t);
   fake(project, 'health');
   const release = copyRuntime(path.join(pkg, 'runtime-rs/target/release'));
@@ -84,9 +81,9 @@ test('runtime lookup respects override, release and home; ignores debug and PATH
   assert.equal(run('health').status, 4);
   delete env.ORCHESTRATOR_RUNTIME_BIN;
   check(release);
-  fs.unlinkSync(release);
+  await removeWithRetry(release);
   check(installed);
-  fs.unlinkSync(installed);
+  await removeWithRetry(installed);
   copyRuntime(path.join(pkg, 'runtime-rs/target/debug'));
   const pathDir = path.join(project, 'on-path');
   const pathExe = copyRuntime(pathDir);

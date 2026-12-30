@@ -14,7 +14,7 @@ use crate::{
     workspace::database_path,
 };
 use std::{
-    env, fs,
+    env, fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread::sleep,
@@ -95,6 +95,24 @@ pub fn log_path(project: &Path, id: &str) -> PathBuf {
     data.join(format!("{id}.log"))
 }
 
+// On Linux an atomic replacement can leave current_exe() pointing to a
+// pathname with a kernel-added " (deleted)" suffix. Keep launching workers
+// from the installed path. Do not rewrite an existing literal filename.
+fn worker_executable() -> io::Result<PathBuf> {
+    let exe = env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        const DELETED: &[u8] = b" (deleted)";
+        if !exe.exists()
+            && let Some(path) = exe.as_os_str().as_bytes().strip_suffix(DELETED)
+        {
+            return Ok(PathBuf::from(std::ffi::OsStr::from_bytes(path)));
+        }
+    }
+    Ok(exe)
+}
+
 /// Inicia uma tarefa já gravada e espera o primeiro sinal dela. Devolve também um
 /// aviso, se o processo ainda puder cair junto com quem pediu.
 pub fn start(
@@ -104,7 +122,7 @@ pub fn start(
 ) -> Result<(TaskRecord, Option<&'static str>)> {
     keep_stdio_private();
     let before = repo.last_sequence(&task.id)?;
-    let mut launch = Command::new(env::current_exe()?);
+    let mut launch = Command::new(worker_executable()?);
     launch.args(["launch", &task.id, "--project"]).arg(project);
     if matches!(
         task.status,
@@ -229,7 +247,7 @@ pub(crate) fn advance_queue(project: &Path, ignore: &str) -> Result<bool> {
     keep_stdio_private();
     // Não usa process::run: no Ctrl+C os comandos do executor já foram bloqueados.
     let launched = (|| -> Result<()> {
-        let status = Command::new(env::current_exe()?)
+        let status = Command::new(worker_executable()?)
             .args(["launch", &task.id, "--fresh", "--project"])
             .arg(project)
             .stdin(Stdio::null())
@@ -257,7 +275,7 @@ pub fn launch(project: &Path, id: &str, fresh: bool) -> Result<bool> {
         fs::create_dir_all(folder)?;
     }
     let log = fs::File::options().create(true).append(true).open(path)?;
-    let mut work = Command::new(env::current_exe()?);
+    let mut work = Command::new(worker_executable()?);
     if fresh {
         work.arg("work").arg("--fresh");
     } else {

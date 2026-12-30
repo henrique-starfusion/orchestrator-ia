@@ -19,6 +19,25 @@ O runtime usa o ai-host configurado em `~/.orchestrator-ia/ai-host.env` para ace
 
 ---
 
+## Instalar e conferir o runtime em Rust
+
+```sh
+orchestrator runtime install --build
+orchestrator runtime status
+```
+
+O pacote inclui `Cargo.toml`, `Cargo.lock` e as fontes do runtime. `--build` usa
+Cargo em uma pasta temporária e pode baixar dependências de compilação. Use
+`orchestrator runtime install --from <arquivo>` para instalar um executável local
+já compilado, sem baixar nada. Sem opção, o comando usa Cargo se disponível.
+O binário é validado contra a versão em `Cargo.toml` antes de substituir a
+instalação no perfil; a configuração do ai-host é preservada. Reinicie os
+clientes MCP abertos após a troca.
+
+`runtime status` mostra caminho, versão, impressão digital e estado da configuração
+do ai-host, sem revelar seus valores. Se você usa `get.ps1` e não tem `orchestrator`
+no PATH, use o comando com `node` e o caminho do pacote mostrado pelo instalador.
+
 ## MCP / Cursor
 
 ```bash

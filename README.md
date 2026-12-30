@@ -23,7 +23,7 @@ Duas camadas:
 | **Installer** | Instala/atualiza `.orchestrator/`, detecta agentes, adaptadores | implementado |
 | **Runtime** | Executa o ciclo multiagente com SQLite, gates e evidências | Rust, sem fallback para Python |
 
-Para acessar modelos, configure o ai-host em `~/.orchestrator-ia/ai-host.env`. No clone, rode `cargo build --release` em `runtime-rs`; o pacote npm ainda não distribui o binário. Veja a [ordem de busca](docs/cli-reference.md).
+Para acessar modelos, configure o ai-host em `~/.orchestrator-ia/ai-host.env`. O pacote inclui as fontes Rust, mas não um binário pré-compilado. Use `orchestrator runtime install --build` com Cargo, ou `orchestrator runtime install --from` com um binário local compatível. Veja a [referência da CLI](docs/cli-reference.md).
 
 Ainda indisponíveis na CLI Rust: `task create`, `task run`, MCP por HTTP, `mcp status`, `mcp doctor` e `cursor configure`, `verify` e `print-config`.
 

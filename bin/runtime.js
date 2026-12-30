@@ -27,16 +27,29 @@ function isType(file, predicate) {
   try { return predicate(fs.statSync(file)); } catch (_) { return false; }
 }
 
-function findRuntime() {
-  const name = `orchestrator-runtime-rs${process.platform === 'win32' ? '.exe' : ''}`;
+const runtimeName = `orchestrator-runtime-rs${process.platform === 'win32' ? '.exe' : ''}`;
+const runtimeSource = path.join(packageRoot, 'runtime-rs');
+
+function installedRuntimePath() {
+  return path.join(os.homedir(), '.orchestrator-ia', 'bin', runtimeName);
+}
+
+function runtimeCandidates() {
   const override = process.env.ORCHESTRATOR_RUNTIME_BIN;
-  const source = path.join(packageRoot, 'runtime-rs');
-  const candidates = override ? [path.resolve(override)] : [
-    path.join(source, 'target', 'release', name),
-    path.join(os.homedir(), '.orchestrator-ia', 'bin', name),
+  return override ? [path.resolve(override)] : [
+    path.join(runtimeSource, 'target', 'release', runtimeName),
+    installedRuntimePath(),
   ];
-  const bin = candidates.find((candidate) => isType(candidate, (stat) => stat.isFile()));
-  if (!bin) fail(4, `Runtime Rust não encontrado. ${override ? 'ORCHESTRATOR_RUNTIME_BIN: ' : 'Locais procurados: '}${candidates.join(', ')}. No clone, execute cargo build --release em runtime-rs.`);
+}
+
+function locateRuntime(candidates = runtimeCandidates()) {
+  return candidates.find((candidate) => isType(candidate, (stat) => stat.isFile()));
+}
+
+function findRuntime() {
+  const candidates = runtimeCandidates();
+  const bin = locateRuntime(candidates);
+  if (!bin) fail(4, `Runtime Rust não encontrado. ${process.env.ORCHESTRATOR_RUNTIME_BIN ? 'ORCHESTRATOR_RUNTIME_BIN: ' : 'Locais procurados: '}${candidates.join(', ')}. Execute orchestrator runtime install. No clone, também pode executar cargo build --release em runtime-rs.`);
   return bin;
 }
 
@@ -207,4 +220,7 @@ async function runRuntime({ command, runtimeArgs }) {
   else process.exitCode = result.code;
 }
 
-module.exports = { runtimeCommands, runRuntime, printRuntimeVersion };
+module.exports = {
+  runtimeCommands, runRuntime, printRuntimeVersion,
+  runtimeName, runtimeSource, installedRuntimePath, locateRuntime, findRuntime, launch, fail,
+};

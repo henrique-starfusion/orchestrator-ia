@@ -4,11 +4,11 @@
 
 ### Changed
 
-- `orchestrator` usa o runtime em Rust sem fallback para Python. Compile com
-  `cargo build --release` em `runtime-rs` ou indique um binário existente em
-  `ORCHESTRATOR_RUNTIME_BIN`. A distribuição do binário ainda não faz parte do
-  pacote npm. Para tarefas que usam modelos, configure o ai-host em
-  `~/.orchestrator-ia/ai-host.env`.
+- `orchestrator` usa o runtime em Rust sem fallback para Python. O pacote inclui
+  as fontes para `orchestrator runtime install --build`; use `--from` para
+  instalar um binário local sem compilar. `install` e `update` avisam sobre
+  binário ausente ou incompatível sem compilar automaticamente. Para tarefas
+  que usam modelos, configure o ai-host em `~/.orchestrator-ia/ai-host.env`.
 - MCP permanece disponível por stdio com a configuração existente. Os
   diagnósticos do launcher vão para stderr. `version --json` mantém `version`
   e `code_fingerprint`, acrescenta `runtime_version` e não retorna mais
