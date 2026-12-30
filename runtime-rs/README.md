@@ -24,6 +24,34 @@ com as permissões do usuário, como já era com as CLIs. O conteúdo lido segue
 provedor do modelo, também como antes. A exceção é o token do ai-host, trocado por um
 aviso em todo pedido; um comando que o codifique antes ainda passaria.
 
+## Contexto do projeto enviado aos modelos
+
+O runtime usa o primeiro arquivo de convenções legível, na ordem `AGENTS.md`,
+`CLAUDE.md` e `.claude/CLAUDE.md`. Planejador, executor e corretor também
+recebem caminhos e descrições de regras, skills e agentes descobertos nas
+pastas de configuração do projeto. O validador recebe só a seção de regras:
+ele deve ler a regra e citar arquivo e linha se reprovar por descumprimento.
+Os corpos desses arquivos de referência não são anexados ao pedido.
+
+A seleção é determinística, sem chamada adicional ao modelo, e considera o
+pedido, a linguagem e os globs dos arquivos alterados. Ela é refeita a cada
+chamada de agente do fluxo. Entram regras `alwaysApply` e até seis outras regras
+relevantes, até doze agentes e até cinco skills por padrão. Os tetos das seções
+são 6 KiB para regras e 3 KiB para cada uma das demais. O texto informa quantos
+itens ficaram de fora e suas pastas. `task watch` mostra as escolhas registradas
+em eventos `routing_decided`, com segredos ocultos nos caminhos.
+
+O pedido do usuário e as instruções do orquestrador prevalecem sobre as
+convenções do projeto. Não se delega nem se chama outro orquestrador; commit,
+push e mudança de versão exigem pedido explícito do usuário. O validador não
+reprova por desobedecer a essas partes excluídas. Skills são material de
+consulta e agentes do projeto são guias de escopo.
+
+Diferentemente do Python, o Rust não consulta as skills da pasta do usuário e
+não segue links para fora do projeto. Em `policies.json`, só
+`skill_selection.enabled` e `skill_selection.max_skills` se aplicam nesse bloco;
+`model_tier`, `timeout_s` e `include_user_global` não têm efeito.
+
 ## Uso
 
 ```sh
@@ -219,6 +247,8 @@ soltando a trava, a recusa espera brevemente e, se necessário, pede nova tentat
 `run` em primeiro plano mostra a posição na saída
 de erro e espera a vez. `run --background` e `orchestrator_run` voltam com o ID,
 a posição e a tarefa da frente. O tempo de fila não conta no prazo de execução.
+Se um `run` em primeiro plano for encerrado à força enquanto espera na fila,
+a tarefa não é perdida: quando chegar a vez dela, roda em segundo plano.
 
 A próxima tarefa começa em processo próprio quando a anterior termina. Uma
 pergunta, interrupção ou pausa segura a fila; `task status`, `task watch` e
@@ -226,7 +256,8 @@ pergunta, interrupção ou pausa segura a fila; `task status`, `task watch` e
 continua acompanhando quando a tarefa começa. `cancel` também remove uma tarefa
 que ainda não começou. Se a fila ficar parada, um novo `run` ou `orchestrator_status`
 pode iniciar a próxima. Sem configuração do ai-host, o cancelamento continua
-valendo e a saída de erro avisa se há tarefa pendente e como avançar a fila.
+valendo. A saída de erro só avisa se o projeto estiver livre e houver tarefa
+pendente; se outra tarefa ainda ocupa o projeto, a espera é normal.
 `resume --background` informa o motivo se a retomada for recusada.
 `task list`, `task status` e `task watch` só leem.
 
@@ -286,7 +317,8 @@ orquestrador do projeto, que as migrações dele o convertem.
 | Cadeia de estágios em `subtasks` (0.4.88) | encerra a do Python; ainda não cria a própria |
 | Engine Server (0.4.89) | falta |
 | Teste com o ai-host real | usado no Windows nas rodadas deste repositório |
-| Skills, regras e agentes do projeto nos prompts, aprendizado na memória, execução paralela | falta |
+| Skills, regras e agentes do projeto nos prompts | pronto |
+| Aprendizado na memória e execução paralela | falta |
 | Segundo plano, `task status`, `task result`, `health` | pronto |
 | Servidor MCP | executar e acompanhar: pronto; análise, delegação e busca na memória faltam |
 | Retomada de tarefa interrompida | pronto |

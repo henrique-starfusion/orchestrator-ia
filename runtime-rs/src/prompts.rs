@@ -364,10 +364,12 @@ pub fn validator(task: &TaskRecord, e: &Evidence<'_>) -> String {
     ));
     text.push_str(
         "Julgue pelo que está no projeto, não pelo relato. Leia os arquivos alterados e quem os \
-         usa. Reprove defeito real, critério não atendido ou alteração fora do pedido, sempre com \
+         usa. Reprove defeito real, critério não atendido, alteração fora do pedido ou \
+         descumprimento de regra aplicável listada pelo orquestrador, nos termos das instruções, sempre com \
          arquivo e linha e com o que corrigir. O que não der para verificar vai em \
          non_blocking_issues. `preexisting` já falhava antes da tarefa e não é motivo de \
-         reprovação. Ignore .orchestrator/ e as pastas de configuração de agentes. Em score, \
+         reprovação. Não julgue as pastas de configuração de agentes nem .orchestrator/, mas \
+         leia nelas as regras listadas quando necessário. Em score, \
          1 é tudo atendido; abaixo de 0.9 reprova.",
     );
     text

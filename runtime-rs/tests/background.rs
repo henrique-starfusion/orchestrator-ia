@@ -1429,6 +1429,177 @@ fn cli_cancel_without_host_warns_only_when_work_is_pending() {
 }
 
 #[test]
+fn cancelling_a_queued_task_without_host_is_silent_while_the_project_is_busy() {
+    let dir = project();
+    let path = dir.path();
+    let host = Server::holding(replies(), 0);
+    let mut client = Client::open(command(path, &host.url));
+    let front = client.ok("orchestrator_run", json!({"objective": "Grave o valor"}));
+    let front = front["task_id"].as_str().unwrap();
+    wait_for("planejador da tarefa da frente", || host.is_holding());
+    let first = client.ok("orchestrator_run", json!({"objective": "Primeira na fila"}));
+    let second = client.ok("orchestrator_run", json!({"objective": "Segunda na fila"}));
+    let first = first["task_id"].as_str().unwrap();
+    let second = second["task_id"].as_str().unwrap();
+    assert_eq!(query(path, "status", first)["status"], "QUEUED");
+    assert_eq!(query(path, "status", second)["status"], "QUEUED");
+    let cancel = |id: &str| {
+        let output = command(path, &host.url)
+            .env("ORCHESTRATOR_AI_HOST_CONFIG", path.join("missing.env"))
+            .args(["cancel", id])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(query(path, "status", id)["status"], "CANCELLED");
+        output.stderr
+    };
+    let warning = cancel(second);
+    assert_eq!(query(path, "status", first)["status"], "QUEUED");
+    assert_eq!(query(path, "status", front)["terminal"], false);
+    cancel(first);
+    host.release();
+    assert_delivered(path, front);
+    host.finish();
+    assert!(warning.is_empty(), "{}", String::from_utf8_lossy(&warning));
+}
+
+#[test]
+fn a_foreground_run_that_loses_its_turn_goes_back_to_the_queue() {
+    use orchestrator_runtime::{
+        models::TaskRecord, repository::Repository, state::TaskState, workspace::database_path,
+    };
+
+    let dir = project();
+    let path = dir.path();
+    let database = database_path(path);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&database).unwrap();
+    let mut older = TaskRecord::new("Grave o valor: tarefa anterior", &path.to_string_lossy());
+    older.status = TaskState::Completed;
+    older.constraints.maximum_duration_seconds = 180;
+    repo.create(&older).unwrap();
+    // A tarefa anterior só se torna adotável depois de a nova passar pelo registro.
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER orphan_after_registration AFTER INSERT ON tasks
+             BEGIN
+                 UPDATE tasks SET status = 'RECEIVED', created_at = datetime('now', '-2 minutes')
+                 WHERE id = '{}';
+             END;",
+            older.id
+        ))
+        .unwrap();
+
+    let host = Server::start((0..2).flat_map(|_| replies()).collect());
+    let mut child = command(path, &host.url)
+        .args(["run", "--prompt", "Grave o valor: tarefa em primeiro plano"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn_guarded()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "o run não cedeu a vez à tarefa anterior"
+        );
+        sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status}");
+    assert_delivered(path, &older.id);
+    let bodies = host.finish();
+    assert_eq!(bodies.len(), 8);
+    assert!(bodies[0]["input"].to_string().contains("tarefa anterior"));
+    assert!(
+        bodies[4]["input"]
+            .to_string()
+            .contains("tarefa em primeiro plano")
+    );
+}
+
+#[test]
+fn a_killed_foreground_waiter_is_delivered_in_the_background() {
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+
+    let dir = project();
+    let path = dir.path();
+    let host = Server::holding((0..2).flat_map(|_| replies()).collect(), 0);
+    let mut client = Client::open(command(path, &host.url));
+    let front = client.ok("orchestrator_run", json!({"objective": "Grave o valor"}));
+    let front = front["task_id"].as_str().unwrap();
+    wait_for("planejador da frente", || host.is_holding());
+    let mut child = command(path, &host.url)
+        .args(["run", "--prompt", "Grave o valor em espera"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn_guarded()
+        .unwrap();
+    let repo = Repository::open(&database_path(path)).unwrap();
+    let queued = || repo.list_queued(&path.to_string_lossy()).unwrap();
+    wait_for("run na fila", || queued().len() == 1);
+    let id = queued().remove(0).id;
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    host.release();
+    assert_delivered(path, front);
+    assert_delivered(path, &id);
+    assert!(
+        host.finish()[4]["input"]
+            .to_string()
+            .contains("Grave o valor em espera")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_advances_the_queue_after_releasing_the_foreground_owner() {
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+
+    let dir = project();
+    let path = dir.path();
+    let host = Server::holding(
+        std::iter::once(text("plano bloqueado"))
+            .chain(replies())
+            .collect(),
+        0,
+    );
+    let mut child = command(path, &host.url)
+        .args(["run", "--prompt", "Planeje a tarefa da frente"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn_guarded()
+        .unwrap();
+    wait_for("planejador da frente", || host.is_holding());
+    let mut client = Client::open(command(path, &host.url));
+    let next = client.ok(
+        "orchestrator_run",
+        json!({"objective": "Grave o valor seguinte"}),
+    );
+    let id = next["task_id"].as_str().unwrap();
+    assert_eq!(query(path, "status", id)["status"], "QUEUED");
+    kill(Pid::from_raw(child.id() as i32), Signal::SIGINT).unwrap();
+    let exited = std::cell::RefCell::new(&mut child);
+    wait_for("saída do run após SIGINT", || {
+        exited.borrow_mut().try_wait().unwrap().is_some()
+    });
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    host.release();
+    assert_delivered(path, id);
+    assert!(
+        host.finish()[1]["input"]
+            .to_string()
+            .contains("Grave o valor seguinte")
+    );
+}
+
+#[test]
 fn mcp_status_adopts_a_received_task_after_the_start_window() {
     use orchestrator_runtime::{
         models::TaskRecord, repository::Repository, workspace::database_path,
@@ -1541,6 +1712,168 @@ fn background_resume_reports_the_blocker_and_preserves_the_interruption() {
     );
     assert_eq!(query(path, "status", &stopped.id)["interrupted"], true);
     assert!(host.finish().is_empty());
+}
+
+#[test]
+fn watch_shows_guidance_choices_without_exposing_the_host_token() {
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+
+    let dir = project();
+    let path = dir.path();
+    let host = Server::start(replies());
+    let rules = path.join(".cursor/rules");
+    fs::create_dir_all(&rules).unwrap();
+    fs::write(
+        rules.join("segredo-regra.md"),
+        "---\nalwaysApply: true\ndescription: Convenção da equipe\n---\n",
+    )
+    .unwrap();
+    let mut client = Client::open(command(path, &host.url));
+    let task = client.ok("orchestrator_run", json!({"objective": "Grave o valor"}));
+    let id = task["task_id"].as_str().unwrap();
+    assert_delivered(path, id);
+    let output = watch(path, &host.url, id, &["--all"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let watched = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        watched.contains("Regras selecionadas: .cursor/rules/***-regra.md"),
+        "{watched}"
+    );
+    assert!(!watched.contains("segredo-regra.md"));
+    let repo = Repository::open(&database_path(path)).unwrap();
+    let events = repo.list_events(id).unwrap();
+    let event = events
+        .iter()
+        .find(|event| event.kind == "routing_decided" && event.data["selected_rules"].is_array())
+        .unwrap();
+    assert_eq!(
+        event.data["selected_rules"],
+        json!([".cursor/rules/***-regra.md"])
+    );
+    assert!(!event.data.to_string().contains("segredo"));
+    assert_eq!(host.finish().len(), 4);
+}
+
+#[test]
+fn resumed_worker_does_not_refuse_start_or_leave_a_lock_after_completion() {
+    use orchestrator_runtime::{
+        checkpoint::Owner, models::TaskRecord, repository::Repository, state::TaskState,
+        workspace::database_path,
+    };
+
+    let dir = project();
+    let path = dir.path();
+    let database = database_path(path);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&database).unwrap();
+    let mut task = TaskRecord::new("Grave o valor retomado", &path.to_string_lossy());
+    task.status = TaskState::Planning;
+    task.constraints.maximum_duration_seconds = 180;
+    repo.create(&task).unwrap();
+    let mut owner = Owner::claim(path, &task.id).unwrap();
+    owner.park();
+    drop(owner);
+    let lock = database
+        .with_file_name("runs")
+        .join(format!("{}.lock", task.id));
+    assert!(lock.is_file());
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_result BEFORE INSERT ON artifacts
+             WHEN NEW.kind = 'task_result'
+             BEGIN SELECT RAISE(ABORT, 'publicação recusada para o teste'); END;",
+        )
+        .unwrap();
+
+    let host = Server::start(replies());
+    let output = command(path, &host.url)
+        .args(["work", &task.id, "--project"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("publicação recusada"));
+    assert_eq!(repo.require(&task.id).unwrap().status, TaskState::Completed);
+    let bodies = host.finish();
+    assert!(
+        bodies[0]["input"]
+            .to_string()
+            .contains("Grave o valor retomado")
+    );
+    let refused = repo
+        .list_events(&task.id)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "start_refused");
+    assert_eq!((refused, lock.exists()), (false, false));
+}
+
+#[test]
+fn resumed_worker_keeps_an_active_task_recoverable_after_admission_error() {
+    use orchestrator_runtime::{
+        checkpoint::Owner, models::TaskRecord, repository::Repository, state::TaskState,
+        workspace::database_path,
+    };
+
+    let dir = project();
+    let path = dir.path();
+    let database = database_path(path);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&database).unwrap();
+    let mut task = TaskRecord::new("Grave o valor retomado", &path.to_string_lossy());
+    task.status = TaskState::Planning;
+    task.constraints.maximum_duration_seconds = 180;
+    repo.create(&task).unwrap();
+    let mut owner = Owner::claim(path, &task.id).unwrap();
+    owner.park();
+    drop(owner);
+    let sql = rusqlite::Connection::open(&database).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER refuse_completion BEFORE UPDATE OF status ON tasks
+         WHEN NEW.status IN ('COMPLETED', 'FAILED')
+         BEGIN SELECT RAISE(ABORT, 'conclusão recusada para o teste'); END;",
+    )
+    .unwrap();
+    let host = Server::start(replies());
+    let failed = command(path, &host.url)
+        .args(["work", &task.id, "--project"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("conclusão recusada"));
+    assert!(repo.require(&task.id).unwrap().status.is_active());
+    assert_eq!(query(path, "status", &task.id)["interrupted"], true);
+    assert!(
+        !repo
+            .list_events(&task.id)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "start_refused")
+    );
+    assert!(
+        host.finish()[0]["input"]
+            .to_string()
+            .contains("Grave o valor retomado")
+    );
+
+    sql.execute_batch("DROP TRIGGER refuse_completion").unwrap();
+    let mut script = replies();
+    script.remove(0); // A retomada reaproveita o plano salvo e começa no executor.
+    let host = Server::start(script);
+    let output = command(path, &host.url)
+        .args(["resume", &task.id])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(repo.require(&task.id).unwrap().status, TaskState::Completed);
+    assert!(
+        !database
+            .with_file_name("runs")
+            .join(format!("{}.lock", task.id))
+            .exists()
+    );
 }
 
 #[test]

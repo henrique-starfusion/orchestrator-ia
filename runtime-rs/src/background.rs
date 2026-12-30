@@ -87,7 +87,7 @@ pub fn advance(project: &Path, ignore: &str) {
         Ok(host) => host,
         Err(error) => {
             if let Ok(Some(repo)) = Repository::open_read_only(&database_path(project))
-                && let Ok(Some(id)) = repo.next_pending_id(&project.to_string_lossy())
+                && let Ok(Some(id)) = repo.next_pending_if_idle(&project.to_string_lossy(), ignore)
             {
                 let message = redact::hide(&error.to_string(), None);
                 eprintln!(

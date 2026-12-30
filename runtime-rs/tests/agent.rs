@@ -28,6 +28,7 @@ fn run_with_rounds(
     let server = Server::start(replies);
     let host = AiHost::new(&server.url, "segredo", None, Duration::from_secs(10)).unwrap();
     let job = Job {
+        guidance: None,
         role,
         model: "codex/default",
         prompt: "ajuste",
@@ -403,6 +404,7 @@ fn context_overflow_retry_uses_the_remaining_agent_deadline() {
     );
     let host = AiHost::new(&server.url, "segredo", None, Duration::from_secs(10)).unwrap();
     let job = Job {
+        guidance: None,
         role: Role::Planner,
         model: "codex/default",
         prompt: "ajuste",

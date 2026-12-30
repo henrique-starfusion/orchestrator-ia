@@ -113,6 +113,7 @@ pub(crate) fn save_changed_list(
 pub struct Owner {
     path: PathBuf,
     parked: bool,
+    admitted: bool,
 }
 
 impl Owner {
@@ -135,6 +136,7 @@ impl Owner {
                     return Ok(Self {
                         path,
                         parked: false,
+                        admitted: false,
                     });
                 }
                 Ok(()) | Err(TryLockError::WouldBlock) => {
@@ -151,6 +153,22 @@ impl Owner {
     /// Ao soltar a trava, deixa seu arquivo para permitir a retomada.
     pub fn park(&mut self) {
         self.parked = true;
+    }
+
+    pub(crate) fn mark_admitted(&mut self) {
+        self.admitted = true;
+    }
+
+    /// Preserva a retomada em caso de erro, mas nunca estaciona uma tarefa encerrada.
+    /// Devolve se a tentativa falhou antes da admissão e pode ser repetida.
+    pub fn after_run_error(&mut self, project: &Path, task: &TaskRecord) -> bool {
+        if task.status.is_terminal() {
+            self.parked = false;
+            Checkpoint::remove(project, &task.id);
+        } else if task.status.is_active() && task.status != TaskState::WaitingForUser {
+            self.park();
+        }
+        !self.admitted && task.status.is_active()
     }
 }
 

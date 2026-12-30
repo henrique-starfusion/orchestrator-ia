@@ -274,8 +274,9 @@ impl Repository {
 
     fn try_register(&mut self, task: &TaskRecord, when_busy: WhenBusy) -> Result<Registration> {
         let tx = self.write()?;
-        adopt_orphans(&tx, &task.project_path, &task.id)?;
-        let (occupant, abandoned) = occupancy(&tx, &task.project_path, &task.id)?;
+        let cutoff = adoption_cutoff();
+        adopt_orphans(&tx, &task.project_path, &task.id, &cutoff)?;
+        let (occupant, abandoned) = occupancy(&tx, &task.project_path, &task.id, &cutoff)?;
         let queued = queued_tasks(&tx, &task.project_path)?;
         let front = occupant.or_else(|| queued.first().map(queued_blocker));
         if when_busy == WhenBusy::Refuse
@@ -333,12 +334,13 @@ impl Repository {
                 reason: note.reason.to_owned(),
             });
         }
-        let (occupant, abandoned) = occupancy(&tx, &task.project_path, &task.id)?;
+        let cutoff = adoption_cutoff();
+        let (occupant, abandoned) = occupancy(&tx, &task.project_path, &task.id, &cutoff)?;
         if let Some(occupant) = occupant {
             return Err(occupant.refusal());
         }
         if !current.as_ref().is_some_and(|t| t.status.is_active()) {
-            adopt_orphans(&tx, &task.project_path, &task.id)?;
+            adopt_orphans(&tx, &task.project_path, &task.id, &cutoff)?;
             let ahead = tx.query_row(
                 "SELECT id FROM tasks WHERE project_path = ?1 AND status = 'QUEUED' AND id <> ?2 \
                  AND ((created_at, rowid) < (SELECT created_at, rowid FROM tasks WHERE id = ?2) \
@@ -375,13 +377,24 @@ impl Repository {
         Ok(())
     }
 
-    pub(crate) fn next_pending_id(&self, project: &str) -> Result<Option<String>> {
-        let mut stmt = self.conn.prepare(
+    /// Diagnóstico sem escrita: só há uma próxima tarefa a iniciar se o projeto estiver livre.
+    pub(crate) fn next_pending_if_idle(
+        &self,
+        project: &str,
+        ignore: &str,
+    ) -> Result<Option<String>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let cutoff = adoption_cutoff();
+        let (occupant, _) = occupancy(&tx, project, ignore, &cutoff)?;
+        if occupant.is_some() {
+            return Ok(None);
+        }
+        let mut stmt = tx.prepare(
             "SELECT id, status = 'QUEUED' FROM tasks WHERE project_path = ?1 AND \
              (status = 'QUEUED' OR (status = 'RECEIVED' AND cancel_requested = 0 \
-              AND julianday(created_at) <= julianday('now', ?2))) ORDER BY created_at, rowid",
+              AND created_at < ?2 AND id <> ?3)) ORDER BY created_at, rowid",
         )?;
-        let rows = stmt.query_map(params![project, adoption_age()], |row| {
+        let rows = stmt.query_map(params![project, cutoff, ignore], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
         })?;
         for row in rows {
@@ -402,7 +415,7 @@ impl Repository {
         let Some(index) = queued.iter().position(|other| other.id == id) else {
             return Ok(None);
         };
-        let (occupant, _) = occupancy(&self.conn, &task.project_path, id)?;
+        let (occupant, _) = occupancy(&self.conn, &task.project_path, id, &adoption_cutoff())?;
         Ok(Some(QueuePlace {
             position: index + 1,
             front: occupant.or_else(|| (index > 0).then(|| queued_blocker(&queued[0]))),
@@ -412,8 +425,9 @@ impl Repository {
     /// Reserva somente a cabeça da fila. Uma queda antes de `admit` não tira a tarefa da fila.
     pub fn claim_next(&mut self, project: &str, ignore: &str) -> Result<Option<TaskRecord>> {
         let tx = self.write()?;
-        adopt_orphans(&tx, project, ignore)?;
-        let (occupant, abandoned) = occupancy(&tx, project, ignore)?;
+        let cutoff = adoption_cutoff();
+        adopt_orphans(&tx, project, ignore, &cutoff)?;
+        let (occupant, abandoned) = occupancy(&tx, project, ignore, &cutoff)?;
         end_abandoned_tasks(&tx, &abandoned)?;
         let mut next = None;
         if occupant.is_none()
@@ -448,7 +462,7 @@ impl Repository {
         if task.status == TaskState::Queued {
             tx.execute("UPDATE tasks SET analysis_json = json_remove(analysis_json, '$.queue_launch_at') WHERE id = ?1", [id])?;
         } else if task.status == TaskState::Received {
-            let (occupant, _) = occupancy(&tx, &task.project_path, id)?;
+            let (occupant, _) = occupancy(&tx, &task.project_path, id, &adoption_cutoff())?;
             let queued = queued_tasks(&tx, &task.project_path)?;
             let front = occupant.or_else(|| queued.first().map(queued_blocker));
             let position: i64 = tx.query_row(
@@ -933,19 +947,21 @@ fn get_task(conn: &Connection, id: &str) -> Result<Option<TaskRecord>> {
         .optional()?)
 }
 
-fn adoption_age() -> String {
-    format!("-{QUEUE_LEASE_SECONDS} seconds")
+fn adoption_cutoff() -> String {
+    (Utc::now() - chrono::TimeDelta::seconds(QUEUE_LEASE_SECONDS))
+        .format("%Y-%m-%d %H:%M:%S%.6f")
+        .to_string()
 }
 
 /// Adota na mesma transação que decide quem ocupa o projeto.
-fn adopt_orphans(conn: &Connection, project: &str, ignore: &str) -> Result<()> {
+fn adopt_orphans(conn: &Connection, project: &str, ignore: &str, cutoff: &str) -> Result<()> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {TASK_COLUMNS} FROM tasks WHERE project_path = ?1 AND id <> ?2 \
          AND status = 'RECEIVED' AND cancel_requested = 0 \
-         AND julianday(created_at) <= julianday('now', ?3) ORDER BY created_at, rowid"
+         AND created_at < ?3 ORDER BY created_at, rowid"
     ))?;
     let candidates = stmt
-        .query_map(params![project, ignore, adoption_age()], task_from_row)?
+        .query_map(params![project, ignore, cutoff], task_from_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for mut task in candidates {
         if checkpoint::lock_state(Path::new(project), &task.id) != LockState::Held {
@@ -982,6 +998,7 @@ fn occupancy(
     conn: &Connection,
     project: &str,
     ignore: &str,
+    cutoff: &str,
 ) -> Result<(Option<QueueBlocker>, Vec<String>)> {
     let path = Path::new(project);
     let mut stmt = conn.prepare(&format!(
@@ -989,10 +1006,7 @@ fn occupancy(
          AND status NOT IN ('QUEUED', 'COMPLETED', 'INCOMPLETE', 'FAILED', 'CANCELLED') \
          ORDER BY (status = 'RECEIVED'), created_at, rowid"
     ))?;
-    let recent = (Utc::now() - chrono::TimeDelta::seconds(QUEUE_LEASE_SECONDS))
-        .format("%Y-%m-%d %H:%M:%S%.6f")
-        .to_string();
-    let rows = stmt.query_map(params![project, ignore, recent], |row| {
+    let rows = stmt.query_map(params![project, ignore, cutoff], |row| {
         Ok((
             task_from_row(row)?,
             row.get::<_, Option<bool>>(20)?.unwrap_or(false),
@@ -1307,6 +1321,34 @@ fn transition(
     event.agent = note.agent.map(str::to_owned);
     insert_event(conn, &task.id, &event)?;
     Ok(next)
+}
+
+#[cfg(test)]
+#[test]
+fn orphan_adoption_and_occupancy_partition_the_cutoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().to_str().unwrap();
+    let cutoff = "2026-01-01 12:00:00.123456";
+    for (created_at, adopted) in [
+        ("2026-01-01 12:00:00.123455", true),
+        (cutoff, false),
+        ("2026-01-01 12:00:00.123457", false),
+    ] {
+        let mut repo = Repository::open(Path::new(":memory:")).unwrap();
+        let task = TaskRecord::new("limite de adoção", project);
+        repo.create(&task).unwrap();
+        let tx = repo.write().unwrap();
+        tx.execute(
+            "UPDATE tasks SET created_at = ?1 WHERE id = ?2",
+            params![created_at, task.id],
+        )
+        .unwrap();
+        let (occupant, _) = occupancy(&tx, project, "", cutoff).unwrap();
+        adopt_orphans(&tx, project, "", cutoff).unwrap();
+        let status = get_task(&tx, &task.id).unwrap().unwrap().status;
+        assert_eq!(status == TaskState::Queued, adopted, "{created_at}");
+        assert_eq!(occupant.is_some(), !adopted, "{created_at}");
+    }
 }
 
 #[cfg(test)]

@@ -7,6 +7,8 @@ use std::{fs, path::Path, time::Duration};
 #[derive(Clone, Debug)]
 pub struct Policies {
     pub maximum_iterations: i64,
+    pub skill_selection_enabled: bool,
+    pub max_skills: usize,
     pub same_issue_repeat_limit: usize,
     pub max_plan_continuations: usize,
     pub minimum_validation_score: f64,
@@ -23,6 +25,8 @@ impl Default for Policies {
     fn default() -> Self {
         Self {
             maximum_iterations: 3,
+            skill_selection_enabled: true,
+            max_skills: 5,
             same_issue_repeat_limit: 2,
             max_plan_continuations: 5,
             minimum_validation_score: 0.9,
@@ -65,6 +69,16 @@ impl Policies {
     }
 
     fn apply(&mut self, raw: &Value) {
+        let skills = &raw["skill_selection"];
+        if let Some(enabled) = skills["enabled"].as_bool() {
+            self.skill_selection_enabled = enabled;
+        }
+        if let Some(max) = skills["max_skills"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+        {
+            self.max_skills = max;
+        }
         let positive = |name: &str| raw[name].as_i64().filter(|n| *n > 0);
         if let Some(n) = positive("maximum_iterations") {
             self.maximum_iterations = n;

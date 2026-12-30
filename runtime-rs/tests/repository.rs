@@ -461,6 +461,86 @@ fn criteria() {
 }
 
 #[test]
+fn orphan_adoption_leaves_recent_and_owned_received_tasks_alone() {
+    use orchestrator_runtime::{
+        checkpoint::Owner,
+        repository::{Registration, WhenBusy},
+    };
+
+    for old_and_owned in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().to_str().unwrap();
+        let db = dir.path().join("o.db");
+        let mut repo = Repository::open(&db).unwrap();
+        let received = TaskRecord::new("RECEIVED", project);
+        repo.create(&received).unwrap();
+        let _owner = if old_and_owned {
+            Connection::open(&db)
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET created_at = '2000-01-01 00:00:00.000000' WHERE id = ?1",
+                    [&received.id],
+                )
+                .unwrap();
+            Some(Owner::claim(dir.path(), &received.id).unwrap())
+        } else {
+            Connection::open(&db)
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET created_at = '2999-01-01 00:00:00.000000' WHERE id = ?1",
+                    [&received.id],
+                )
+                .unwrap();
+            None
+        };
+        let next = TaskRecord::new("próxima", project);
+        let Registration::Queued(place) = repo.register(&next, WhenBusy::Queue).unwrap() else {
+            panic!("RECEIVED deveria bloquear o projeto");
+        };
+        assert_eq!(place.front.unwrap().id, received.id);
+        assert!(repo.claim_next(project, "").unwrap().is_none());
+        assert_eq!(
+            repo.require(&received.id).unwrap().status,
+            TaskState::Received
+        );
+    }
+}
+
+#[test]
+fn orphans_are_adopted_and_claimed_by_creation_then_insertion_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().to_str().unwrap();
+    let db = dir.path().join("o.db");
+    let mut repo = Repository::open(&db).unwrap();
+    let sql = Connection::open(&db).unwrap();
+    let mut ids = Vec::new();
+    for day in [2, 1, 1] {
+        let task = TaskRecord::new("órfã", project);
+        repo.create(&task).unwrap();
+        sql.execute(
+            "UPDATE tasks SET created_at = ?1 WHERE id = ?2",
+            rusqlite::params![format!("2000-01-0{day} 00:00:00.000000"), task.id],
+        )
+        .unwrap();
+        ids.push(task.id);
+    }
+    ids.rotate_left(1);
+    for expected in &ids {
+        let next = repo.claim_next(project, "").unwrap().unwrap();
+        assert_eq!(&next.id, expected);
+        repo.cancel(&next.id, "teste").unwrap();
+    }
+    let mut stmt = sql.prepare("SELECT task_id FROM task_events WHERE json_extract(data_json, '$.reason') = 'orphan_adopted' ORDER BY sequence").unwrap();
+    let adopted = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(adopted, ids);
+    assert!(repo.claim_next(project, "").unwrap().is_none());
+}
+
+#[test]
 fn interrupt_cleanup_releases_the_queue_before_process_exit() {
     use orchestrator_runtime::{
         checkpoint::{Owner, clean_owned_run_for_exit},

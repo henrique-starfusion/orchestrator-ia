@@ -373,6 +373,7 @@ fn execute(
             }
             match run_flow(&host, &mut repo, &project, current.clone(), &mut owner) {
                 Err(error) if new && workspace_occupied(&error) => {
+                    repo.defer_start(&task.id)?;
                     background::advance(&project, "");
                     std::thread::sleep(Duration::from_secs(1));
                 }
@@ -381,6 +382,11 @@ fn execute(
             }
         }
     })();
+    if done.is_err()
+        && let Ok(Some(current)) = repo.get(&task.id)
+    {
+        owner.after_run_error(&project, &current);
+    }
     drop(owner);
     background::advance(&project, "");
     let Some(summary) = done? else {
@@ -439,19 +445,20 @@ fn work(id: &str, project: &str, fresh_only: bool) -> Result<ExitCode> {
         });
         match outcome {
             Ok(summary) => Ok(exit_code(&summary)),
-            Err(Error::AlreadyTerminal { .. }) => Ok(ExitCode::SUCCESS),
-            Err(error) if fresh && workspace_occupied(&error) => {
-                repo.defer_start(id)?;
-                Ok(ExitCode::SUCCESS)
-            }
             Err(error) => {
+                let mut task = repo.require(id)?;
+                let refused = owner.after_run_error(&project, &task);
+                if matches!(error, Error::AlreadyTerminal { .. }) {
+                    return Ok(ExitCode::SUCCESS);
+                }
+                if fresh && workspace_occupied(&error) {
+                    repo.defer_start(id)?;
+                    return Ok(ExitCode::SUCCESS);
+                }
                 let host = AiHost::from_env().ok();
                 let message = background::safe_start_error(&error, host.as_ref());
                 show(io::stderr(), &format!("[ERRO] {message}"), host.as_ref());
-                if !fresh {
-                    if interrupted {
-                        owner.park();
-                    }
+                if !fresh && refused {
                     repo.add_event(
                         id,
                         &orchestrator_runtime::repository::Event::new(
@@ -459,10 +466,8 @@ fn work(id: &str, project: &str, fresh_only: bool) -> Result<ExitCode> {
                             serde_json::json!({"error": message}),
                         ),
                     )?;
-                    return Ok(ExitCode::FAILURE);
                 }
-                let mut task = repo.require(id)?;
-                if matches!(task.status, TaskState::Received | TaskState::Queued) {
+                if fresh && matches!(task.status, TaskState::Received | TaskState::Queued) {
                     let note = TransitionNote {
                         error: Some(&message),
                         ..TransitionNote::new("não iniciou")
@@ -743,14 +748,29 @@ fn run_agent(command: AgentCommand) -> Result<()> {
     } = command;
     let project = workspace::resolve_project(project.as_deref())?;
     let host = AiHost::from_env()?;
-    let timeout = match timeout {
-        Some(seconds) => Duration::from_secs(seconds),
-        None => Policies::load(&project)?.timeout(role),
-    };
+    let policies = Policies::load(&project)?;
+    let timeout = timeout.map_or_else(|| policies.timeout(role), Duration::from_secs);
+    let prompt = text::repair_mojibake(&prompt);
+    let entries = std::fs::read_dir(&project)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let analysis = orchestrator_runtime::analysis::analyze(&prompt, &entries);
+    let guidance = orchestrator_runtime::guidance::select(
+        &project,
+        &policies,
+        role,
+        &prompt,
+        &analysis.languages,
+        &Default::default(),
+    );
     let job = agent::Job {
         role,
         model: &model,
-        prompt: &text::repair_mojibake(&prompt),
+        prompt: &prompt,
+        guidance: Some(&guidance.text),
         project: &project,
         timeout,
         max_rounds,

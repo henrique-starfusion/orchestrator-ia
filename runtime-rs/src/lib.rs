@@ -14,6 +14,7 @@ pub mod error;
 mod failures;
 pub mod flow;
 pub mod git_workspace;
+pub mod guidance;
 pub mod integrity;
 pub mod json;
 pub mod loops;

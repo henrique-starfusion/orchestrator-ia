@@ -189,7 +189,7 @@ fn describe(event: &StoredEvent, verbose: bool) -> Option<String> {
             data["queue_position"],
             field("blocked_by").unwrap_or_default()
         ),
-        "routing_decided" => "modelos escolhidos".into(),
+        "routing_decided" => field("summary").unwrap_or("modelos escolhidos").to_owned(),
         "plan_created" => "plano pronto".into(),
         "task_completed" => "tarefa concluída".into(),
         _ => view::summary(event),

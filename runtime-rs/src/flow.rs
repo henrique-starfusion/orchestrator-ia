@@ -128,6 +128,7 @@ struct Run {
     /// Continua de um `Checkpoint`: o plano e os testes de antes já existem.
     resumed: bool,
     tracker: Tracker,
+    guidance: std::cell::RefCell<Option<(Vec<String>, Vec<String>)>>,
 }
 
 impl Run {
@@ -217,6 +218,7 @@ impl Flow<'_> {
             }
             return Err(error);
         }
+        owner.mark_admitted();
         let tracker = Tracker::new(self.host.token());
         tracker.enter(task.status.as_str(), task.iteration);
         let heartbeat = Heartbeat::start(
@@ -231,6 +233,7 @@ impl Flow<'_> {
         let started = Instant::now();
         let mut run = Run {
             tracker,
+            guidance: Default::default(),
             analysis: analysis::analyze(&task.prompt, &root_entries(self.project)),
             task,
             memories: vec![],
@@ -1162,7 +1165,45 @@ impl Flow<'_> {
             "{prompt}\n\nPrazo: {} min. Sem a resposta final dentro dele, o seu relato se perde.",
             timeout.as_secs().div_ceil(60)
         );
+        let guidance = crate::guidance::select(
+            self.project,
+            &self.policies,
+            role,
+            &run.task.prompt,
+            &run.analysis.languages,
+            &run.done.changed,
+        );
+        let selection = (guidance.rules, guidance.skills);
+        if (!guidance.text.is_empty() || run.guidance.borrow().is_some())
+            && run.guidance.borrow().as_ref() != Some(&selection)
+        {
+            let safe = |paths: &[String]| {
+                paths
+                    .iter()
+                    .map(|p| run.tracker.safe(p))
+                    .collect::<Vec<_>>()
+            };
+            let rules = safe(&selection.0);
+            let skills = safe(&selection.1);
+            let summary = |paths: &[String]| {
+                if paths.is_empty() {
+                    "nenhuma".into()
+                } else {
+                    paths.join(", ")
+                }
+            };
+            let data = json!({
+                "summary": format!("Regras selecionadas: {}; skills selecionadas: {}", summary(&rules), summary(&skills)),
+                "selected_rules": rules,
+                "skill_count": skills.len(),
+                "selected_skills": skills,
+            });
+            if self.event(run, "routing_decided", Some(role), data).is_ok() {
+                run.guidance.replace(Some(selection));
+            }
+        }
         let job = Job {
+            guidance: Some(&guidance.text),
             role,
             model,
             prompt: &prompt,

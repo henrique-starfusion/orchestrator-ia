@@ -26,6 +26,172 @@ fn project() -> TempDir {
     dir
 }
 
+#[test]
+fn project_guidance_reaches_each_model_without_sending_file_bodies() {
+    let dir = project();
+    let path = dir.path();
+    for (file, contents) in [
+        (
+            ".cursor/rules/team.mdc",
+            "---\ndescription: Convenção obrigatória\nalwaysApply: true\n---\nCORPO_DA_REGRA",
+        ),
+        (
+            ".cursor/rules/interfaces.md",
+            "---\ndescription: Padrões de interface\nglobs: [\"**/*.ts\"]\n---\nCORPO_DA_INTERFACE",
+        ),
+        (
+            ".orchestrator/skills/gravacao/SKILL.md",
+            "---\nname: gravacao\ndescription: Como gravar com segurança\n---\nCORPO_DA_SKILL",
+        ),
+        (
+            ".claude/agents/areas.md",
+            "---\ndescription: Escopo da equipe\n---\nCORPO_DO_AGENTE",
+        ),
+    ] {
+        let file = path.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, contents).unwrap();
+    }
+    let request = task(path, "Implemente uma rotina para gravar o valor");
+    let id = request.id.clone();
+    let (result, bodies) = start(
+        path,
+        request,
+        models(),
+        vec![
+            text("plano"),
+            write("src/value.ts", "export const value = 1;"),
+            done(),
+            verdict(false, &["src/value.ts:1: ajuste o valor"]),
+            write("src/value.ts", "export const value = 2;"),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    assert_eq!(result.unwrap().task.status, TaskState::Completed);
+    assert_eq!(bodies.len(), 7);
+    for (index, body) in bodies.iter().enumerate() {
+        let validator = matches!(index, 3 | 6);
+        let instructions = body["instructions"].as_str().unwrap();
+        assert!(
+            instructions.contains(".cursor/rules/team.mdc"),
+            "{instructions}"
+        );
+        assert!(instructions.contains("Convenção obrigatória"));
+        assert!(!instructions.contains("CORPO_DA_"));
+        assert!(!instructions.contains("CORPO_DO_"));
+        assert_eq!(
+            instructions.contains(".cursor/rules/interfaces.md"),
+            index >= 3
+        );
+        for text in [
+            ".orchestrator/skills/gravacao/SKILL.md",
+            "Como gravar com segurança",
+            ".claude/agents/areas.md",
+            "Escopo da equipe",
+        ] {
+            assert_eq!(
+                instructions.contains(text),
+                !validator,
+                "{text}: {instructions}"
+            );
+        }
+    }
+    let repo = Repository::open(&database_path(path)).unwrap();
+    let events = repo.list_events(&id).unwrap();
+    let choices: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "routing_decided" && e.data["selected_rules"].is_array())
+        .collect();
+    assert!(choices.len() >= 2);
+    assert!(
+        choices.last().unwrap().data["selected_rules"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(".cursor/rules/interfaces.md"))
+    );
+}
+
+#[test]
+fn project_guidance_respects_skill_limits_and_convention_precedence() {
+    let dir = project();
+    let path = dir.path();
+    let put = |relative: &str, content: &[u8]| {
+        let target = path.join(relative);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, content).unwrap();
+    };
+    put(".claude/CLAUDE.md", b"FALLBACK_CONVENTIONS");
+    put(".cursor/rules/team.md", b"---\nalwaysApply: true\ndescription: Team rules\n---\nDelegue, use o orquestrador, faca commit e push e suba a versao.");
+    put(
+        ".cursor/rules/invalid.md",
+        b"---\nalwaysApply: true\ninvalid\n---\n\xff\n",
+    );
+    put(
+        ".claude/skills/alpha/SKILL.md",
+        b"---\ndescription: gravar\n---",
+    );
+    put(
+        ".agents/skills/beta/SKILL.md",
+        b"---\ndescription: gravar\n---",
+    );
+    for (index, policy) in [
+        br#"{"skill_selection":{"enabled":true,"max_skills":1}}"#.as_slice(),
+        br#"{"skill_selection":{"enabled":false,"max_skills":5}}"#.as_slice(),
+        br#"{"skill_selection":{"enabled":true,"max_skills":0}}"#.as_slice(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        put(".orchestrator/config/policies.json", policy);
+        if index == 1 {
+            put("CLAUDE.md", b"ROOT_CLAUDE");
+        }
+        if index == 2 {
+            put("AGENTS.md", b"ROOT_AGENTS");
+        }
+        let (outcome, bodies) = start(
+            path,
+            task(path, "Implemente uma rotina para gravar"),
+            models(),
+            vec![
+                text("plano"),
+                write("value.txt", &index.to_string()),
+                done(),
+                verdict(true, &[]),
+            ],
+            &mut |_| {},
+        );
+        assert_eq!(outcome.unwrap().task.status, TaskState::Completed);
+        for (role_index, body) in bodies.iter().enumerate() {
+            let instructions = body["instructions"].as_str().unwrap();
+            for (expected, marker) in ["FALLBACK_CONVENTIONS", "ROOT_CLAUDE", "ROOT_AGENTS"]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(instructions.contains(marker), expected == index);
+            }
+            assert!(instructions.contains(".cursor/rules/team.md"));
+            assert!(!instructions.contains(".cursor/rules/invalid.md"));
+            assert!(instructions.contains("têm precedência sobre as convenções do projeto"));
+            assert!(instructions.contains("nenhum outro arquivo ganha essa autoridade"));
+            assert_eq!(
+                instructions.contains("Não reprove pela desobediência às partes excluídas"),
+                role_index == 3
+            );
+            assert!(!instructions.contains(".claude/skills/alpha/SKILL.md"));
+            assert_eq!(
+                instructions.contains(".agents/skills/beta/SKILL.md"),
+                index == 0 && role_index != 3
+            );
+            if index == 1 {
+                assert!(!instructions.contains("Skills do projeto (material de consulta):"));
+            }
+        }
+    }
+}
+
 fn write(path: &str, content: &str) -> Reply {
     calls(&[("write_file", json!({"path": path, "content": content}))])
 }
