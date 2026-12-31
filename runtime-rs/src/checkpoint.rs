@@ -314,10 +314,30 @@ pub fn interrupted(repo: &Repository, project: &Path, id: &str) -> Result<TaskRe
     Ok(task)
 }
 
+/// Caminhos de uma pergunta de escopo ainda não consumida.
+pub(crate) fn pending_scope(task: &TaskRecord) -> Vec<String> {
+    if task.status != TaskState::WaitingForUser {
+        return Vec::new();
+    }
+    task.analysis
+        .as_ref()
+        .and_then(|a| a["user_scope_paths"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Cancela e apaga o que ficou no disco. Um dono vivo apaga o dele ao parar.
 pub fn cancel(repo: &mut Repository, project: &Path, id: &str, reason: &str) -> Result<TaskRecord> {
-    if !is_interrupted(project, &repo.require(id)?) {
-        return repo.cancel(id, reason);
+    let before = repo.require(id)?;
+    if !is_interrupted(project, &before) {
+        let task = repo.cancel(id, reason)?;
+        if before.status == TaskState::WaitingForUser && task.status.is_terminal() {
+            discard(project, id);
+        }
+        return Ok(task);
     }
     let _owner = Owner::claim(project, id)?;
     let task = repo.end_abandoned(id, reason)?;

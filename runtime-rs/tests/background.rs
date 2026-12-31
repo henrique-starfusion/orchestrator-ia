@@ -1235,6 +1235,104 @@ fn a_question_is_answered_over_mcp() {
 }
 
 #[test]
+fn scope_question_survives_process_exit_and_can_be_answered_or_cancelled() {
+    use orchestrator_runtime::checkpoint::Checkpoint;
+
+    for cancel in [false, true] {
+        let dir = project();
+        let path = dir.path();
+        let question = json!({
+            "status": "scope_needed", "summary": "O índice deve ficar na raiz",
+            "scope_paths": ["INDICE.md"],
+        });
+        let mut script = vec![text("plano original"), text(&question.to_string())];
+        if !cancel {
+            script.extend(replies().into_iter().skip(1));
+        }
+        let host = Server::start(script);
+        let output = command(path, &host.url)
+            .args([
+                "run",
+                "--json",
+                "--scope",
+                "src",
+                "--prompt",
+                "Prepare um índice para a entrega",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let run = json_of(&output);
+        let id = run["task"]["id"].as_str().unwrap();
+        assert!(Checkpoint::load(path, id).unwrap().is_some());
+        let mut client = Client::open(command(path, &host.url));
+        let compact = client.ok(
+            "orchestrator_status",
+            json!({"task_id": id, "wait_seconds": 50}),
+        );
+        let result = client.ok("orchestrator_result", json!({"task_id": id}));
+        for shown in [
+            run.clone(),
+            compact,
+            result,
+            query(path, "status", id),
+            query(path, "result", id),
+        ] {
+            assert_eq!(shown["scope_paths"], json!(["INDICE.md"]));
+            assert_eq!(
+                shown["options"],
+                json!(["Ampliar o escopo", "Manter o escopo"])
+            );
+            let question = shown["question"].as_str().unwrap();
+            assert!(
+                question.contains("INDICE.md") && question.contains("O índice deve ficar na raiz")
+            );
+        }
+        for query_name in ["status", "result"] {
+            let shown = command(path, &host.url)
+                .args(["task", query_name, id, "--text"])
+                .output()
+                .unwrap();
+            assert!(shown.status.success());
+            let shown = String::from_utf8(shown.stdout).unwrap();
+            assert!(
+                shown.contains("INDICE.md")
+                    && shown.contains("Ampliar o escopo")
+                    && shown.contains("Manter o escopo")
+            );
+        }
+        if cancel {
+            assert_eq!(
+                client.ok("orchestrator_cancel", json!({"task_id": id}))["status"],
+                "CANCELLED"
+            );
+            assert!(Checkpoint::load(path, id).unwrap().is_none());
+            assert_eq!(host.finish().len(), 2);
+        } else {
+            client.ok(
+                "orchestrator_message",
+                json!({"task_id": id, "message": "Ampliar o escopo"}),
+            );
+            let status = wait_for_the_end(path, id);
+            assert_eq!(status["status"], "COMPLETED", "{status}");
+            assert_eq!(status["scope"], json!(["INDICE.md", "src"]));
+            let bodies = host.finish();
+            let resumed = bodies[2]["input"].to_string();
+            assert!(
+                resumed.contains("plano original")
+                    && resumed.contains("Resposta: Ampliar o escopo"),
+                "{resumed}"
+            );
+        }
+    }
+}
+
+#[test]
 fn stage_chain_is_visible_in_mcp_and_both_cli_formats() {
     let dir = project();
     let path = dir.path();

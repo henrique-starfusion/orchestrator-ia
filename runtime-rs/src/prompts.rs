@@ -30,6 +30,8 @@ pub struct Report {
     pub question: String,
     #[serde(default)]
     pub options: Vec<String>,
+    #[serde(default)]
+    pub scope_paths: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -38,6 +40,7 @@ pub enum ReportStatus {
     Done,
     Incomplete,
     NeedsDecision,
+    ScopeNeeded,
     PremiseWrong,
 }
 
@@ -48,15 +51,16 @@ pub fn report_format() -> Value {
         "schema": {
             "type": "object", "additionalProperties": false,
             "required": [
-                "status", "summary", "remaining", "unverified", "question", "options",
+                "status", "summary", "remaining", "unverified", "question", "options", "scope_paths",
             ],
             "properties": {
-                "status": {"enum": ["done", "incomplete", "needs_decision", "premise_wrong"]},
+                "status": {"enum": ["done", "incomplete", "needs_decision", "premise_wrong", "scope_needed"]},
                 "summary": {"type": "string"},
                 "remaining": texts,
                 "unverified": texts,
                 "question": {"type": "string"},
                 "options": texts,
+                "scope_paths": texts,
             },
         },
     })
@@ -70,6 +74,10 @@ executar, como uma suíte que o orquestrador ainda vai rodar, vai em unverified 
 rodar.
 - needs_decision: só se uma decisão que não é sua impede o trabalho. Não altere arquivos; \
 escreva question e options.
+- scope_needed: quando houver escopo declarado e um critério exigir alteração fora dele, \
+faça o que couber no escopo, liste os caminhos relativos que faltam em scope_paths e explique \
+o motivo em summary. Se o próprio pedido autorizar expressamente a alteração naquele caminho, \
+você pode fazê-la e explicar no resumo.
 - premise_wrong: o pedido parte de algo falso, como um defeito que não existe ou uma entrega \
 que já está pronta. Não altere arquivos; explique em summary com arquivo e linha.
 Use texto e listas vazios nos campos que não se aplicam.";
@@ -137,8 +145,9 @@ fn declared_scope(text: &mut String, task: &TaskRecord, host_token: &str) {
     let paths = &task.constraints.scope;
     if !paths.is_empty() {
         text.push_str(&format!(
-            "Escopo declarado ({} caminhos):\n{}Não altere nada fora dele. Se o pedido exigir uma alteração fora do escopo, explique o motivo no resumo.\n\n",
-            paths.len(), path_bullets(paths, host_token)
+            "Escopo declarado ({} caminhos):\n{}\n",
+            paths.len(),
+            path_bullets(paths, host_token)
         ));
     }
 }
@@ -158,6 +167,11 @@ pub fn planner(
     );
     extras(&mut text, task, analysis, memories);
     declared_scope(&mut text, task, host_token);
+    if !task.constraints.scope.is_empty() {
+        text.push_str(
+            "Planeje dentro do escopo e indique quais critérios exigem caminhos de fora.\n\n",
+        );
+    }
     text.push_str(
         "Leia o código envolvido e escreva o plano para quem vai desenvolver: passos em ordem, \
          arquivos e pontos a alterar, testes a criar ou ajustar e riscos. Não invente requisitos.",
@@ -183,6 +197,20 @@ fn extras(text: &mut String, task: &TaskRecord, analysis: &Analysis, memories: &
             }
         }
         text.push('\n');
+    }
+    if let Some(history) = task
+        .analysis
+        .as_ref()
+        .and_then(|a| a["user_history"].as_array())
+    {
+        for pair in history {
+            if let Some(reply) = pair["answer"].as_str() {
+                let question = pair["question"].as_str().unwrap_or("não registrada");
+                text.push_str(&format!(
+                    "Decisão anterior do usuário.\nPergunta: {question}\nResposta: {reply}\n\n"
+                ));
+            }
+        }
     }
     let answer = |name: &str| task.analysis.as_ref().and_then(|a| a[name].as_str());
     if let Some(reply) = answer("user_message") {
@@ -226,6 +254,9 @@ pub fn executor(
     }
     extras(&mut text, task, analysis, memories);
     declared_scope(&mut text, task, host_token);
+    if !task.constraints.scope.is_empty() {
+        text.push_str("Não altere nada fora dele. Faça o que cabe no escopo e devolva scope_needed se um critério exigir caminho de fora. Só altere um caminho de fora se o próprio pedido o autorizar expressamente; explique no resumo.\n\n");
+    }
     if !e.changed.is_empty() {
         text.push_str(&format!(
             "Esta tarefa já alterou os arquivos abaixo. Continue deles, sem recomeçar:\n{}\n",

@@ -127,9 +127,21 @@ Caminhos ainda inexistentes são aceitos. A fila continua com uma tarefa por pro
 `unknown`. Uma tarefa na fila sem declaração aparece como `unknown` até ser
 analisada. Use `--text` nas consultas da CLI para ler o escopo em texto. Apenas o
 escopo declarado orienta os agentes e gera avisos. O runtime detecta, mas não impede,
-alterações fora dele: registra `scope_violation` e inclui os arquivos no resultado e
-no pedido ao validador, que julga o desvio sem reprovação automática. A retomada
-preserva o escopo e os avisos.
+alterações fora dele: registra `scope_violation` e inclui os avisos em `task status`,
+`task result` e no pedido ao validador, que julga o desvio sem reprovação automática.
+
+Se um critério exigir um caminho fora do escopo sem autorização expressa no pedido,
+o executor ou corretor devolve `scope_needed`. Com caminhos válidos ainda não
+cobertos, a tarefa entra em `WAITING_FOR_USER` na mesma volta. O plano, os testes
+de base, os arquivos já alterados e o tempo gasto são preservados, mesmo se o
+processo encerrar durante a espera. A resposta não renova o prazo.
+
+`Ampliar o escopo` acrescenta os caminhos solicitados, ignorando maiúsculas e
+espaços nas pontas da resposta. `Manter o escopo` ou qualquer outra resposta
+mantém o escopo e encaminha o texto ao executor. Se ele insistir nos mesmos
+caminhos recusados, a tarefa termina `INCOMPLETE`. São permitidas até duas
+perguntas de escopo por tarefa, separadas das demais perguntas. A tarefa continua
+cancelável durante a espera. Veja o [exemplo na referência da CLI](../docs/cli-reference.md#decidir-sobre-o-escopo).
 
 O acesso ao ai-host vem de `~/.orchestrator-ia/ai-host.env`, com uma linha
 `NOME=valor` para cada item abaixo, ou de variáveis de ambiente, que valem mais que o arquivo.

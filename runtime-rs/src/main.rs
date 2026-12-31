@@ -431,9 +431,7 @@ fn execute(
             return Ok(ExitCode::FAILURE);
         };
         if options.json {
-            let mut out = serde_json::to_value(&summary)?;
-            out["task"] = serde_json::to_value(&summary.task)?;
-            print_json(&out)?;
+            print_json(&view::run_result(&summary, &host)?)?;
         } else {
             print_summary(&summary)?;
         }
@@ -570,6 +568,29 @@ fn print_scope(out: &mut impl Write, value: &serde_json::Value) -> io::Result<()
     writeln!(out, "escopo: {paths} ({origin})")
 }
 
+fn print_question(out: &mut impl Write, value: &serde_json::Value) -> io::Result<()> {
+    if let Some(question) = value["question"].as_str() {
+        writeln!(out, "pergunta: {question}")?;
+        for option in value["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+        {
+            writeln!(out, "- {option}")?;
+        }
+        for path in value["scope_paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+        {
+            writeln!(out, "caminho solicitado: {path}")?;
+        }
+    }
+    Ok(())
+}
+
 fn print_summary(summary: &Summary) -> Result<()> {
     let task = &summary.task;
     let mut out = io::stdout().lock();
@@ -605,12 +626,9 @@ fn print_summary(summary: &Summary) -> Result<()> {
         writeln!(out, "aviso: {warning}")?;
     }
     if task.status == TaskState::WaitingForUser {
-        let analysis = task.analysis.clone().unwrap_or_default();
-        let question = analysis["user_question"].as_str().unwrap_or_default();
-        writeln!(out, "\npergunta: {question}")?;
-        for option in analysis["user_options"].as_array().into_iter().flatten() {
-            writeln!(out, "- {}", option.as_str().unwrap_or_default())?;
-        }
+        let mut question = serde_json::json!({});
+        view::add_question(&mut question, task);
+        print_question(&mut out, &question)?;
         writeln!(
             out,
             "responda com: task resume {} --message \"...\"",
@@ -821,6 +839,15 @@ fn query(command: TaskCommand) -> Result<ExitCode> {
                 status["status"].as_str().unwrap_or_default()
             )?;
             print_scope(&mut out, &status)?;
+            print_question(&mut out, &status)?;
+            for warning in status["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+            {
+                writeln!(out, "aviso: {warning}")?;
+            }
             let mut stages = Vec::<(&str, i64, Vec<&str>)>::new();
             for row in status["chain"].as_array().into_iter().flatten() {
                 let stage = row["stage"].as_str().unwrap_or_default();
@@ -864,6 +891,7 @@ fn query(command: TaskCommand) -> Result<ExitCode> {
                 result["status"].as_str().unwrap_or_default()
             )?;
             print_scope(&mut out, &result)?;
+            print_question(&mut out, &result)?;
             for field in ["report", "message", "error"] {
                 if let Some(value) = result[field].as_str().filter(|s| !s.is_empty()) {
                     writeln!(out, "{value}")?;

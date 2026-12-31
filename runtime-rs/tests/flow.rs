@@ -3172,6 +3172,244 @@ fn correction_reports_new_scope_violations_and_hides_sensitive_paths() {
 }
 
 #[test]
+fn scope_question_pauses_the_first_iteration_and_preserves_work() {
+    for changed in [false, true] {
+        let dir = project();
+        let path = dir.path();
+        let mut request = task(
+            path,
+            "Implemente a entrega dentro da pasta e inclua um guia na raiz",
+        );
+        request.constraints.scope = vec!["src".into()];
+        request.constraints.maximum_iterations = 1;
+        let mut replies = vec![text("plano da entrega")];
+        if changed {
+            replies.push(write("src/a.txt", "feito"));
+        }
+        replies.push(report(
+            "scope_needed",
+            "O guia precisa ficar na raiz",
+            json!({"scope_paths": ["../inválido", "src/a.txt", "./GUIA.md"]}),
+        ));
+        let (waiting, bodies) = start(path, request, models(), replies, &mut |_| {});
+        let waiting = waiting.unwrap();
+        assert_eq!(waiting.task.status, TaskState::WaitingForUser);
+        assert_eq!(waiting.task.iteration, 0);
+        assert_eq!(bodies.len(), if changed { 3 } else { 2 });
+        assert!(!prompt(&bodies[0]).contains("scope_needed"));
+        assert!(prompt(&bodies[1]).contains("scope_needed"));
+        let id = &waiting.task.id;
+        let mut repo = Repository::open(&database_path(path)).unwrap();
+        let status = orchestrator_runtime::view::status(&repo, path, id).unwrap();
+        let question = status["question"].as_str().unwrap();
+        assert!(question.contains("GUIA.md") && question.contains("O guia precisa ficar na raiz"));
+        assert_eq!(status["scope_paths"], json!(["GUIA.md"]));
+        assert_eq!(
+            status["options"],
+            json!(["Ampliar o escopo", "Manter o escopo"])
+        );
+        let saved = Checkpoint::load(path, id).unwrap().unwrap();
+        assert_eq!(saved.changed.contains("src/a.txt"), changed);
+        assert_eq!(saved.plan.as_deref(), Some("plano da entrega"));
+        assert!(saved.authors.contains("codex"));
+
+        let answered =
+            orchestrator_runtime::request::answer(&mut repo, id, "  AMPLIAR o Escopo ").unwrap();
+        let mut replies = Vec::new();
+        if !changed {
+            replies.push(write("src/a.txt", "feito"));
+        }
+        replies.extend([write("GUIA.md", "# Guia\n"), done(), verdict(true, &[])]);
+        let (resumed, bodies) = start(path, answered, models(), replies, &mut |_| {});
+        let resumed = resumed.unwrap();
+        assert_eq!(
+            resumed.task.status,
+            TaskState::Completed,
+            "{:?}",
+            resumed.task.error
+        );
+        assert_eq!(resumed.task.iteration, 1);
+        assert_eq!(resumed.task.constraints.scope, ["GUIA.md", "src"]);
+        assert_eq!(
+            resumed.changed_files.into_iter().collect::<Vec<_>>(),
+            ["GUIA.md", "src/a.txt"]
+        );
+        assert!(
+            !resumed
+                .warnings
+                .iter()
+                .any(|w| w.contains("fora do escopo declarado"))
+        );
+        let seen = prompt(&bodies[0]);
+        assert!(
+            seen.contains("AMPLIAR o Escopo") && seen.contains("plano da entrega"),
+            "{seen}"
+        );
+        assert!(!prompt(bodies.last().unwrap()).contains("scope_needed"));
+    }
+}
+
+fn scope_request(paths: &[&str]) -> Reply {
+    report(
+        "scope_needed",
+        "O índice precisa ficar na raiz",
+        json!({"scope_paths": paths}),
+    )
+}
+
+#[test]
+fn keeping_scope_is_forwarded_and_a_repeated_request_ends_the_same_iteration() {
+    let dir = project();
+    let path = dir.path();
+    let mut request = task(path, "Prepare a entrega e seu índice");
+    request.constraints.scope = vec!["src".into()];
+    let (waiting, _) = start(
+        path,
+        request,
+        models(),
+        vec![text("plano"), scope_request(&["INDICE.md"])],
+        &mut |_| {},
+    );
+    let waiting = waiting.unwrap().task;
+    assert_eq!(waiting.status, TaskState::WaitingForUser);
+    let mut repo = Repository::open(&database_path(path)).unwrap();
+    let answered =
+        orchestrator_runtime::request::answer(&mut repo, &waiting.id, "Manter o escopo").unwrap();
+    let (ended, bodies) = start(
+        path,
+        answered,
+        models(),
+        vec![scope_request(&["./INDICE.md"])],
+        &mut |_| {},
+    );
+    let ended = ended.unwrap().task;
+    assert_eq!(ended.status, TaskState::Incomplete);
+    assert_eq!(ended.iteration, 1);
+    assert_eq!(ended.constraints.scope, ["src"]);
+    assert!(
+        ended
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("INDICE.md")
+    );
+    assert_eq!(bodies.len(), 1);
+    assert!(prompt(&bodies[0]).contains("Resposta: Manter o escopo"));
+}
+
+#[test]
+fn scope_question_requires_a_valid_uncovered_path_and_declared_scope() {
+    for (scope, requested) in [
+        (&["src"][..], "../inválido"),
+        (&["src"][..], "src/a.txt"),
+        (&[][..], "INDICE.md"),
+    ] {
+        let dir = project();
+        let path = dir.path();
+        let mut request = task(path, "Prepare a entrega e seu índice");
+        request.constraints.scope = scope.iter().map(|path| (*path).to_owned()).collect();
+        request.constraints.maximum_iterations = 1;
+        let (ended, bodies) = start(
+            path,
+            request,
+            models(),
+            vec![
+                text("plano"),
+                scope_request(&[requested]),
+                scope_request(&[requested]),
+            ],
+            &mut |_| {},
+        );
+        let ended = ended.unwrap().task;
+        assert_eq!(ended.status, TaskState::Incomplete);
+        assert_eq!(ended.iteration, 1);
+        assert!(prompt(&bodies[1]).contains("scope_needed"));
+        assert!(Checkpoint::load(path, &ended.id).unwrap().is_none());
+    }
+}
+
+#[test]
+fn scope_questions_have_a_separate_limit_and_require_a_fresh_answer() {
+    let dir = project();
+    let path = dir.path();
+    let mut request = task(path, "Prepare a entrega");
+    request.constraints.scope = vec!["src".into()];
+    request.constraints.maximum_iterations = 1;
+    let (first, _) = start(
+        path,
+        request,
+        models(),
+        vec![text("plano"), scope_request(&["INDICE.md"])],
+        &mut |_| {},
+    );
+    let first = first.unwrap().task;
+    assert_eq!(first.status, TaskState::WaitingForUser);
+    let mut repo = Repository::open(&database_path(path)).unwrap();
+    let answered =
+        orchestrator_runtime::request::answer(&mut repo, &first.id, "Ampliar o escopo").unwrap();
+    let (second, _) = start(
+        path,
+        answered,
+        models(),
+        vec![scope_request(&["GUIA.md"])],
+        &mut |_| {},
+    );
+    let second = second.unwrap().task;
+    assert_eq!(second.status, TaskState::WaitingForUser);
+    assert_eq!(second.iteration, 0);
+    assert_eq!(second.constraints.scope, ["INDICE.md", "src"]);
+    let (unanswered, bodies) = start(path, second.clone(), models(), vec![], &mut |_| {});
+    assert!(unanswered.is_err());
+    assert!(bodies.is_empty());
+    let answered =
+        orchestrator_runtime::request::answer(&mut repo, &second.id, "Deixe o guia para depois")
+            .unwrap();
+    let (ended, bodies) = start(
+        path,
+        answered,
+        models(),
+        vec![scope_request(&["OUTRO.md"])],
+        &mut |_| {},
+    );
+    let ended = ended.unwrap().task;
+    assert_eq!(ended.status, TaskState::Incomplete);
+    assert_eq!(ended.iteration, 1);
+    assert_eq!(ended.constraints.scope, ["INDICE.md", "src"]);
+    let reason = ended.error.unwrap();
+    assert!(reason.contains("Limite de perguntas de escopo") && reason.contains("OUTRO.md"));
+    let seen = prompt(&bodies[0]);
+    assert!(seen.contains("Resposta: Ampliar o escopo"));
+    assert!(seen.contains("Resposta: Deixe o guia para depois"));
+}
+
+#[test]
+fn answering_a_scope_question_does_not_renew_the_deadline() {
+    let dir = project();
+    let path = dir.path();
+    let mut request = task(path, "Prepare a entrega e seu índice");
+    request.constraints.scope = vec!["src".into()];
+    let (waiting, _) = start(
+        path,
+        request,
+        models(),
+        vec![text("plano"), scope_request(&["INDICE.md"])],
+        &mut |_| {},
+    );
+    let waiting = waiting.unwrap().task;
+    assert_eq!(waiting.status, TaskState::WaitingForUser);
+    leave(path, &waiting, 30);
+    let mut repo = Repository::open(&database_path(path)).unwrap();
+    let answered =
+        orchestrator_runtime::request::answer(&mut repo, &waiting.id, "Ampliar o escopo").unwrap();
+    let (ended, bodies) = start(path, answered, models(), vec![], &mut |_| {});
+    let ended = ended.unwrap().task;
+    assert_eq!(ended.status, TaskState::Incomplete);
+    assert_eq!(ended.error.as_deref(), Some("maximum_duration_seconds"));
+    assert_eq!(ended.constraints.scope, ["INDICE.md", "src"]);
+    assert!(bodies.is_empty());
+}
+
+#[test]
 fn declared_scope_warns_without_blocking_and_survives_resume() {
     let dir = project();
     let path = dir.path();
@@ -3572,6 +3810,65 @@ fn resuming_without_time_closes_the_interrupted_model_as_failed() {
         .unwrap();
     let meta: Value = serde_json::from_str(&meta).unwrap();
     assert_eq!(meta["roles"]["executor"], "codex/default (falhou)");
+}
+
+#[test]
+fn recovery_reports_scope_deviation_even_when_there_is_no_time_or_iteration_left() {
+    for no_time in [false, true] {
+        let dir = project();
+        let path = dir.path();
+        assert!(
+            Command::new("git")
+                .current_dir(path)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut request = task(path, "Prepare a entrega dentro de src");
+        request.constraints.scope = vec!["src".into()];
+        request.constraints.maximum_iterations = 1;
+        let id = request.id.clone();
+        crash(
+            path,
+            request,
+            vec![text("plano"), write("indice.txt", "índice")],
+            "  write_file indice.txt",
+            &mut |line| {
+                // O aviso da ferramenta precede a escrita. Simula a queda depois
+                // de gravar o arquivo, mas antes de o executor registrar o diff.
+                if line == "  write_file indice.txt" {
+                    fs::write(path.join("indice.txt"), "índice").unwrap();
+                }
+            },
+        );
+        assert!(path.join("indice.txt").is_file());
+        let mut saved = Checkpoint::load(path, &id).unwrap().unwrap();
+        assert!(saved.outside_scope.is_empty());
+        let repo = Repository::open(&database_path(path)).unwrap();
+        let task = repo.require(&id).unwrap();
+        if no_time {
+            saved.spent_seconds = task.constraints.maximum_duration_seconds as u64 - 30;
+        } else {
+            saved.finished_iterations = Some(task.constraints.maximum_iterations);
+        }
+        saved.save(path, &id).unwrap();
+        let (summary, bodies) = resume(path, &id, vec![]);
+        assert!(bodies.is_empty());
+        assert_eq!(summary.task.status, TaskState::Incomplete);
+        assert_eq!(
+            summary.task.error.as_deref(),
+            Some(if no_time {
+                "maximum_duration_seconds"
+            } else {
+                "maximum_iterations"
+            })
+        );
+        let status = orchestrator_runtime::view::status(&repo, path, &id).unwrap();
+        let warning = status["warnings"][0].as_str().unwrap();
+        assert!(warning.contains("fora do escopo declarado") && warning.contains("indice.txt"));
+        assert!(summary.warnings.contains(warning));
+    }
 }
 
 #[test]

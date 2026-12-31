@@ -177,6 +177,13 @@ impl Flow<'_> {
             }
         }
         // Do banco: a parada pode ter sido gravada depois que `task` foi lida.
+        if let Some(current) = current
+            .as_ref()
+            .filter(|t| !checkpoint::pending_scope(t).is_empty())
+        {
+            task = current.clone();
+        }
+        let scope_wait = !checkpoint::pending_scope(&task).is_empty();
         let paused = current.filter(|t| checkpoint::paused(t).is_some());
         let after_pause = paused.is_some();
         if let Some(current) = paused {
@@ -184,7 +191,13 @@ impl Flow<'_> {
             task.iteration = current.iteration;
         }
         let interrupted = task.status.is_active() && task.status != TaskState::WaitingForUser;
-        let saved = if interrupted {
+        let saved = if scope_wait {
+            Some(Checkpoint::load(self.project, &id)?.ok_or_else(|| {
+                Error::Usage(format!(
+                    "a tarefa {id} espera uma decisão de escopo, mas não tem ponto de retomada"
+                ))
+            })?)
+        } else if interrupted {
             self.recover(&mut task, after_pause)?
         } else {
             None
@@ -214,6 +227,9 @@ impl Flow<'_> {
         {
             analysis.remove(AI_HOST_PAUSED);
             analysis.remove(AI_HOST_RESTARTS);
+        }
+        if scope_wait {
+            apply_scope_answer(&mut task)?;
         }
         if let Err(error) = self.repo.admit(&mut task, TransitionNote::new(reason)) {
             if interrupted && !matches!(error, Error::AlreadyTerminal { .. }) {
@@ -276,7 +292,7 @@ impl Flow<'_> {
                 None
             }
         };
-        if paused.is_none() {
+        if paused.is_none() && checkpoint::pending_scope(&run.task).is_empty() {
             Checkpoint::remove(self.project, &id);
         }
         run.done.warnings.append(run.chain_warnings.get_mut());
@@ -406,6 +422,14 @@ impl Flow<'_> {
     }
 
     fn stages(&mut self, run: &mut Run) -> Result<()> {
+        if run.resumed {
+            let role = if run.task.iteration > 0 {
+                Role::Corrector
+            } else {
+                Role::Executor
+            };
+            self.check_scope(run, role)?;
+        }
         self.plan(run)?;
         loop {
             let minimum = if run.done.developed {
@@ -703,6 +727,7 @@ impl Flow<'_> {
                 ReportStatus::PremiseWrong if run.done.changed.is_empty() => {
                     return self.premise_wrong(run, &report.summary);
                 }
+                ReportStatus::ScopeNeeded => return self.scope_needed(run, report, role),
                 ReportStatus::NeedsDecision if run.done.changed.is_empty() => {
                     return self.needs_decision(run, report);
                 }
@@ -812,7 +837,7 @@ impl Flow<'_> {
                 Ok(text) => text,
                 Err(error) => return Ok((None, Some(error))),
             };
-            let report: Report = match serde_json::from_str(&text) {
+            let mut report: Report = match serde_json::from_str(&text) {
                 Ok(report) => report,
                 Err(error) => {
                     run.done.report = text;
@@ -824,6 +849,18 @@ impl Flow<'_> {
             if !report.unverified.is_empty() {
                 let list = report.unverified.join("; ");
                 run.done.report += &format!("\n\nNão executado: {list}");
+            }
+            if report.status == ReportStatus::ScopeNeeded {
+                report.scope_paths =
+                    crate::scope::missing(&report.scope_paths, &run.task.constraints.scope);
+                if !report.scope_paths.is_empty() {
+                    return Ok((Some(report), None));
+                }
+                report.status = ReportStatus::Incomplete;
+                report.remaining.push(format!(
+                    "Não há caminhos válidos fora do escopo declarado para ampliar. {}",
+                    report.summary
+                ));
             }
             let incomplete = report.is_incomplete();
             // Continuar não pode consumir o prazo de testar e validar, nem insistir com quem
@@ -1012,7 +1049,9 @@ impl Flow<'_> {
         run.done
             .warnings
             .retain(|warning| !warning.starts_with(PREFIX));
-        run.done.warnings.insert(summary);
+        if total > 0 {
+            run.done.warnings.insert(summary);
+        }
         run.done.outside_scope = outside;
         Ok(())
     }
@@ -1258,6 +1297,61 @@ impl Flow<'_> {
         Ok(Step::Finished)
     }
 
+    fn scope_needed(&mut self, run: &mut Run, report: &Report, role: Role) -> Result<Step> {
+        let analysis = run.task.analysis.as_ref().unwrap_or(&Value::Null);
+        let refused = strings(&analysis["user_scope_refused"])
+            .map(crate::scope::comparison_key)
+            .collect::<BTreeSet<_>>();
+        let paths = report
+            .scope_paths
+            .iter()
+            .filter(|path| !refused.contains(&crate::scope::comparison_key(path)))
+            .collect::<Vec<_>>();
+        let asked = analysis["user_scope_questions"].as_u64().unwrap_or(0);
+        if paths.is_empty() || asked >= 2 {
+            let paths = report
+                .scope_paths
+                .iter()
+                .map(|p| run.tracker.safe(p))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let reason = if refused.is_empty()
+                || asked >= 2
+                    && !report
+                        .scope_paths
+                        .iter()
+                        .all(|p| refused.contains(&crate::scope::comparison_key(p)))
+            {
+                format!("Limite de perguntas de escopo atingido: {paths}")
+            } else {
+                format!(
+                    "O usuário manteve o escopo e os caminhos recusados foram solicitados novamente: {paths}"
+                )
+            };
+            self.finish(run, TaskState::Incomplete, &reason)?;
+            return Ok(Step::Finished);
+        }
+        let shown = paths
+            .iter()
+            .map(|p| run.tracker.safe(p))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let reason = run.tracker.safe(&report.summary);
+        let question = format!("Ampliar o escopo declarado para incluir {shown}? Motivo: {reason}");
+        let spent = run.spent();
+        let analysis = run.task.analysis.get_or_insert_with(|| json!({}));
+        archive_user_answer(analysis);
+        analysis["user_question"] = question.into();
+        analysis["user_options"] = json!(["Ampliar o escopo", "Manter o escopo"]);
+        analysis["user_scope_paths"] = json!(paths);
+        analysis["user_scope_questions"] = (asked + 1).into();
+        analysis[SPENT_BEFORE_ANSWER] = spent.into();
+        run.task.iteration -= 1;
+        self.checkpoint(run)?;
+        self.move_to(run, TaskState::WaitingForUser, "scope_needed", Some(role))?;
+        Ok(Step::Finished)
+    }
+
     fn needs_decision(&mut self, run: &mut Run, report: &Report) -> Result<Step> {
         let question = if report.question.trim().is_empty() {
             &report.summary
@@ -1278,6 +1372,9 @@ impl Flow<'_> {
         }
         // Perguntar não gasta uma volta do ciclo.
         run.task.iteration -= 1;
+        if let Some(analysis) = run.task.analysis.as_mut() {
+            archive_user_answer(analysis);
+        }
         self.annotate(
             run,
             json!({
@@ -1763,6 +1860,47 @@ impl Flow<'_> {
         }
         self.repo.save(&mut run.task)
     }
+}
+
+fn strings(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+fn archive_user_answer(analysis: &mut Value) {
+    if analysis["user_message"].is_string() {
+        let pair =
+            json!({"question": analysis["user_question"], "answer": analysis["user_message"]});
+        if !analysis["user_history"].is_array() {
+            analysis["user_history"] = json!([]);
+        }
+        analysis["user_history"].as_array_mut().unwrap().push(pair);
+    }
+    analysis["user_message"] = Value::Null;
+}
+
+fn apply_scope_answer(task: &mut TaskRecord) -> Result<()> {
+    let paths = checkpoint::pending_scope(task);
+    let analysis = task.analysis.as_mut().unwrap();
+    let answer = analysis["user_message"].as_str().ok_or_else(|| {
+        Error::Usage("a tarefa espera uma resposta do usuário sobre o escopo".into())
+    })?;
+    if answer.trim().eq_ignore_ascii_case("Ampliar o escopo") {
+        let mut combined = task.constraints.scope.clone();
+        combined.extend(paths);
+        task.constraints.scope = crate::scope::declare(&combined).map_err(Error::Usage)?;
+    } else {
+        let mut refused = strings(&analysis["user_scope_refused"])
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        refused.extend(paths);
+        analysis["user_scope_refused"] = json!(refused);
+    }
+    analysis["user_scope_paths"] = Value::Null;
+    Ok(())
 }
 
 fn record_test_progress(

@@ -1510,6 +1510,12 @@ fn create_validates_fields_before_touching_database() {
         let (status, error) = post(&payload.to_string());
         assert_eq!(status, 422, "{field}: {error}");
         assert_eq!(error["details"][0]["loc"][0], field);
+        if field == "scope"
+            && let Some(path) = payload[field].get(0).and_then(Value::as_str)
+        {
+            let message = error["details"][0]["msg"].as_str().unwrap();
+            assert!(message.contains(&format!("{path:?}")), "{message}");
+        }
     }
     for body in [
         json!({"objective": "ç".repeat(100_000), "profile":"balanced", "scope":["src"], "dry_run":false}).to_string(),
@@ -1521,6 +1527,64 @@ fn create_validates_fields_before_touching_database() {
         assert_eq!(post_json(addr, "/v1/tasks/missing/cancel", &auth, &body).0, 413);
     }
     assert!(!database_path(dir.path()).exists());
+}
+
+#[test]
+fn http_task_responses_hide_sensitive_scope_values() {
+    use common::{Server, TestProject, text};
+    use serde_json::json;
+
+    let dir = TestProject(project());
+    let ai = Server::holding(vec![text("plano")], 0);
+    let mut engine = start_with_ai(dir.path(), &ai);
+    let credential = wait_credential(&mut engine, &token_file(dir.path()));
+    let addr = authority(&credential);
+    let auth = workspace_auth(&credential);
+    let post = |objective: &str, scope: &str| {
+        post_json(
+            addr,
+            "/v1/tasks",
+            &auth,
+            &json!({"objective": objective, "scope": [scope]}).to_string(),
+        )
+    };
+    assert_eq!(post("Ocupe o executor", "src").0, 202);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ai.is_holding() {
+        assert!(
+            Instant::now() < deadline,
+            "a primeira tarefa não chegou ao planejador"
+        );
+        sleep(Duration::from_millis(25));
+    }
+    let marker = format!("fixture-{}", std::process::id());
+    let (code, created) = post("Confira a documentação", &format!("docs/api_key={marker}"));
+    assert_eq!(code, 202, "{created}");
+    assert_eq!(created["status"], "QUEUED");
+    let id = created["id"].as_str().unwrap();
+    let (code, listed) = exchange(addr, "GET /v1/tasks", addr, &auth);
+    assert_eq!(code, 200, "{listed}");
+    let row = listed["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap();
+    let (code, details) = exchange(addr, &format!("GET /v1/tasks/{id}"), addr, &auth);
+    assert_eq!(code, 200, "{details}");
+    let (code, cancelled) = post_json(addr, &format!("/v1/tasks/{id}/cancel"), &auth, "{}");
+    assert_eq!(code, 200, "{cancelled}");
+    assert_eq!(cancelled["status"], "CANCELLED");
+    for response in [&created, &listed, &details, &cancelled] {
+        assert!(!response.to_string().contains(&marker));
+    }
+    let expected = json!(["docs/api_key=***"]);
+    assert_eq!(created["constraints"]["scope"], expected);
+    assert_eq!(row["constraints"]["scope"], expected);
+    assert_eq!(details["scope"], expected);
+    assert_eq!(cancelled["constraints"]["scope"], expected);
+    drop(engine);
+    ai.release();
 }
 
 #[test]

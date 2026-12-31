@@ -93,6 +93,27 @@ pub fn outside<'a>(
         .collect()
 }
 
+pub(crate) fn missing(requested: &[String], scope: &[String]) -> Vec<String> {
+    let valid: Vec<_> = requested
+        .iter()
+        .filter_map(|path| declare(std::slice::from_ref(path)).ok())
+        .flatten()
+        .collect();
+    let mut seen = BTreeSet::new();
+    outside(&valid, scope)
+        .into_iter()
+        .filter(|path| seen.insert(comparison_key(path)))
+        .collect()
+}
+
+pub(crate) fn comparison_key(path: &str) -> String {
+    if cfg!(windows) {
+        path.to_lowercase()
+    } else {
+        path.to_owned()
+    }
+}
+
 pub fn effective(task: &TaskRecord) -> (Vec<String>, &'static str) {
     let declared = normalize(&task.constraints.scope);
     if !declared.is_empty() {

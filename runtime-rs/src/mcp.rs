@@ -38,7 +38,7 @@ const INSTRUCTIONS: &str = "Orquestrador de tarefas de código: planeja, desenvo
 valida com um modelo de outro provedor e corrige. Os arquivos são alterados nesta máquina. \
 Chame orchestrator_run e acompanhe com orchestrator_status usando wait_seconds: 50. \
 Em cada nova chamada devolva o cursor recebido; não faça consultas em sequência sem espera. \
-Leia orchestrator_result no fim. A tarefa entra na fila se o projeto estiver ocupado. \
+Leia orchestrator_result no fim. Em WAITING_FOR_USER, mostre a pergunta, as opções e os caminhos ao usuário. A decisão é dele: nunca responda por ele. Envie apenas a resposta recebida via orchestrator_message. A tarefa entra na fila se o projeto estiver ocupado. \
 Quando o sistema permite separar o processo, a tarefa continua após o fim da sessão. \
 Se o campo warning indicar que ela pode cair com a sessão e isso acontecer, use orchestrator_resume. Se ela \
 parar porque o ai-host não respondeu (`paused`), use orchestrator_resume quando ele voltar. \
@@ -483,7 +483,7 @@ fn tools() -> Value {
             "Acompanhe uma tarefa com wait_seconds: 50 e devolva o cursor da resposta anterior, \
              sem consultas em sequência. A espera termina com uma mudança de estado, etapa ou volta, \
              quando a tarefa para ou quando o prazo vence. Use details: true para incluir a cadeia \
-             e os últimos passos. Traz a pergunta quando a tarefa espera uma decisão e a posição na fila.",
+             e os últimos passos. Mostra a posição na fila ou a pergunta, opções e caminhos. A decisão é do usuário; o cliente não deve responder por ele.",
             false,
             task(json!({
                 "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 50, "default": 0},
@@ -511,7 +511,7 @@ fn tools() -> Value {
         ),
         tool(
             "orchestrator_message",
-            "Responde à pergunta de uma tarefa em WAITING_FOR_USER, e ela continua.",
+            "Encaminha a resposta dada pelo usuário a uma tarefa em WAITING_FOR_USER. Não responda por ele.",
             false,
             task(json!({"message": text("A decisão.")})),
             json!(["task_id", "message"])

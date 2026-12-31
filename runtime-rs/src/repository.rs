@@ -1384,6 +1384,9 @@ impl Repository {
                      AND type = 'loop_progress' ORDER BY id DESC LIMIT 1) \
                  UNION ALL \
                  SELECT id FROM (SELECT id FROM task_events WHERE task_id = ?1 \
+                     AND type = 'scope_violation' ORDER BY id DESC LIMIT 1) \
+                 UNION ALL \
+                 SELECT id FROM (SELECT id FROM task_events WHERE task_id = ?1 \
                      AND type <> 'loop_progress' AND type NOT GLOB 'subtask_*' ORDER BY id DESC LIMIT 40) \
              ) ORDER BY sequence",
             [task_id],

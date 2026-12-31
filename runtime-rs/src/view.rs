@@ -181,6 +181,28 @@ pub fn add_scope(out: &mut Value, task: &crate::models::TaskRecord) {
     out["scope_origin"] = json!(origin);
 }
 
+pub fn add_question(out: &mut Value, task: &crate::models::TaskRecord) {
+    if task.status != TaskState::WaitingForUser {
+        return;
+    }
+    let Some(analysis) = &task.analysis else {
+        return;
+    };
+    let host = crate::ai_host::AiHost::from_env().ok();
+    let token = host.as_ref().map(crate::ai_host::AiHost::token);
+    for (field, key) in [
+        ("question", "user_question"),
+        ("options", "user_options"),
+        ("scope_paths", "user_scope_paths"),
+    ] {
+        if let Some(value) = analysis.get(key).filter(|value| !value.is_null()) {
+            let mut shown = value.clone();
+            redact::multiline_value(&mut shown, token);
+            out[field] = shown;
+        }
+    }
+}
+
 /// Resposta da inscrição, com a posição observada na própria transação.
 pub fn queued_status(task: &crate::models::TaskRecord, place: &QueuePlace) -> Value {
     let mut out = json!({
@@ -341,7 +363,13 @@ fn status_inner(repo: &Repository, project: &Path, id: &str, details: bool) -> R
         });
     let paused = checkpoint::paused(&task).filter(|_| interrupted);
     let (step, suite_step) = steps(&task, &events, interrupted);
-    let analysis = task.analysis.as_ref().cloned().unwrap_or_default();
+    let warnings = events
+        .iter()
+        .rfind(|e| e.kind == "scope_violation")
+        .filter(|event| event.data["total"].as_u64().unwrap_or(0) > 0)
+        .and_then(|event| event.data["summary"].as_str())
+        .into_iter()
+        .collect::<Vec<_>>();
 
     let message = match (terminal, waiting) {
         _ if interrupted && !checkpoint::can_recover(project, id, task.iteration) => {
@@ -353,7 +381,7 @@ fn status_inner(repo: &Repository, project: &Path, id: &str, details: bool) -> R
                 .to_owned()
         }),
         (true, _) => "Terminou. Leia o resultado com orchestrator_result.".to_owned(),
-        (_, true) => "Espera uma decisão. Responda com orchestrator_message.".to_owned(),
+        (_, true) => "A decisão é do usuário. Mostre a pergunta e as opções; não responda por ele. Envie a resposta do usuário com orchestrator_message.".to_owned(),
         _ => match signal_age {
             Some(age) if age > 120 => format!(
                 "Sem sinal de vida há {age} s; o normal são 30 s. O processo pode ter caído."
@@ -378,10 +406,8 @@ fn status_inner(repo: &Repository, project: &Path, id: &str, details: bool) -> R
             "current_step": if suite_step.is_null() { step } else { suite_step },
             "queue_position": null,
         });
-        if waiting {
-            out["question"] = analysis["user_question"].clone();
-            out["options"] = analysis["user_options"].clone();
-        }
+        add_question(&mut out, &task);
+        out["warnings"] = json!(warnings);
         add_scope(&mut out, &task);
         return Ok(out);
     }
@@ -420,10 +446,8 @@ fn status_inner(repo: &Repository, project: &Path, id: &str, details: bool) -> R
         out["paused"] = true.into();
         out["error"] = "ai_host_unavailable".into();
     }
-    if waiting {
-        out["question"] = analysis["user_question"].clone();
-        out["options"] = analysis["user_options"].clone();
-    }
+    add_question(&mut out, &task);
+    out["warnings"] = json!(warnings);
     add_scope(&mut out, &task);
     Ok(out)
 }
@@ -465,6 +489,15 @@ pub fn events(repo: &Repository, id: &str, since: i64, limit: usize) -> Result<V
         "next_sequence": page.last().map_or(since, |e| e.sequence),
         "events": page.iter().filter(|e| is_progress(e)).map(compact).collect::<Vec<_>>(),
     }))
+}
+
+/// Saída de `run --json`, incluindo a tarefa e a pergunta pendente.
+pub fn run_result(summary: &crate::flow::Summary, host: &crate::ai_host::AiHost) -> Result<Value> {
+    let mut out = serde_json::to_value(summary)?;
+    out["task"] = serde_json::to_value(&summary.task)?;
+    add_question(&mut out, &summary.task);
+    redact::multiline_value(&mut out, Some(host.token()));
+    Ok(out)
 }
 
 pub fn result(repo: &Repository, id: &str) -> Result<Value> {
@@ -532,6 +565,10 @@ pub fn result(repo: &Repository, id: &str) -> Result<Value> {
         out["paused"] = true.into();
         out["message"] = message.into();
         out["error"] = "ai_host_unavailable".into();
+    }
+    add_question(&mut out, &task);
+    if task.status == TaskState::WaitingForUser {
+        out["message"] = "A decisão é do usuário. Mostre a pergunta e as opções; não responda por ele. Envie a resposta do usuário com orchestrator_message.".into();
     }
     add_scope(&mut out, &task);
     Ok(out)

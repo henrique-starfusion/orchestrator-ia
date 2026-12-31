@@ -33,6 +33,8 @@ Após `orchestrator_run`, chame `orchestrator_status` com `task_id` e `wait_seco
 
 `wait_seconds` aceita inteiros de 0 a 50 (padrão 0). A espera termina quando muda o estado, o estágio ou a volta, quando a tarefa para ou pede uma resposta, ou quando o prazo acaba. Sinais de vida e passos comuns não encerram a espera. Com espera ou cursor, a resposta é curta; use `details: true` para incluir a cadeia e os últimos passos. Sem esses parâmetros, a resposta mantém o formato anterior.
 
+Em `WAITING_FOR_USER`, mostre a pergunta e as opções recebidas de `orchestrator_status` ou `orchestrator_result`. Para decisões de escopo, mostre também `scope_paths`. A decisão é do usuário: não escolha nem envie uma opção por ele. Encaminhe somente a resposta que ele der usando `orchestrator_message`.
+
 Se `orchestrator_run` informar em `warning` que a tarefa pode cair com a sessão, use `orchestrator_resume` caso isso aconteça.
 
 ## Cursor
