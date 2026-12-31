@@ -8,6 +8,7 @@ use std::{fs, path::Path};
 
 pub struct NewTask {
     pub prompt: String,
+    pub scope: Vec<String>,
     pub planner: Option<String>,
     pub executor: Option<String>,
     pub validator: Option<String>,
@@ -21,8 +22,16 @@ impl NewTask {
         if prompt.trim().is_empty() {
             return Err(Error::Usage("o pedido está vazio".into()));
         }
+        let scope = crate::scope::declare(&self.scope).map_err(|error| {
+            let host = crate::ai_host::AiHost::from_env().ok();
+            Error::Usage(crate::redact::hide(
+                &error,
+                host.as_ref().map(crate::ai_host::AiHost::token),
+            ))
+        })?;
         let mut task = TaskRecord::new(&prompt, &project.to_string_lossy());
         let limits = &mut task.constraints;
+        limits.scope = scope;
         limits.maximum_iterations = self
             .maximum_iterations
             .unwrap_or(policies.maximum_iterations);

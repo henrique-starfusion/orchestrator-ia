@@ -106,6 +106,7 @@ resultados nem escreve em `.wolf`.
 ```sh
 cargo build --release
 orchestrator-runtime-rs run --prompt "..."            # o fluxo inteiro
+orchestrator-runtime-rs run --background --scope src/auth --scope docs --prompt "Documente a autenticação em docs"
 orchestrator-runtime-rs run --background --prompt "..." # volta logo; a tarefa segue sozinha
 orchestrator-runtime-rs task resume <id> --message "..."   # responde a uma pergunta e continua
 orchestrator-runtime-rs task cancel <id>
@@ -115,6 +116,20 @@ orchestrator-runtime-rs task watch <id>               # acompanha ao vivo até t
 orchestrator-runtime-rs health                        # projeto e ai-host, sem usar um modelo
 orchestrator-runtime-rs mcp                           # servidor MCP por stdio
 ```
+
+Repita `--scope` para declarar os caminhos que a tarefa pode alterar. O runtime
+normaliza barras, remove duplicatas e ordena os caminhos. Recusa valores vazios,
+absolutos, com letra de unidade ou com segmentos `..` antes de criar a tarefa.
+Caminhos ainda inexistentes são aceitos. A fila continua com uma tarefa por projeto.
+
+`task status`, `task result` e as consultas equivalentes no MCP mostram `scope` e
+`scope_origin`: `declared` prevalece sobre `inferred`, e a ausência de ambos é
+`unknown`. Uma tarefa na fila sem declaração aparece como `unknown` até ser
+analisada. Use `--text` nas consultas da CLI para ler o escopo em texto. Apenas o
+escopo declarado orienta os agentes e gera avisos. O runtime detecta, mas não impede,
+alterações fora dele: registra `scope_violation` e inclui os arquivos no resultado e
+no pedido ao validador, que julga o desvio sem reprovação automática. A retomada
+preserva o escopo e os avisos.
 
 O acesso ao ai-host vem de `~/.orchestrator-ia/ai-host.env`, com uma linha
 `NOME=valor` para cada item abaixo, ou de variáveis de ambiente, que valem mais que o arquivo.
@@ -139,7 +154,7 @@ claude mcp add orchestrator-ia-rs -- <caminho>/orchestrator-runtime-rs mcp --pro
 
 | Ferramenta | O que faz |
 |---|---|
-| `orchestrator_run` | Inicia uma tarefa e volta com o `task_id` |
+| `orchestrator_run` | Inicia uma tarefa e volta com o `task_id`; aceita `scope`, uma lista de caminhos relativos |
 | `orchestrator_status`, `orchestrator_events` | Andamento, sinal de vida e pergunta pendente |
 | `orchestrator_result` | Relato, arquivos alterados, testes e veredito |
 | `orchestrator_message` | Responde à pergunta de uma tarefa |
@@ -472,7 +487,7 @@ Use `orchestrator-runtime-rs server --workspace <projeto> --port 0` para deixar 
 
 - `GET /v1/engine` informa o handshake e os totais de atividade sem autenticação. Ao contrário do Python, `running_by_workspace` só aparece com credencial: o token de projeto mostra apenas o próprio projeto e o token de controle mostra todos. Credencial inválida retorna 403.
 - `GET /v1/workspaces`, `GET /v1/tasks`, `GET /v1/tasks/{id}` e `GET /v1/events?since_sequence=<posição>` exigem `Authorization: Bearer <credencial>` e `X-Orchestrator-Workspace`. Consultas não avançam a fila.
-- `POST /v1/tasks` exige as mesmas credenciais das consultas de tarefas. Responde 202 com a tarefa registrada, que roda em processo próprio ou entra na fila FIFO do projeto. O JSON aceita `objective` (1 a 100.000 caracteres, não apenas espaços), `planner`, `executor`, `validator`, `maximum_iterations` (mínimo 1) e `maximum_duration_seconds` (mínimo 60). `profile`, `scope` e `dry_run` só aceitam os padrões `"balanced"`, `[]` e `false`.
+- `POST /v1/tasks` exige as mesmas credenciais das consultas de tarefas. Responde 202 com a tarefa registrada, que roda em processo próprio ou entra na fila FIFO do projeto. O JSON aceita `objective` (1 a 100.000 caracteres, não apenas espaços), `planner`, `executor`, `validator`, `maximum_iterations` (mínimo 1) e `maximum_duration_seconds` (mínimo 60). `scope` aceita uma lista de caminhos relativos ao projeto, por exemplo `["src/auth", "docs"]`. `profile` e `dry_run` só aceitam os padrões `"balanced"` e `false`.
 - JSON malformado retorna 400 e campo inválido retorna 422. O Rust não converte strings em números nem trata zero como pedido do valor padrão. Sem configuração do ai-host, a criação retorna 503 sem gravar tarefa. Se o início falhar após o registro, retorna 500 `task_start_failed` com `task_id`: consulte esse ID antes de tentar novamente, pois o POST não deduplica pedidos e a fila pode recuperar a tarefa.
 - `POST /v1/tasks/{id}/cancel` exige a credencial do projeto e responde 200 com a tarefa. `reason` precisa ser texto; outro tipo retorna 422. Ausente, `null` ou vazio usa o motivo padrão. Um ID inexistente ou de outro projeto retorna 404. Se a tarefa já terminou, mantém o estado e registra o pedido de cancelamento.
 - `POST /v1/workspaces` registra um projeto por caminho absoluto no campo JSON `path`. `POST /v1/shutdown` pede encerramento e retorna 409 enquanto houver trabalho ativo. Ambos exigem `X-Orchestrator-Control-Token`. `pending` inclui operações de escrita de tarefas em andamento e tarefas enfileiradas aguardando o executor do projeto ou uma vaga no teto global. Durante a admissão, uma tarefa pode ser contada tanto em `pending` quanto em `running_global`.

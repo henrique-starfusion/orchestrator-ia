@@ -28,6 +28,8 @@ pub struct Checkpoint {
     /// Estado do git antes da primeira alteração; base do diff do validador.
     pub start: Option<Baseline>,
     pub changed: BTreeSet<String>,
+    #[serde(default)]
+    pub outside_scope: BTreeSet<String>,
     pub baseline_tests: Vec<TestRun>,
     pub tests: Vec<TestRun>,
     pub verdict: Option<Verdict>,

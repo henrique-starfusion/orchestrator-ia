@@ -35,6 +35,9 @@ enum Command {
     Run {
         #[arg(long, allow_hyphen_values = true)]
         prompt: String,
+        /// Caminho relativo que a tarefa pode alterar; pode ser repetido.
+        #[arg(long)]
+        scope: Vec<String>,
         #[command(flatten)]
         options: RunOptions,
         /// Voltas do ciclo. O padrão vem de policies.json.
@@ -167,11 +170,15 @@ enum TaskCommand {
         #[arg(long)]
         text: bool,
     },
-    /// O que a tarefa entregou, em JSON.
+    /// O que a tarefa entregou (JSON por padrão).
     Result {
         task_id: String,
         #[arg(long)]
         project: Option<String>,
+        #[arg(long, conflicts_with = "text")]
+        json: bool,
+        #[arg(long)]
+        text: bool,
     },
     /// Acompanha ao vivo até a tarefa terminar ou parar. Ctrl+C encerra só o acompanhamento.
     Watch {
@@ -338,7 +345,7 @@ fn execute(
             background::advance(&project, "");
             if let Registration::Queued(place) = registered? {
                 if options.json {
-                    print_json(&view::queued_status(&task.id, &place))?;
+                    print_json(&view::queued_status(&task, &place))?;
                 } else {
                     writeln!(
                         io::stdout(),
@@ -550,10 +557,26 @@ fn on_interrupt(act: impl Fn() + Send + 'static) -> Result<()> {
     .map_err(|e| Error::Usage(format!("não foi possível tratar Ctrl+C: {e}")))
 }
 
+fn print_scope(out: &mut impl Write, value: &serde_json::Value) -> io::Result<()> {
+    let paths = value["scope"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let paths = if paths.is_empty() { "—" } else { &paths };
+    let origin = value["scope_origin"].as_str().unwrap_or("unknown");
+    writeln!(out, "escopo: {paths} ({origin})")
+}
+
 fn print_summary(summary: &Summary) -> Result<()> {
     let task = &summary.task;
     let mut out = io::stdout().lock();
     writeln!(out, "{} {}", task.id, task.status)?;
+    let mut scope = serde_json::json!({});
+    view::add_scope(&mut scope, task);
+    print_scope(&mut out, &scope)?;
     if !summary.report.is_empty() {
         writeln!(out, "\n{}\n", summary.report)?;
     }
@@ -604,6 +627,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Run {
             prompt,
+            scope,
             options,
             max_iterations,
             timeout,
@@ -618,6 +642,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             |_, project, options| {
                 let request = NewTask {
                     prompt,
+                    scope,
                     planner: options.planner.clone(),
                     executor: options.executor.clone(),
                     validator: options.validator.clone(),
@@ -795,6 +820,7 @@ fn query(command: TaskCommand) -> Result<ExitCode> {
                 task_id,
                 status["status"].as_str().unwrap_or_default()
             )?;
+            print_scope(&mut out, &status)?;
             let mut stages = Vec::<(&str, i64, Vec<&str>)>::new();
             for row in status["chain"].as_array().into_iter().flatten() {
                 let stage = row["stage"].as_str().unwrap_or_default();
@@ -819,9 +845,39 @@ fn query(command: TaskCommand) -> Result<ExitCode> {
             }
             Ok(())
         }
-        TaskCommand::Result { task_id, project } => {
+        TaskCommand::Result {
+            task_id,
+            project,
+            json: _,
+            text,
+        } => {
             let repo = open(project.as_deref())?.ok_or_else(|| missing(&task_id))?;
-            print_json(&view::result(&repo, &task_id)?)
+            let result = view::result(&repo, &task_id)?;
+            if !text {
+                return print_json(&result).map(|()| ExitCode::SUCCESS);
+            }
+            let mut out = io::stdout().lock();
+            writeln!(
+                out,
+                "{} — {}",
+                task_id,
+                result["status"].as_str().unwrap_or_default()
+            )?;
+            print_scope(&mut out, &result)?;
+            for field in ["report", "message", "error"] {
+                if let Some(value) = result[field].as_str().filter(|s| !s.is_empty()) {
+                    writeln!(out, "{value}")?;
+                }
+            }
+            for warning in result["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+            {
+                writeln!(out, "aviso: {warning}")?;
+            }
+            Ok(())
         }
         TaskCommand::Logs { task_id, project } => {
             let repo = open(project.as_deref())?.ok_or_else(|| missing(&task_id))?;

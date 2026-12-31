@@ -101,7 +101,15 @@ orchestrator task artifacts <id>
 `orchestrator resume <id>` e `orchestrator cancel <id>` são atalhos para
 `orchestrator task resume <id>` e `orchestrator task cancel <id>`.
 
-Opções de `run`: `--project`, `--max-iterations`, `--timeout`, `--planner`, `--executor`, `--validator`, `--json`, `--background` e `--no-queue`. A CLI aceita `--profile balanced` e `--verbose` por compatibilidade; outros perfis e opções como `--dry-run`, `--scope`, `--loop` e `--fake-agents` são recusados.
+Opções de `run`: `--project`, `--max-iterations`, `--timeout`, `--planner`, `--executor`, `--validator`, `--json`, `--background`, `--no-queue` e `--scope <caminho>` (repetível). A CLI aceita `--profile balanced` e `--verbose` por compatibilidade; outros perfis e opções como `--dry-run`, `--loop` e `--fake-agents` são recusados.
+
+```bash
+orchestrator run --background --scope src/auth --scope docs --prompt "Documente a autenticação em docs"
+```
+
+Cada caminho deve ser relativo à raiz do projeto. Caminhos absolutos, letras de unidade, segmentos `..` e valores vazios são recusados antes de criar a tarefa. O caminho não precisa existir. A fila continua executando uma tarefa por projeto, mesmo com escopos disjuntos.
+
+`task status` e `task result` mostram `scope` e `scope_origin` em JSON (padrão) ou uma linha de escopo com `--text`. A origem é `declared`, `inferred` ou `unknown`. Só o escopo declarado orienta os agentes a não alterar arquivos de fora. Se ocorrer um desvio, o resultado e o pedido ao validador incluem um aviso, sem reprovação automática.
 
 Use `task status <id> --text` para ver a cadeia de estágios em texto, com uma
 linha por estágio e a tentativa atual. A saída padrão de `task status` é JSON;

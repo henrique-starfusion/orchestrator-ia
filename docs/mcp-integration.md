@@ -27,6 +27,8 @@ orchestrator health
 
 ## Acompanhar tarefas pelo MCP
 
+Envie `scope: ["src/auth", "docs"]` em `orchestrator_run` para declarar os caminhos que a tarefa pode alterar. `orchestrator_status` e `orchestrator_result` mostram o escopo efetivo em `scope` e a origem em `scope_origin` (`declared`, `inferred` ou `unknown`). Só a declaração gera avisos de desvio; ela não altera a fila nem bloqueia alterações.
+
 Após `orchestrator_run`, chame `orchestrator_status` com `task_id` e `wait_seconds: 50`. Na chamada seguinte, envie também o `cursor` devolvido para não perder mudanças entre consultas. Não faça consultas em sequência sem espera.
 
 `wait_seconds` aceita inteiros de 0 a 50 (padrão 0). A espera termina quando muda o estado, o estágio ou a volta, quando a tarefa para ou pede uma resposta, ou quando o prazo acaba. Sinais de vida e passos comuns não encerram a espera. Com espera ou cursor, a resposta é curta; use `details: true` para incluir a cadeia e os últimos passos. Sem esses parâmetros, a resposta mantém o formato anterior.

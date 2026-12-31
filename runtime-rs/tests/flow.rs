@@ -3015,6 +3015,207 @@ fn the_last_failure_pauses_even_below_the_time_reserve() {
 }
 
 #[test]
+fn inferred_scope_is_not_a_restriction() {
+    let dir = project();
+    let path = dir.path();
+    fs::create_dir(path.join("src")).unwrap();
+    let request = task(path, "Atualize o arquivo src/readme.txt.");
+    let (summary, bodies) = start(
+        path,
+        request,
+        models(),
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    let summary = summary.unwrap();
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(
+        orchestrator_runtime::scope::effective(&summary.task),
+        (vec!["src/readme.txt".into()], "inferred")
+    );
+    for body in &bodies {
+        assert!(!prompt(body).contains("Escopo declarado"));
+        assert!(!prompt(body).contains("fora do escopo declarado"));
+    }
+    assert!(
+        !summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("fora do escopo declarado"))
+    );
+    let repo = Repository::open(&database_path(path)).unwrap();
+    assert!(
+        repo.list_events(&summary.task.id)
+            .unwrap()
+            .iter()
+            .all(|event| event.kind != "scope_violation")
+    );
+}
+
+#[test]
+fn prompts_preserve_request_code_diff_and_issue_locations() {
+    let dir = project();
+    let path = dir.path();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Teste"]);
+    git(&["config", "user.email", "teste@example.com"]);
+    git(&["config", "core.autocrlf", "false"]);
+    fs::create_dir(path.join("src")).unwrap();
+    fs::write(path.join("src/token.rs"), "fn update() {}\n").unwrap();
+    git(&["add", "--", "src/token.rs"]);
+    git(&["-c", "commit.gpgsign=false", "commit", "-qm", "inicial"]);
+
+    let request = "Atualize o código usando a expressão token = current_value() como exemplo.";
+    let issue = "src/token.rs:42: ajuste a chamada";
+    let (summary, bodies) = start(
+        path,
+        task(path, request),
+        models(),
+        vec![
+            text("plano"),
+            write(
+                "src/token.rs",
+                "fn update() {\n\tlet token = current_value();\n}\n",
+            ),
+            done(),
+            verdict(false, &[issue]),
+            write(
+                "src/token.rs",
+                "fn update() {\n\tlet token = revised_value();\n}\n",
+            ),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    assert_eq!(summary.unwrap().task.status, TaskState::Completed);
+    for index in [0, 1, 3, 4, 6] {
+        let seen = prompt(&bodies[index]);
+        assert!(seen.contains(request), "{seen}");
+    }
+    let validation = prompt(&bodies[3]);
+    assert!(
+        validation.contains("+\tlet token = current_value();"),
+        "{validation}"
+    );
+    let correction = prompt(&bodies[4]);
+    assert!(correction.contains(issue), "{correction}");
+}
+
+#[test]
+fn correction_reports_new_scope_violations_and_hides_sensitive_paths() {
+    let dir = project();
+    let path = dir.path();
+    fs::create_dir_all(path.join(".orchestrator/logs")).unwrap();
+    let mut request = task(path, "Implemente o valor");
+    request.constraints.scope = vec!["valor.txt".into()];
+    let (summary, bodies) = start(
+        path,
+        request,
+        models(),
+        vec![
+            text("plano"),
+            write("valor.txt", "1"),
+            done(),
+            verdict(false, &["O valor precisa de correção"]),
+            calls(&[
+                ("write_file", json!({"path": "segredo.txt", "content": "2"})),
+                (
+                    "write_file",
+                    json!({"path": ".orchestrator/logs/trace.txt", "content": "log"}),
+                ),
+            ]),
+            report("done", "corrigi", json!({})),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    let summary = summary.unwrap();
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert!(path.join(".orchestrator/logs/trace.txt").is_file());
+    assert!(!prompt(&bodies[3]).contains("fora do escopo declarado"));
+    let correction = prompt(&bodies[4]);
+    assert!(correction.contains("Escopo declarado") && correction.contains("valor.txt"));
+    assert!(correction.contains("Não altere nada fora dele"));
+    let validator = prompt(&bodies[6]);
+    assert!(validator.contains("fora do escopo declarado") && validator.contains("***.txt"));
+    assert!(!validator.contains("segredo.txt") && !validator.contains("trace.txt"));
+    let warnings = summary
+        .warnings
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(warnings.contains("***.txt"));
+    assert!(!warnings.contains("segredo.txt") && !warnings.contains("trace.txt"));
+    let repo = Repository::open(&database_path(path)).unwrap();
+    let events = repo.list_events(&summary.task.id).unwrap();
+    let violations: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "scope_violation")
+        .collect();
+    assert_eq!(violations.len(), 1);
+    assert_eq!(violations[0].data["files"], json!(["***.txt"]));
+}
+
+#[test]
+fn declared_scope_warns_without_blocking_and_survives_resume() {
+    let dir = project();
+    let path = dir.path();
+    let mut request = task(path, "Implemente o valor em valor.txt");
+    request.constraints.scope = vec!["src/auth".into()];
+    let mut replies = vec![text("plano"), write("valor.txt", "1"), done()];
+    replies.extend(outage(4));
+    let (stopped, bodies) = start(path, request, models(), replies, &mut |_| {});
+    let stopped = stopped.unwrap();
+    assert_eq!(stopped.task.status, TaskState::Validating);
+    for index in [0, 1, 3] {
+        let seen = prompt(&bodies[index]);
+        assert!(
+            seen.contains("Escopo declarado") && seen.contains("src/auth"),
+            "{seen}"
+        );
+    }
+    let (summary, bodies) = resume(path, &stopped.task.id, vec![verdict(true, &[])]);
+    assert_eq!(summary.task.status, TaskState::Completed);
+    assert_eq!(summary.task.constraints.scope, ["src/auth"]);
+    let seen = prompt(&bodies[0]);
+    assert!(
+        seen.contains("fora do escopo declarado") && seen.contains("- valor.txt"),
+        "{seen}"
+    );
+    assert!(seen.contains("não reprova por si só"));
+    let warnings: Vec<_> = summary
+        .warnings
+        .iter()
+        .filter(|warn| warn.contains("fora do escopo declarado"))
+        .collect();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("valor.txt"));
+    let repo = Repository::open(&database_path(path)).unwrap();
+    let events = repo.list_events(&summary.task.id).unwrap();
+    let violations: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "scope_violation")
+        .collect();
+    assert_eq!(violations.len(), 1);
+    assert_eq!(violations[0].data["files"], json!(["valor.txt"]));
+}
+
+#[test]
 fn a_paused_validator_resumes_without_the_executor() {
     let dir = project();
     let path = dir.path();

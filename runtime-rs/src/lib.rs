@@ -30,6 +30,7 @@ mod prompts;
 pub mod redact;
 pub mod repository;
 pub mod request;
+pub mod scope;
 pub mod server;
 pub mod state;
 pub mod testing;

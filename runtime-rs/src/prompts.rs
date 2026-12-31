@@ -125,11 +125,30 @@ fn tail(text: &str, max: usize) -> &str {
     &text[text.ceil_char_boundary(text.len().saturating_sub(max))..]
 }
 
+fn path_bullets<'a>(paths: impl IntoIterator<Item = &'a String>, host_token: &str) -> String {
+    bullets(
+        paths
+            .into_iter()
+            .map(|path| crate::redact::hide(path, Some(host_token))),
+    )
+}
+
+fn declared_scope(text: &mut String, task: &TaskRecord, host_token: &str) {
+    let paths = &task.constraints.scope;
+    if !paths.is_empty() {
+        text.push_str(&format!(
+            "Escopo declarado ({} caminhos):\n{}Não altere nada fora dele. Se o pedido exigir uma alteração fora do escopo, explique o motivo no resumo.\n\n",
+            paths.len(), path_bullets(paths, host_token)
+        ));
+    }
+}
+
 pub fn planner(
     task: &TaskRecord,
     analysis: &Analysis,
     tests: &[Suite],
     memories: &[String],
+    host_token: &str,
 ) -> String {
     let mut text = format!(
         "Pedido:\n{}\n\nCritérios de aceite:\n{}\n{}\n",
@@ -138,6 +157,7 @@ pub fn planner(
         suites(tests),
     );
     extras(&mut text, task, analysis, memories);
+    declared_scope(&mut text, task, host_token);
     text.push_str(
         "Leia o código envolvido e escreva o plano para quem vai desenvolver: passos em ordem, \
          arquivos e pontos a alterar, testes a criar ou ajustar e riscos. Não invente requisitos.",
@@ -192,6 +212,7 @@ pub fn executor(
     available: &[Suite],
     memories: &[String],
     e: &Execution<'_>,
+    host_token: &str,
 ) -> String {
     let mut text = format!(
         "Pedido:\n{}\n\nCritérios de aceite:\n{}\n",
@@ -204,10 +225,11 @@ pub fn executor(
         ));
     }
     extras(&mut text, task, analysis, memories);
+    declared_scope(&mut text, task, host_token);
     if !e.changed.is_empty() {
         text.push_str(&format!(
             "Esta tarefa já alterou os arquivos abaixo. Continue deles, sem recomeçar:\n{}\n",
-            bullets(e.changed.iter().take(MAX_FILES))
+            path_bullets(e.changed.iter().take(MAX_FILES), host_token)
         ));
     }
     if let Some(path) = e.changed_list {
@@ -296,6 +318,8 @@ pub fn executor(
 
 pub struct Evidence<'a> {
     pub report: &'a str,
+    pub outside: &'a [String],
+    pub outside_total: usize,
     pub changed: &'a BTreeSet<String>,
     pub diff: &'a str,
     pub tests: &'a [TestRun],
@@ -335,7 +359,7 @@ fn failure_context(text: &mut String, run: &TestRun) {
     }
 }
 
-pub fn validator(task: &TaskRecord, e: &Evidence<'_>) -> String {
+pub fn validator(task: &TaskRecord, e: &Evidence<'_>, host_token: &str) -> String {
     let tests = e.tests.iter().map(|t| {
         let kind = t.failure_kind.map(|k| format!(", {k}")).unwrap_or_default();
         let code = t
@@ -359,6 +383,13 @@ pub fn validator(task: &TaskRecord, e: &Evidence<'_>) -> String {
             suite_output(&mut text, run);
         }
     }
+    declared_scope(&mut text, task, host_token);
+    if e.outside_total != 0 {
+        text.push_str(&format!(
+            "Aviso: arquivos alterados fora do escopo declarado ({} no total):\n{}O desvio não reprova por si só. Julgue se o pedido exigia a alteração e se o executor explicou o motivo.\n\n",
+            e.outside_total, bullets(e.outside)
+        ));
+    }
     let unfinished = e.baseline_tests.iter().filter(|t| t.status == "timeout");
     for suite in unfinished {
         text.push_str(&format!(
@@ -370,7 +401,7 @@ pub fn validator(task: &TaskRecord, e: &Evidence<'_>) -> String {
     text.push_str(&format!(
         "Arquivos alterados pela tarefa ({}):\n{}\n",
         e.changed.len(),
-        bullets(e.changed.iter().take(MAX_FILES))
+        path_bullets(e.changed.iter().take(MAX_FILES), host_token)
     ));
     text.push_str(&format!(
         "Diff dos arquivos versionados. Arquivo novo não aparece aqui; leia-o:\n{}\n\n",

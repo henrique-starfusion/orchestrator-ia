@@ -557,7 +557,8 @@ fn mcp_status_offers_opt_in_compact_responses_with_a_cursor() {
     assert_eq!(properties["wait_seconds"]["default"], 0);
     assert_eq!(properties["cursor"]["type"], "string");
     assert_eq!(properties["details"]["type"], "boolean");
-    let objective = "Grave o valor em valor.txt para testar o acompanhamento MCP";
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    let objective = "Grave o valor em src/valor.txt para testar o acompanhamento MCP";
     let started = client.ok("orchestrator_run", json!({"objective": objective}));
     let message = started["message"].as_str().unwrap();
     assert!(message.contains("wait_seconds: 50") && message.contains("cursor"));
@@ -565,6 +566,8 @@ fn mcp_status_offers_opt_in_compact_responses_with_a_cursor() {
     wait_for("o planejador recebeu a tarefa", || host.is_holding());
 
     let legacy = client.ok("orchestrator_status", json!({"task_id": id}));
+    assert_eq!(legacy["scope"], json!(["src/valor.txt"]));
+    assert_eq!(legacy["scope_origin"], "inferred");
     assert!(legacy["chain"].is_array(), "{legacy}");
     assert!(legacy["progress"].is_array(), "{legacy}");
     assert!(legacy.get("cursor").is_none(), "{legacy}");
@@ -572,6 +575,8 @@ fn mcp_status_offers_opt_in_compact_responses_with_a_cursor() {
         "orchestrator_status",
         json!({"task_id": id, "wait_seconds": 0}),
     );
+    assert_eq!(compact["scope"], legacy["scope"]);
+    assert_eq!(compact["scope_origin"], legacy["scope_origin"]);
     assert!(compact.get("chain").is_none(), "{compact}");
     assert!(compact.get("progress").is_none(), "{compact}");
     let cursor = compact["cursor"].as_str().expect("cursor ausente");
@@ -597,6 +602,9 @@ fn mcp_status_offers_opt_in_compact_responses_with_a_cursor() {
     );
     assert_eq!(terminal["status"], "COMPLETED");
     assert_ne!(terminal["cursor"], cursor);
+    let result = client.ok("orchestrator_result", json!({"task_id": id}));
+    assert_eq!(result["scope"], legacy["scope"]);
+    assert_eq!(result["scope_origin"], "inferred");
     let requests = host.finish();
     assert!(requests[0]["input"].to_string().contains(objective));
 }
@@ -886,6 +894,104 @@ fn executor_advances_queue_while_engine_has_no_ai_host() {
 }
 
 #[test]
+fn repeated_scope_reaches_database_through_node_and_rust() {
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+
+    for through_node in [false, true] {
+        let dir = project();
+        let path = dir.path();
+        let host = Server::start(replies());
+        let configured = command(path, &host.url);
+        let mut launcher = if through_node {
+            let mut node = Command::new("node");
+            node.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/orchestrator.js"))
+                .current_dir(path)
+                .env("ORCHESTRATOR_RUNTIME_BIN", configured.get_program());
+            for (key, value) in configured.get_envs() {
+                if let Some(value) = value {
+                    node.env(key, value);
+                } else {
+                    node.env_remove(key);
+                }
+            }
+            node
+        } else {
+            configured
+        };
+        let output = launcher
+            .args([
+                "run",
+                "--background",
+                "--json",
+                "--prompt",
+                "Grave o valor",
+                "--scope",
+                "./valor.txt",
+                "--scope=docs\\new",
+                "--scope",
+                "docs/new",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let started = json_of(&output);
+        let id = started["task_id"].as_str().unwrap();
+        let row = Repository::open(&database_path(path))
+            .unwrap()
+            .require(id)
+            .unwrap();
+        assert_eq!(row.constraints.scope, ["docs/new", "valor.txt"]);
+        assert_delivered(path, id);
+        for command_name in ["status", "result"] {
+            let shown = query(path, command_name, id);
+            assert_eq!(shown["scope"], json!(["docs/new", "valor.txt"]));
+            assert_eq!(shown["scope_origin"], "declared");
+            let output = command(path, &host.url)
+                .args(["task", command_name, id, "--text"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("docs/new, valor.txt (declared)")
+            );
+        }
+        host.finish();
+    }
+}
+
+#[test]
+fn cli_and_mcp_reject_invalid_scope_without_registering_a_task() {
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+
+    let dir = project();
+    let path = dir.path();
+    let host = Server::start(vec![]);
+    let mut client = Client::open(command(path, &host.url));
+    for invalid in ["", "/src", "C:src", "src/../docs"] {
+        let output = command(path, &host.url)
+            .args(["run", "--background", "--prompt", "Não criar"])
+            .arg(format!("--scope={invalid}"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let expected = format!("{invalid:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&expected),
+            "{output:?}"
+        );
+        let (error, failed) = client.call(
+            "orchestrator_run",
+            json!({"objective": "Não criar", "scope": [invalid]}),
+        );
+        assert!(failed && error.contains(&expected), "{error}");
+    }
+    if let Some(repo) = Repository::open_read_only(&database_path(path)).unwrap() {
+        assert!(repo.list_tasks(10).unwrap().is_empty());
+    }
+    assert!(host.finish().is_empty());
+}
+
+#[test]
 fn cli_and_mcp_queue_in_fifo_order_and_watch_follows_the_handoff() {
     let dir = project();
     let path = dir.path();
@@ -1156,10 +1262,11 @@ fn stage_chain_is_visible_in_mcp_and_both_cli_formats() {
     assert_eq!(mcp["chain"], status["chain"]);
     assert_eq!(status["chain"].as_array().unwrap().len(), 6);
     let text = String::from_utf8(cli("--text").stdout).unwrap();
-    let stages: Vec<_> = text.lines().skip(1).collect();
+    let status_lines: Vec<_> = text.lines().skip(1).collect();
     assert_eq!(
-        stages,
+        status_lines,
         [
+            "escopo: — (unknown)",
             "analyze: DONE (tentativa 1)",
             "plan: RUNNING (tentativa 1)",
             "execute: PENDING (tentativa 1)",

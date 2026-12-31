@@ -490,7 +490,7 @@ impl Flow<'_> {
             if kept
                 || matches!(
                     key.as_str(),
-                    "requires_input_count" | AI_HOST_RESTARTS | SPENT_BEFORE_ANSWER
+                    "scope" | "requires_input_count" | AI_HOST_RESTARTS | SPENT_BEFORE_ANSWER
                 )
             {
                 analysis[key] = value.clone();
@@ -552,7 +552,13 @@ impl Flow<'_> {
             })
             .cloned()
             .collect();
-        let prompt = prompts::planner(&run.task, &run.analysis, &suites, &run.memories);
+        let prompt = prompts::planner(
+            &run.task,
+            &run.analysis,
+            &suites,
+            &run.memories,
+            self.host.token(),
+        );
         let model = self.models.planner.clone();
         let needs_plan = run.done.plan.is_none();
         let deadline = run.deadline;
@@ -684,6 +690,7 @@ impl Flow<'_> {
         self.checkpoint(run)?;
         // Quando a tarefa parou no validador, o trabalho desta volta já está no disco.
         let report = if run.done.developed {
+            self.check_scope(run, role)?;
             None
         } else {
             let (report, failure) = self.develop(run, role)?;
@@ -780,10 +787,12 @@ impl Flow<'_> {
                     interrupted: run.done.interrupted,
                     remaining: run.done.remaining.as_deref(),
                 },
+                self.host.token(),
             );
             let attempt = self.agent(run, role, &model, &prompt, Some(&format))?;
             let changed = !attempt.changed_files.is_empty();
             run.done.changed.extend(attempt.changed_files);
+            self.check_scope(run, role)?;
             run.done.warnings.extend(attempt.warnings);
             run.done
                 .authors
@@ -968,6 +977,46 @@ impl Flow<'_> {
         (self.report)(&format!("{moment}: {label} -> {}{kind}", result.status));
     }
 
+    fn scope_names(&self, paths: &BTreeSet<String>) -> Vec<String> {
+        paths
+            .iter()
+            .take(prompts::MAX_FILES)
+            .map(|path| crate::redact::hide(path, Some(self.host.token())))
+            .collect()
+    }
+
+    fn check_scope(&mut self, run: &mut Run, role: Role) -> Result<()> {
+        const PREFIX: &str = "Arquivos alterados durante a tarefa fora do escopo declarado";
+        let outside = crate::scope::outside(&run.done.changed, &run.task.constraints.scope);
+        if outside == run.done.outside_scope {
+            return Ok(());
+        }
+        let files = self.scope_names(&outside);
+        let total = outside.len();
+        let summary = format!("{PREFIX} ({total}): {}", files.join(", "));
+        let scope: Vec<_> = run
+            .task
+            .constraints
+            .scope
+            .iter()
+            .map(|path| crate::redact::hide(path, Some(self.host.token())))
+            .collect();
+        self.event(
+            run,
+            "scope_violation",
+            Some(role),
+            json!({
+                "summary": summary, "files": files, "total": total, "scope": scope,
+            }),
+        )?;
+        run.done
+            .warnings
+            .retain(|warning| !warning.starts_with(PREFIX));
+        run.done.warnings.insert(summary);
+        run.done.outside_scope = outside;
+        Ok(())
+    }
+
     /// Regras e depois o modelo. `false` quando tudo dependia do modelo e ele não respondeu:
     /// trabalho que ninguém conferiu não pode sair como aprovado (bug-089).
     fn validate(&mut self, run: &mut Run) -> Result<bool> {
@@ -1000,9 +1049,12 @@ impl Flow<'_> {
                 .non_blocking_issues
                 .push(Issue::note(&format!("TEST-INTEGRITY-{:02}", i + 1), text));
         }
+        let outside = self.scope_names(&run.done.outside_scope);
         let prompt = prompts::validator(
             &run.task,
             &Evidence {
+                outside: &outside,
+                outside_total: run.done.outside_scope.len(),
                 report: &run.done.report,
                 changed: &run.done.changed,
                 diff: &diff,
@@ -1011,6 +1063,7 @@ impl Flow<'_> {
                 issues: &verdict.blocking_issues,
                 integrity: &findings,
             },
+            self.host.token(),
         );
         let judgement = match self.judge(run, &prompt) {
             Err(error @ Error::Unanswered { .. }) => {

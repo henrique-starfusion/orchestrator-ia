@@ -1496,7 +1496,13 @@ fn create_validates_fields_before_touching_database() {
         ("maximum_iterations", json!("3")),
         ("maximum_duration_seconds", json!(59)),
         ("profile", json!("other")),
-        ("scope", json!(["src"])),
+        ("scope", json!(["/src"])),
+        ("scope", json!(["C:src"])),
+        ("scope", json!(["../src"])),
+        ("scope", json!([""])),
+        ("scope", json!(null)),
+        ("scope", json!("src")),
+        ("scope", json!([1])),
         ("dry_run", json!(true)),
     ] {
         let mut payload = json!({"objective": "Confira o limite"});
@@ -1506,7 +1512,7 @@ fn create_validates_fields_before_touching_database() {
         assert_eq!(error["details"][0]["loc"][0], field);
     }
     for body in [
-        json!({"objective": "ç".repeat(100_000), "profile":"balanced", "scope":[], "dry_run":false}).to_string(),
+        json!({"objective": "ç".repeat(100_000), "profile":"balanced", "scope":["src"], "dry_run":false}).to_string(),
         format!("{{\"objective\":\"{}\"}}", "\\u00e7".repeat(100_000)),
     ] {
         let (status, error) = post(&body);
@@ -1541,12 +1547,12 @@ fn http_create_queues_and_workers_survive_server_exit() {
     );
     let addr = authority(&credential);
     let auth = workspace_auth(&credential);
-    let submit = |objective: &str| {
+    let submit = |objective: &str, scope: &str| {
         post_json(
             addr,
             "/v1/tasks",
             &auth,
-            &json!({"objective": objective}).to_string(),
+            &json!({"objective": objective, "scope": [scope]}).to_string(),
         )
     };
     let (status, invalid) = post_json(
@@ -1563,7 +1569,8 @@ fn http_create_queues_and_workers_survive_server_exit() {
         "ç".repeat(99_956)
     );
     assert_eq!(second_objective.chars().count(), 100_000);
-    let (status, first) = submit(first_objective);
+    let (status, first) = submit(first_objective, "resultado.txt");
+    assert_eq!(first["constraints"]["scope"], json!(["resultado.txt"]));
     assert_eq!(status, 202, "{first}");
     let deadline = Instant::now() + Duration::from_secs(60);
     while !ai.is_holding() {
@@ -1573,7 +1580,8 @@ fn http_create_queues_and_workers_survive_server_exit() {
         );
         sleep(Duration::from_millis(25));
     }
-    let (status, second) = submit(&second_objective);
+    let (status, second) = submit(&second_objective, "docs");
+    assert_eq!(second["constraints"]["scope"], json!(["docs"]));
     assert_eq!(status, 202, "{second}");
     assert_eq!(second["status"], "QUEUED");
     let (status, activity) = exchange(addr, "GET /v1/engine", addr, "");

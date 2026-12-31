@@ -168,10 +168,23 @@ pub fn queue_message(place: &QueuePlace) -> String {
     )
 }
 
+pub fn add_scope(out: &mut Value, task: &crate::models::TaskRecord) {
+    let (scope, origin) = crate::scope::effective(task);
+    let host = crate::ai_host::AiHost::from_env().ok();
+    let token = host.as_ref().map(crate::ai_host::AiHost::token);
+    out["scope"] = json!(
+        scope
+            .iter()
+            .map(|path| redact::hide(path, token))
+            .collect::<Vec<_>>()
+    );
+    out["scope_origin"] = json!(origin);
+}
+
 /// Resposta da inscrição, com a posição observada na própria transação.
-pub fn queued_status(id: &str, place: &QueuePlace) -> Value {
-    json!({
-        "task_id": id, "status": TaskState::Queued, "terminal": false, "interrupted": false,
+pub fn queued_status(task: &crate::models::TaskRecord, place: &QueuePlace) -> Value {
+    let mut out = json!({
+        "task_id": task.id, "status": TaskState::Queued, "terminal": false, "interrupted": false,
         "queue_position": place.position,
         "blocked_by": place.front.as_ref().map(|front| &front.id),
         "blocked_by_status": place.front.as_ref().map(|front| front.status),
@@ -180,7 +193,9 @@ pub fn queued_status(id: &str, place: &QueuePlace) -> Value {
         "current_step": null, "current_suite_step": null,
         "chain": [], "current_stage": null,
         "next_poll_after_seconds": POLL_SECONDS,
-    })
+    });
+    add_scope(&mut out, task);
+    out
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -277,7 +292,7 @@ fn status_inner(repo: &Repository, project: &Path, id: &str, details: bool) -> R
     let mut task = repo.require(id)?;
     if task.status == TaskState::Queued {
         if let Some(place) = repo.queue_place(id)? {
-            let out = queued_status(id, &place);
+            let out = queued_status(&task, &place);
             return Ok(if details { out } else { compact_status(out) });
         }
         task = repo.require(id)?;
@@ -326,7 +341,7 @@ fn status_inner(repo: &Repository, project: &Path, id: &str, details: bool) -> R
         });
     let paused = checkpoint::paused(&task).filter(|_| interrupted);
     let (step, suite_step) = steps(&task, &events, interrupted);
-    let analysis = task.analysis.unwrap_or_default();
+    let analysis = task.analysis.as_ref().cloned().unwrap_or_default();
 
     let message = match (terminal, waiting) {
         _ if interrupted && !checkpoint::can_recover(project, id, task.iteration) => {
@@ -367,6 +382,7 @@ fn status_inner(repo: &Repository, project: &Path, id: &str, details: bool) -> R
             out["question"] = analysis["user_question"].clone();
             out["options"] = analysis["user_options"].clone();
         }
+        add_scope(&mut out, &task);
         return Ok(out);
     }
     let chain = repo.list_chain(id)?;
@@ -408,6 +424,7 @@ fn status_inner(repo: &Repository, project: &Path, id: &str, details: bool) -> R
         out["question"] = analysis["user_question"].clone();
         out["options"] = analysis["user_options"].clone();
     }
+    add_scope(&mut out, &task);
     Ok(out)
 }
 
@@ -424,6 +441,8 @@ fn compact_status(mut out: Value) -> Value {
                     | "queue_position"
                     | "blocked_reason"
                     | "blocked_by"
+                    | "scope"
+                    | "scope_origin"
                     | "message"
             )
         });
@@ -514,5 +533,6 @@ pub fn result(repo: &Repository, id: &str) -> Result<Value> {
         out["message"] = message.into();
         out["error"] = "ai_host_unavailable".into();
     }
+    add_scope(&mut out, &task);
     Ok(out)
 }

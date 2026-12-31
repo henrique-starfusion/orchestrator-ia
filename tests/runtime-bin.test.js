@@ -116,6 +116,7 @@ test('runtime commands are translated without altering option values', (t) => {
     [['run', '--prompt', '--project', '--profile', 'balanced'], 'run', ['--prompt', '--project']],
     [['run', '--prompt=--dry-run'], 'run', ['--prompt=--dry-run']],
     [['run', '--prompt', '--dry-run'], 'run', ['--prompt', '--dry-run']],
+    [['run', '--prompt', 'x', '--scope', 'src', '--scope=docs', '--background'], 'run', ['--prompt', 'x', '--scope', 'src', '--scope=docs', '--background']],
     [['server', '--workspace', 'a b', '--port', '0'], 'server', ['--workspace', 'a b', '--port', '0']],
   ];
   for (const [argv, command, args, cwd = project] of cases) {
@@ -153,7 +154,7 @@ test('unsupported options are named and refused before spawning', (t) => {
   const { project, env, run } = fixture(t);
   env.ORCHESTRATOR_RUNTIME_BIN = path.join(project, 'missing');
   for (const [prefix, option] of [
-    ...['--dry-run', '--scope=x', '--loop=bug', '--fake-agents', '--profile=other', '--quiet', '--manager-provider=x'].map((flag) => [['run', '--prompt', 'x'], flag]),
+    ...['--dry-run', '--loop=bug', '--fake-agents', '--profile=other', '--quiet', '--manager-provider=x'].map((flag) => [['run', '--prompt', 'x'], flag]),
     [['task', 'resume', 'id'], '--fake-agents'],
     ...['--transport=other', '--host=x', '--port=1', '--fake-agents'].map((flag) => [['mcp', 'serve'], flag]),
     [['agents'], '--text'],

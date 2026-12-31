@@ -4,6 +4,7 @@
 use crate::{
     loops::{self, Loop, criterion, regex},
     models::{AcceptanceCriterion, CriterionKind},
+    scope::project_path,
 };
 use regex::Regex;
 use serde::Serialize;
@@ -426,21 +427,6 @@ fn infer_scope(prompt: &str, root_entries: &[String]) -> Vec<String> {
         })
         .collect();
     found.into_iter().collect()
-}
-
-fn project_path(raw: &str) -> Option<String> {
-    let text = raw.replace('\\', "/");
-    let mut text = text.as_str();
-    while let Some(rest) = text.strip_prefix("./") {
-        text = rest;
-    }
-    let parts: Vec<&str> = text
-        .trim_matches('/')
-        .split('/')
-        .filter(|p| *p != ".")
-        .collect();
-    let path = parts.join("/");
-    (!path.is_empty() && !parts.contains(&"..")).then_some(path)
 }
 
 #[cfg(test)]

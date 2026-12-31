@@ -65,11 +65,19 @@ fn role(value: &Value, field: &str) -> std::result::Result<Option<String>, Respo
 
 fn parse_task(body: &[u8]) -> std::result::Result<NewTask, Response> {
     let value = object(body)?;
-    for (field, default) in [
-        ("profile", json!("balanced")),
-        ("scope", json!([])),
-        ("dry_run", json!(false)),
-    ] {
+    let scope = match value.get("scope") {
+        None => Vec::new(),
+        Some(value) => serde_json::from_value::<Vec<String>>(value.clone())
+            .map_err(|_| field_error("scope", "esperada lista de textos"))?,
+    };
+    let scope = crate::scope::declare(&scope).map_err(|error| {
+        let host = crate::ai_host::AiHost::from_env().ok();
+        field_error(
+            "scope",
+            &crate::redact::hide(&error, host.as_ref().map(crate::ai_host::AiHost::token)),
+        )
+    })?;
+    for (field, default) in [("profile", json!("balanced")), ("dry_run", json!(false))] {
         if value.get(field).is_some_and(|value| value != &default) {
             return Err(field_error(
                 field,
@@ -87,6 +95,7 @@ fn parse_task(body: &[u8]) -> std::result::Result<NewTask, Response> {
         })?;
     Ok(NewTask {
         prompt,
+        scope,
         planner: role(&value, "planner")?,
         executor: role(&value, "executor")?,
         validator: role(&value, "validator")?,

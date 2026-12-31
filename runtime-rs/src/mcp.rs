@@ -407,6 +407,8 @@ struct RunArgs {
     validator: Option<String>,
     queue: Option<bool>,
     #[serde(default)]
+    scope: Vec<String>,
+    #[serde(default)]
     constraints: Limits,
 }
 
@@ -467,6 +469,7 @@ fn tools() -> Value {
                 "planner": model("Quem planeja"),
                 "executor": model("Quem desenvolve e corrige"),
                 "validator": model("Quem valida. Precisa ser de outro provedor"),
+                "scope": {"type": "array", "items": {"type": "string"}, "description": "Caminhos relativos ao projeto que a tarefa pode alterar."},
                 "queue": {"type": "boolean", "default": true, "description": "Enfileira se o projeto estiver ocupado. Use false para recusar."},
                 "constraints": {"type": "object", "properties": {
                     "maximum_iterations": {"type": "integer", "minimum": 1},
@@ -641,6 +644,7 @@ fn analyze(project: Option<&str>, args: &Value) -> Result<Value> {
     let project = locate(project, args.workspace.as_deref())?;
     let task = NewTask {
         prompt: args.objective,
+        scope: vec![],
         planner: None,
         executor: None,
         validator: None,
@@ -1012,6 +1016,7 @@ fn run(project: Option<&str>, arguments: &Value) -> Result<Value> {
     let project = locate(project, args.workspace.as_deref())?;
     let request = NewTask {
         prompt: args.objective,
+        scope: args.scope,
         planner: args.planner,
         executor: args.executor,
         validator: args.validator,
@@ -1035,7 +1040,7 @@ fn run(project: Option<&str>, arguments: &Value) -> Result<Value> {
     })?;
     match submission.place {
         Some(place) => {
-            let mut status = view::queued_status(&submission.task.id, &place);
+            let mut status = view::queued_status(&submission.task, &place);
             status["message"] = json!(format!(
                 "{} {FOLLOW_STATUS}",
                 status["message"].as_str().unwrap_or_default()
@@ -1054,12 +1059,14 @@ fn started(repo: &Repository, project: &Path, task: &crate::models::TaskRecord) 
 }
 
 fn started_status(task: crate::models::TaskRecord, warning: Option<&str>) -> Value {
-    json!({
+    let mut out = json!({
         "task_id": task.id, "status": task.status, "error": task.error, "warning": warning,
         "models": crate::flow::Models::of(&task.constraints),
         "message": FOLLOW_STATUS,
         "next_poll_after_seconds": 30,
-    })
+    });
+    view::add_scope(&mut out, &task);
+    out
 }
 
 pub fn health(project: &Path) -> Value {

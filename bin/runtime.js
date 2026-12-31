@@ -170,7 +170,7 @@ async function runRuntime({ command, runtimeArgs }) {
     return;
   }
   const refusal = {
-    run: ['--quiet', '--dry-run', '--scope', '--loop', '--fake-agents', '--manager-provider'],
+    run: ['--quiet', '--dry-run', '--loop', '--fake-agents', '--manager-provider'],
     'task resume': ['--fake-agents'],
     'mcp serve': ['--fake-agents', '--host', '--port'],
     agents: ['--text'],

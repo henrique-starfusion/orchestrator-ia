@@ -110,9 +110,9 @@ orchestrator run --background --prompt "..."
 ```
 
 `run` aceita `--project`, `--max-iterations`, `--timeout`, `--planner`,
-`--executor`, `--validator`, `--json`, `--background` e `--no-queue`.
+`--executor`, `--validator`, `--json`, `--background`, `--no-queue` e `--scope` (repetível).
 `--profile balanced` e `--verbose` são aceitos por compatibilidade. Outros
-perfis e opções como `--scope`, `--loop`, `--dry-run` e `--fake-agents` são
+perfis e opções como `--loop`, `--dry-run` e `--fake-agents` são
 recusados explicitamente. Em primeiro plano, Ctrl+C cancela a tarefa e retorna
 130. Em segundo plano, `run` retorna após submeter a tarefa; use `task watch`
 para acompanhá-la.
