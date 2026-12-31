@@ -39,6 +39,8 @@ pub struct TestRun {
     pub duration_s: f64,
     pub stdout: String,
     pub stderr: String,
+    #[serde(default)]
+    pub failure_excerpt: String,
     /// `passed`, `failed`, `timeout` ou `skipped`.
     #[serde(deserialize_with = "json::name")]
     pub status: Name,
@@ -75,6 +77,7 @@ impl TestRun {
             duration_s: 0.0,
             stdout: String::new(),
             stderr: reason,
+            failure_excerpt: String::new(),
             status: "skipped",
             discovery_source: suite.source.clone(),
             dir: suite.dir.clone(),
@@ -421,14 +424,38 @@ fn counts_tests_while_the_suite_runs() {
     }
 }
 
+fn effective_suite(project: &Path, suite: &Suite) -> (Suite, Option<Value>) {
+    let mut suite = suite.clone();
+    let tool = suite.command[0].as_str();
+    let package = (tool == "npm").then(|| package_json(&project.join(&suite.dir)));
+    if tool == "cargo" && suite.command.get(1).is_some_and(|arg| arg == "test") {
+        suite.command.push("--no-fail-fast".into());
+    } else if package.as_ref().is_some_and(watches) {
+        suite.command.extend(["--".into(), "--watch=false".into()]);
+    }
+    (suite, package)
+}
+
+pub(crate) fn matches_suite(project: &Path, suite: &Suite, run: &TestRun) -> bool {
+    let (suite, _) = effective_suite(project, suite);
+    run.command == suite.command.join(" ")
+        && run.dir == suite.dir
+        && run.discovery_source == suite.source
+}
+
+pub struct SuiteLimits {
+    pub deadline: Instant,
+    pub per_suite: Duration,
+}
+
 /// Roda as suítes em ordem e compara cada resultado com a execução de base.
 pub fn run(
     project: &Path,
     suites: &[Suite],
     baseline: &[TestRun],
-    deadline: Instant,
-    suite_limit: Duration,
+    limits: SuiteLimits,
     stop: &AtomicBool,
+    token: &str,
     observe: &mut dyn FnMut(Progress<'_>) -> Result<()>,
 ) -> Result<Vec<TestRun>> {
     let mut runs = vec![];
@@ -436,17 +463,10 @@ pub fn run(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let mut suite = suite.clone();
-        let tool = suite.command[0].as_str();
-        let package = (tool == "npm").then(|| package_json(&project.join(&suite.dir)));
-        if tool == "cargo" && suite.command.get(1).is_some_and(|arg| arg == "test") {
-            suite.command.push("--no-fail-fast".into());
-        } else if package.as_ref().is_some_and(watches) {
-            suite.command.extend(["--".into(), "--watch=false".into()]);
-        }
+        let (suite, package) = effective_suite(project, suite);
         observe(Progress::Started(&suite))?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let limit = suite_limit.min(remaining);
+        let remaining = limits.deadline.saturating_duration_since(Instant::now());
+        let limit = limits.per_suite.min(remaining);
         let mut advance = Advance::new(&suite.command);
         let mut run = run_suite(
             project,
@@ -454,6 +474,7 @@ pub fn run(
             package.as_ref(),
             limit,
             stop,
+            token,
             &mut |lines: &str| {
                 advance.read(lines);
                 let _ = observe(Progress::Advanced(&advance));
@@ -464,7 +485,7 @@ pub fn run(
         }
         if run.status == "timeout" {
             run.failure_kind = Some("not_finished");
-            let reason = if remaining < suite_limit {
+            let reason = if remaining < limits.per_suite {
                 " (prazo restante da tarefa)"
             } else {
                 ""
@@ -548,6 +569,7 @@ fn identical_pytest_collection_errors_are_preexisting() {
         duration_s: 0.23,
         stdout: stdout.into(),
         stderr: String::new(),
+        failure_excerpt: String::new(),
         status: "failed",
         discovery_source: "pyproject.toml".into(),
         dir: String::new(),
@@ -599,6 +621,7 @@ fn npm_non_test_errors_are_compared_by_output_and_exit_code() {
             duration_s: 0.0,
             stdout: stdout.into(),
             stderr: stderr.into(),
+            failure_excerpt: String::new(),
             status: "failed",
             discovery_source: "package.json".into(),
             dir: String::new(),
@@ -643,6 +666,7 @@ fn run_suite(
     package: Option<&Value>,
     limit: Duration,
     stop: &AtomicBool,
+    token: &str,
     watch: &mut process::Watch<'_>,
 ) -> TestRun {
     let dir = project.join(&suite.dir);
@@ -684,7 +708,7 @@ fn run_suite(
         process::run_watched(
             &mut command,
             limit.saturating_sub(started.elapsed()),
-            Some(COMPARE_OUTPUT + 1),
+            None,
             stop,
             Some(watch),
         )
@@ -695,6 +719,7 @@ fn run_suite(
         duration_s: started.elapsed().as_secs_f64(),
         stdout: String::new(),
         stderr: String::new(),
+        failure_excerpt: String::new(),
         status: "failed",
         discovery_source: suite.source.clone(),
         dir: suite.dir.clone(),
@@ -712,18 +737,14 @@ fn run_suite(
         }
         Ok(output) => {
             run.exit_code = output.code;
-            let tail = |bytes: &[u8]| {
-                let start = bytes.len().saturating_sub(KEEP_OUTPUT);
-                let text = String::from_utf8_lossy(&bytes[start..]);
-                // Caracteres de substituição de UTF-8 também contam no limite persistido.
-                let mut start = text.len().saturating_sub(KEEP_OUTPUT);
-                while !text.is_char_boundary(start) {
-                    start += 1;
-                }
+            let stdout = redact::multiline(&String::from_utf8_lossy(&output.stdout), Some(token));
+            let stderr = redact::multiline(&String::from_utf8_lossy(&output.stderr), Some(token));
+            let tail = |text: &str| {
+                let start = text.ceil_char_boundary(text.len().saturating_sub(KEEP_OUTPUT));
                 text[start..].to_owned()
             };
-            run.stdout = tail(&output.stdout);
-            run.stderr = tail(&output.stderr);
+            run.stdout = tail(&stdout);
+            run.stderr = tail(&stderr);
             if output.success() {
                 run.status = "passed";
                 run.failure_kind = None;
@@ -744,6 +765,9 @@ fn run_suite(
                 let stderr = failures::clean(stderr);
                 (run.failures, run.failures_ambiguous) = failures::parse(args, &stdout, &stderr);
                 run.output_digest = Some(failures::digest(&stdout, &stderr));
+            }
+            if matches!(run.status, "failed" | "timeout") {
+                run.failure_excerpt = failures::excerpt(&stdout, &stderr, KEEP_OUTPUT);
             }
         }
     }

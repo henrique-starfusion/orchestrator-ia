@@ -251,7 +251,11 @@ pub(crate) fn status_with_cursor(
     } else if cursor.state == TaskState::WaitingForUser {
         "orchestrator_message"
     } else if cursor.paused || cursor.interrupted {
-        "orchestrator_resume"
+        if checkpoint::can_recover(project, id, cursor.iteration) {
+            "orchestrator_resume"
+        } else {
+            "orchestrator_cancel"
+        }
     } else if matches!(
         out["blocked_reason"].as_str(),
         Some("waiting_for_user" | "paused" | "interrupted" | "stopped")
@@ -325,6 +329,10 @@ fn status_inner(repo: &Repository, project: &Path, id: &str, details: bool) -> R
     let analysis = task.analysis.unwrap_or_default();
 
     let message = match (terminal, waiting) {
+        _ if interrupted && !checkpoint::can_recover(project, id, task.iteration) => {
+            "A tarefa parou sem um ponto de retomada utilizável. Encerre-a com orchestrator_cancel."
+                .to_owned()
+        }
         _ if interrupted => paused.clone().unwrap_or_else(|| {
             "O processo da tarefa foi encerrado. Continue de onde parou com orchestrator_resume."
                 .to_owned()

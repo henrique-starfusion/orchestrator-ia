@@ -22,6 +22,9 @@ use std::{
 #[derive(Default, Deserialize, Serialize)]
 pub struct Checkpoint {
     pub plan: Option<String>,
+    /// Preparacao ainda nao concluida antes da primeira alteracao.
+    #[serde(default)]
+    pub(crate) preparation: Option<Preparation>,
     /// Estado do git antes da primeira alteração; base do diff do validador.
     pub start: Option<Baseline>,
     pub changed: BTreeSet<String>,
@@ -55,6 +58,11 @@ pub struct Checkpoint {
     /// Tempo de execução já gasto pela tarefa quando este ponto foi gravado.
     #[serde(default)]
     pub spent_seconds: u64,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct Preparation {
+    pub(crate) workspace: Option<Baseline>,
 }
 
 fn file(project: &Path, id: &str, kind: &str) -> PathBuf {

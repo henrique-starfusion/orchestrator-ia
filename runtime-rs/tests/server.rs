@@ -11,7 +11,53 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Engine(Child);
+struct Engine(Child, Option<tempfile::NamedTempFile>, Vec<String>);
+
+impl Engine {
+    fn spawn(command: &mut Command) -> Self {
+        let stderr = tempfile::NamedTempFile::new().unwrap();
+        let child = command.stderr(stderr.reopen().unwrap()).spawn().unwrap();
+        Self(child, Some(stderr), Vec::new())
+    }
+
+    fn remember_token(&mut self, credential: &Value) {
+        if let Some(token) = credential["token"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+        {
+            self.2.push(token.to_owned());
+        }
+    }
+
+    fn stderr(&self) -> String {
+        let file = self.1.as_ref().expect("stderr capture configured");
+        String::from_utf8_lossy(&fs::read(file.path()).unwrap()).into_owned()
+    }
+
+    fn wait_success(&mut self, timeout: Duration, context: &str) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match self.0.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => break status.to_string(),
+                Ok(None) if Instant::now() < deadline => sleep(Duration::from_millis(20)),
+                Ok(None) => break "timeout (process has not exited)".to_owned(),
+                Err(error) => break error.to_string(),
+            }
+        };
+        let mut diagnostic = format!("{context}: {status}\nstderr:\n{}", self.stderr());
+        for token in &self.2 {
+            diagnostic = diagnostic.replace(token, "***");
+        }
+        Err(diagnostic)
+    }
+}
+
+fn wait_success(engine: &mut Engine, seconds: u64, context: &str) {
+    if let Err(error) = engine.wait_success(Duration::from_secs(seconds), context) {
+        panic!("{error}");
+    }
+}
 
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -21,19 +67,34 @@ impl Drop for Engine {
 }
 
 #[test]
+fn engine_exit_diagnostic_includes_exit_code_and_redacted_stderr() {
+    let fixture = tempfile::NamedTempFile::new().unwrap();
+    let secret = fixture.path().file_name().unwrap().to_str().unwrap();
+    let mut engine = Engine::spawn(
+        Command::new("node")
+            .args(["-e", "process.stderr.write('diagnostico: ' + process.env.TEST_VALUE + '\\n' + 'x'.repeat(256 * 1024), () => process.exit(17))"])
+            .env("TEST_VALUE", secret),
+    );
+    engine.remember_token(&serde_json::json!({"token": secret}));
+    let result = engine
+        .wait_success(Duration::from_secs(30), "falha simulada")
+        .unwrap_err();
+    assert!(result.contains("17"));
+    assert!(result.contains("diagnostico: ***"));
+    assert!(!result.contains(secret));
+}
+
+#[test]
 fn engine_handshake_and_controlled_shutdown() {
     let project = tempfile::tempdir().unwrap();
     let runtime = project.path().join(".orchestrator/runtime");
     fs::create_dir_all(&runtime).unwrap();
-    let mut engine = Engine(
+    let mut engine = Engine::spawn(
         Command::new(env!("CARGO_BIN_EXE_orchestrator-runtime-rs"))
             .current_dir(project.path())
             .args(["server", "--port", "0", "--workspace"])
             .arg(project.path())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
+            .stdout(Stdio::piped()),
     );
     let workspace_file = runtime.join("engine-server.json");
     let control = runtime.join("engine-server-control.json");
@@ -83,6 +144,7 @@ fn engine_handshake_and_controlled_shutdown() {
     assert!(!capabilities.iter().any(|value| value == "global_limit"));
     assert!(capabilities.iter().any(|value| value == "websocket"));
     assert!(body["activity"].is_object());
+    engine.remember_token(&registration);
     let token = registration["token"].as_str().unwrap();
     assert!(!response.contains(token));
     let unauthenticated = request(
@@ -98,17 +160,8 @@ fn engine_handshake_and_controlled_shutdown() {
     );
     assert_eq!(response.split_whitespace().nth(1), Some("202"));
     assert!(!response.contains(token));
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = engine.0.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        assert!(Instant::now() < deadline, "o Engine Server não encerrou");
-        sleep(Duration::from_millis(20));
-    }
+    wait_success(&mut engine, 60, "o Engine Server não encerrou");
     let mut stdout = String::new();
-    let mut stderr = String::new();
     engine
         .0
         .stdout
@@ -116,13 +169,7 @@ fn engine_handshake_and_controlled_shutdown() {
         .unwrap()
         .read_to_string(&mut stdout)
         .unwrap();
-    engine
-        .0
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
+    let stderr = engine.stderr();
     assert_eq!(stdout.trim(), registration["endpoint"].as_str().unwrap());
     assert!(!stderr.contains(token));
     assert!(!control.exists());
@@ -139,23 +186,12 @@ fn idle_shutdown_removes_both_credentials() {
         r#"{"engine_server_idle_timeout_seconds":10}"#,
     )
     .unwrap();
-    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(dir.path()));
     let workspace = token_file(dir.path());
     let control = workspace.with_file_name("engine-server-control.json");
     let credential = wait_credential(&mut engine, &control);
     assert_eq!(credential["scope"], "daemon-control");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = engine.0.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "servidor não encerrou por ociosidade"
-        );
-        sleep(Duration::from_millis(25));
-    }
+    wait_success(&mut engine, 60, "servidor não encerrou por ociosidade");
     assert!(!workspace.exists());
     assert!(!control.exists());
 }
@@ -170,7 +206,7 @@ fn negative_idle_timeout_keeps_server_available() {
         r#"{"engine_server_idle_timeout_seconds":-1}"#,
     )
     .unwrap();
-    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(dir.path()));
     let path = token_file(dir.path());
     let control = wait_credential(
         &mut engine,
@@ -187,7 +223,7 @@ fn negative_idle_timeout_keeps_server_available() {
 #[test]
 fn shutdown_does_not_wait_for_incomplete_requests() {
     let dir = project();
-    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(dir.path()));
     let control = wait_credential(
         &mut engine,
         &token_file(dir.path()).with_file_name("engine-server-control.json"),
@@ -213,18 +249,11 @@ fn shutdown_does_not_wait_for_incomplete_requests() {
         serde_json::from_str::<Value>(body).unwrap()["error"],
         "shutting_down"
     );
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = engine.0.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "cliente com pedido incompleto atrasou o encerramento"
-        );
-        sleep(Duration::from_millis(25));
-    }
+    wait_success(
+        &mut engine,
+        60,
+        "cliente com pedido incompleto atrasou o encerramento",
+    );
     assert!(!token_file(dir.path()).exists());
     drop(stalled);
 }
@@ -274,6 +303,8 @@ fn active_task_blocks_shutdown_and_idle_expiry() {
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
+        None,
+        Vec::new(),
     );
     let deadline = Instant::now() + Duration::from_secs(60);
     while !ai.is_holding() {
@@ -281,7 +312,7 @@ fn active_task_blocks_shutdown_and_idle_expiry() {
         assert!(Instant::now() < deadline, "modelo não recebeu a tarefa");
         sleep(Duration::from_millis(25));
     }
-    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(dir.path()));
     let control_path = token_file(dir.path()).with_file_name("engine-server-control.json");
     let control = wait_credential(&mut engine, &control_path);
     let addr = authority(&control);
@@ -388,7 +419,7 @@ fn active_task_blocks_shutdown_and_idle_expiry() {
 #[test]
 fn credential_files_are_private() {
     let dir = project();
-    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(dir.path()));
     let workspace = token_file(dir.path());
     let control = workspace.with_file_name("engine-server-control.json");
     wait_credential(&mut engine, &control);
@@ -413,7 +444,7 @@ fn registration_requires_control_and_returns_no_credentials() {
     let first = project();
     let second = tempfile::tempdir_in(first.path()).unwrap();
     fs::create_dir_all(second.path().join(".orchestrator")).unwrap();
-    let mut engine = Engine(server_command(first.path()).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(first.path()));
     let path = token_file(first.path());
     let control = wait_credential(
         &mut engine,
@@ -461,7 +492,7 @@ fn registration_requires_control_and_returns_no_credentials() {
 #[test]
 fn oversized_headers_and_deferred_routes_have_explicit_errors() {
     let dir = project();
-    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(dir.path()));
     let credential = wait_credential(&mut engine, &token_file(dir.path()));
     let addr = authority(&credential);
     let headers = "X-Padding: a\r\n".repeat(70);
@@ -561,7 +592,7 @@ fn websocket_replays_multiple_pages_then_streams_and_resumes() {
         )
         .unwrap();
     }
-    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(&root));
     let credential = wait_credential(&mut engine, &token_file(&root));
     let addr = authority(&credential);
     let (status, replay) = exchange(addr, "GET /v1/events", addr, &workspace_auth(&credential));
@@ -608,7 +639,7 @@ fn websocket_waits_for_first_database_and_closes_on_shutdown() {
     let dir = project();
     let root = dunce::canonicalize(dir.path()).unwrap();
     let database = database_path(&root);
-    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(&root));
     let credential = wait_credential(&mut engine, &token_file(&root));
     let control = wait_credential(
         &mut engine,
@@ -642,18 +673,7 @@ fn websocket_waits_for_first_database_and_closes_on_shutdown() {
             other => panic!("mensagem inesperada durante shutdown: {other:?}"),
         }
     }
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = engine.0.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "shutdown esperou a resposta ao close"
-        );
-        sleep(Duration::from_millis(25));
-    }
+    wait_success(&mut engine, 60, "shutdown esperou a resposta ao close");
 }
 
 #[test]
@@ -668,7 +688,7 @@ fn websocket_waits_while_first_database_is_exclusively_locked() {
     let dir = project();
     let root = dunce::canonicalize(dir.path()).unwrap();
     let database = database_path(&root);
-    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(&root));
     let credential = wait_credential(&mut engine, &token_file(&root));
     let mut socket = connect_events(&credential, 0);
     assert!(!database.exists());
@@ -725,7 +745,7 @@ fn websocket_keeps_its_cursor_when_an_open_database_is_locked() {
     let writer = rusqlite::Connection::open(&database).unwrap();
     writer.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
 
-    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(&root));
     let credential = wait_credential(&mut engine, &token_file(&root));
     let mut socket = connect_events(&credential, 0);
     let first = next_stream_event(&mut socket)["sequence"].as_i64().unwrap();
@@ -757,12 +777,10 @@ fn websocket_keeps_its_cursor_when_an_open_database_is_locked() {
 fn websocket_checks_credentials_and_handshake_before_upgrade() {
     let dir = project();
     let other = project();
-    let mut engine = Engine(
+    let mut engine = Engine::spawn(
         server_command(dir.path())
             .arg("--workspace")
-            .arg(other.path())
-            .spawn()
-            .unwrap(),
+            .arg(other.path()),
     );
     let credential = wait_credential(&mut engine, &token_file(dir.path()));
     let foreign = wait_credential(&mut engine, &token_file(other.path()));
@@ -848,7 +866,7 @@ fn websocket_preserves_pipelined_ping_and_replies_to_close() {
     use tungstenite::{Message, WebSocket, protocol::Role};
 
     let dir = project();
-    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(dir.path()));
     let credential = wait_credential(&mut engine, &token_file(dir.path()));
     let addr = authority(&credential);
     let key = tungstenite::handshake::client::generate_key();
@@ -910,7 +928,7 @@ fn websocket_with_pongs_survives_idle_deadline_and_streams_events() {
         r#"{"engine_server_idle_timeout_seconds":10}"#,
     )
     .unwrap();
-    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(&root));
     let credential = wait_credential(&mut engine, &token_file(&root));
     let mut socket = connect_events(&credential, 0);
     for _ in 0..3 {
@@ -940,7 +958,7 @@ fn websocket_without_pong_does_not_keep_server_alive() {
         r#"{"engine_server_idle_timeout_seconds":2}"#,
     )
     .unwrap();
-    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(dir.path()));
     let credential = wait_credential(&mut engine, &token_file(dir.path()));
     let mut socket = connect_events(&credential, 0);
     assert!(matches!(
@@ -949,25 +967,18 @@ fn websocket_without_pong_does_not_keep_server_alive() {
     ));
     assert!(engine.0.try_wait().unwrap().is_none());
     // Ler o ping enfileira o pong no cliente, mas sem flush ele nunca é enviado.
-    let deadline = Instant::now() + Duration::from_secs(75);
-    loop {
-        if let Some(status) = engine.0.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "sessão sem pong impediu a parada por ociosidade"
-        );
-        sleep(Duration::from_millis(25));
-    }
+    wait_success(
+        &mut engine,
+        75,
+        "sessão sem pong impediu a parada por ociosidade",
+    );
     drop(socket);
 }
 
 #[test]
 fn websocket_has_its_own_connection_limit_and_releases_slots() {
     let dir = project();
-    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(dir.path()));
     let credential = wait_credential(&mut engine, &token_file(dir.path()));
     let addr = authority(&credential);
     let mut sockets: Vec<_> = (0..16).map(|_| connect_events(&credential, 0)).collect();
@@ -1073,7 +1084,7 @@ fn websocket_write_deadline_releases_slot_and_replay_resumes_without_gaps() {
     repo.add_event(&task.id, &Event::new("fixture", json!({"index": 1})))
         .unwrap();
 
-    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(&root));
     let credential = wait_credential(&mut engine, &token_file(&root));
     let addr = authority(&credential);
     let mut slow = connect_events(&credential, 0);
@@ -1185,7 +1196,7 @@ fn websocket_write_deadline_releases_slot_and_replay_resumes_without_gaps() {
 fn websocket_rejects_oversized_messages_without_stopping_http() {
     use tungstenite::{Message, protocol::frame::coding::CloseCode};
     let dir = project();
-    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(dir.path()));
     let credential = wait_credential(&mut engine, &token_file(dir.path()));
     let mut socket = connect_events(&credential, 0);
     socket
@@ -1212,12 +1223,10 @@ fn corrupt_workspace_database_does_not_break_other_projects() {
     let database = broken.path().join(".orchestrator/data/orchestrator.db");
     fs::create_dir_all(database.parent().unwrap()).unwrap();
     fs::write(database, b"not a SQLite database").unwrap();
-    let mut engine = Engine(
+    let mut engine = Engine::spawn(
         server_command(broken.path())
             .arg("--workspace")
-            .arg(healthy.path())
-            .spawn()
-            .unwrap(),
+            .arg(healthy.path()),
     );
     let a = wait_credential(&mut engine, &token_file(broken.path()));
     let b = wait_credential(&mut engine, &token_file(healthy.path()));
@@ -1278,25 +1287,14 @@ fn sigint_cleans_up_both_credentials() {
     };
 
     let dir = project();
-    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(dir.path()));
     let workspace = token_file(dir.path());
     let control = workspace.with_file_name("engine-server-control.json");
     let credential = wait_credential(&mut engine, &control);
     let addr = authority(&credential);
     assert_eq!(exchange(addr, "GET /v1/engine", addr, "").0, 200);
     kill(Pid::from_raw(engine.0.id() as i32), Signal::SIGINT).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = engine.0.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "servidor não encerrou após SIGINT"
-        );
-        sleep(Duration::from_millis(25));
-    }
+    wait_success(&mut engine, 60, "servidor não encerrou após SIGINT");
     assert!(!workspace.exists());
     assert!(!control.exists());
 }
@@ -1333,7 +1331,7 @@ fn reserved_pipe_and_occupied_port_do_not_publish_credentials() {
 #[test]
 fn connection_limit_returns_service_unavailable_and_recovers() {
     let dir = project();
-    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(dir.path()));
     let credential = wait_credential(&mut engine, &token_file(dir.path()));
     let addr = authority(&credential);
     let open_incomplete = || {
@@ -1388,7 +1386,7 @@ fn task_routes_scope_shared_database_and_redact_list() {
                 .unwrap();
         }
     }
-    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(&root));
     let credential = wait_credential(&mut engine, &token_file(&root));
     let addr = authority(&credential);
     let auth = format!(
@@ -1472,7 +1470,7 @@ fn create_validates_fields_before_touching_database() {
     use serde_json::json;
 
     let dir = project();
-    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(dir.path()));
     let credential = wait_credential(&mut engine, &token_file(dir.path()));
     let addr = authority(&credential);
     let auth = workspace_auth(&credential);
@@ -1601,7 +1599,7 @@ fn http_create_queues_and_workers_survive_server_exit() {
 }
 
 fn start_with_ai(root: &std::path::Path, ai: &common::Server) -> Engine {
-    Engine(command_with_ai(root, ai).spawn().unwrap())
+    Engine::spawn(&mut command_with_ai(root, ai))
 }
 
 fn command_with_ai(root: &std::path::Path, ai: &common::Server) -> Command {
@@ -1651,12 +1649,10 @@ fn queued_status_tracks_the_current_blocker_and_cancel_returns() {
         ],
         0,
     );
-    let mut engine = Engine(
+    let mut engine = Engine::spawn(
         command_with_ai(first.path(), &ai)
             .arg("--workspace")
-            .arg(second.path())
-            .spawn()
-            .unwrap(),
+            .arg(second.path()),
     );
     let a = wait_credential(&mut engine, &token_file(first.path()));
     let b = wait_credential(&mut engine, &token_file(second.path()));
@@ -1732,6 +1728,8 @@ fn queued_status_tracks_the_current_blocker_and_cancel_returns() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
+        None,
+        Vec::new(),
     );
     let request = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -1788,6 +1786,8 @@ fn queued_status_tracks_the_current_blocker_and_cancel_returns() {
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
+        None,
+        Vec::new(),
     );
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -1874,12 +1874,10 @@ fn global_limit_reserves_one_slot_for_simultaneous_posts() {
     ]
     };
     let ai = Server::holding(replies().into_iter().chain(replies()).collect(), 0);
-    let mut engine = Engine(
+    let mut engine = Engine::spawn(
         command_with_ai(first.path(), &ai)
             .arg("--workspace")
-            .arg(second.path())
-            .spawn()
-            .unwrap(),
+            .arg(second.path()),
     );
     let credentials = [
         wait_credential(&mut engine, &token_file(first.path())),
@@ -1981,12 +1979,10 @@ fn exercise_global_queue(rotation: bool, kill_server: bool, cli: bool) {
     };
     let count = if rotation { 4 } else { 2 };
     let ai = Server::holding((0..count).flat_map(|_| replies()).collect(), 0);
-    let mut engine = Engine(
+    let mut engine = Engine::spawn(
         command_with_ai(first.path(), &ai)
             .arg("--workspace")
-            .arg(second.path())
-            .spawn()
-            .unwrap(),
+            .arg(second.path()),
     );
     let a = wait_credential(&mut engine, &token_file(first.path()));
     let b = wait_credential(&mut engine, &token_file(second.path()));
@@ -2222,7 +2218,7 @@ fn http_cancel_persists_reason_without_changing_terminal_status() {
         queued.status = TaskState::Queued;
         repo.create(&queued).unwrap();
     }
-    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(&root));
     let credential = wait_credential(&mut engine, &token_file(&root));
     let addr = authority(&credential);
     let auth = workspace_auth(&credential);
@@ -2364,7 +2360,7 @@ fn shutdown_respects_queue_launch_reservation() {
     task.status = TaskState::Queued;
     task.analysis = Some(json!({"queue_launch_at": chrono::Utc::now().timestamp() + 3600}));
     repo.create(&task).unwrap();
-    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(&root));
     let control = wait_credential(
         &mut engine,
         &token_file(&root).with_file_name("engine-server-control.json"),
@@ -2397,7 +2393,7 @@ fn http_cancel_records_reason_for_completed_task_without_error() {
     let mut task = TaskRecord::new("Tarefa encerrada sem erro", &root.to_string_lossy());
     task.status = TaskState::Completed;
     repo.create(&task).unwrap();
-    let mut engine = Engine(server_command(&root).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(&root));
     let credential = wait_credential(&mut engine, &token_file(&root));
     let reason = "pedido registrado após a conclusão";
     let (status, body) = post_json(
@@ -2447,15 +2443,7 @@ fn shutdown_leaves_queue_durable_when_launch_fails() {
             .as_str()
             .is_some_and(|warning| !warning.is_empty())
     );
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = engine.0.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        assert!(Instant::now() < deadline, "o servidor não encerrou");
-        sleep(Duration::from_millis(25));
-    }
+    wait_success(&mut engine, 60, "o servidor não encerrou");
     let saved = Repository::open(&database)
         .unwrap()
         .require(&task.id)
@@ -2498,18 +2486,11 @@ fn idle_shutdown_preserves_queue_when_launch_fails() {
     let mut engine = start_with_ai(&root, &ai);
     let publication = token_file(&root);
     wait_credential(&mut engine, &publication);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = engine.0.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "a falha de lançamento impediu a parada por ociosidade"
-        );
-        sleep(Duration::from_millis(25));
-    }
+    wait_success(
+        &mut engine,
+        60,
+        "a falha de lançamento impediu a parada por ociosidade",
+    );
     assert!(!publication.exists());
     let saved = Repository::open(&database)
         .unwrap()
@@ -2577,7 +2558,7 @@ fn http_cancel_preserves_other_columns_written_during_transition() {
          BEGIN UPDATE tasks SET iteration = 7 WHERE id = NEW.id; END;",
         )
         .unwrap();
-    let mut engine = Engine(server_command(&path).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(&path));
     let credential = wait_credential(&mut engine, &token_file(&path));
     let (status, body) = post_json(
         authority(&credential),
@@ -2696,7 +2677,7 @@ fn http_create_reports_id_if_process_cannot_start() {
 #[test]
 fn head_engine_returns_headers_without_a_body() {
     let dir = project();
-    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(dir.path()));
     let credential = wait_credential(&mut engine, &token_file(dir.path()));
     let addr = authority(&credential);
     for (host, padding, expected) in [
@@ -2757,7 +2738,9 @@ fn wait_credential(engine: &mut Engine, path: &std::path::Path) -> Value {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Ok(bytes) = fs::read(path) {
-            return serde_json::from_slice(&bytes).unwrap();
+            let credential = serde_json::from_slice(&bytes).unwrap();
+            engine.remember_token(&credential);
+            return credential;
         }
         assert!(engine.0.try_wait().unwrap().is_none());
         assert!(Instant::now() < deadline, "credencial não publicada");
@@ -2793,12 +2776,10 @@ fn exchange(addr: &str, line: &str, host: &str, headers: &str) -> (u16, Value) {
 fn workspace_tokens_are_isolated_and_web_requests_are_checked() {
     let first = project();
     let second = project();
-    let mut engine = Engine(
+    let mut engine = Engine::spawn(
         server_command(first.path())
             .arg("--workspace")
-            .arg(second.path())
-            .spawn()
-            .unwrap(),
+            .arg(second.path()),
     );
     let a = wait_credential(&mut engine, &token_file(first.path()));
     let b = wait_credential(&mut engine, &token_file(second.path()));
@@ -2912,7 +2893,7 @@ fn python_publication(
     owner: Option<u32>,
 ) -> (std::net::TcpListener, Value) {
     let path = token_file(root);
-    let mut previous = Engine(server_command(root).spawn().unwrap());
+    let mut previous = Engine(server_command(root).spawn().unwrap(), None, Vec::new());
     let mut record = wait_credential(&mut previous, &path);
     previous.0.kill().unwrap();
     previous.0.wait().unwrap();
@@ -2930,7 +2911,7 @@ fn python_publication(
 fn stale_python_publication_with_silent_reused_port_is_replaced() {
     let dir = project();
     let (_silent_listener, previous) = python_publication(dir.path(), None);
-    let mut engine = Engine(server_command(dir.path()).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(dir.path()));
     let path = token_file(dir.path());
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -2958,7 +2939,7 @@ fn slow_registration_does_not_block_another_workspace() {
     let second = project();
     let (silent_listener, previous) = python_publication(second.path(), Some(std::process::id()));
     silent_listener.set_nonblocking(true).unwrap();
-    let mut engine = Engine(server_command(first.path()).spawn().unwrap());
+    let mut engine = Engine::spawn(&mut server_command(first.path()));
     let path = token_file(first.path());
     let workspace = wait_credential(&mut engine, &path);
     let control = wait_credential(
@@ -3022,7 +3003,11 @@ fn slow_registration_does_not_block_another_workspace() {
 fn live_workspace_is_not_replaced_but_crashed_workspace_is() {
     let dir = project();
     let path = token_file(dir.path());
-    let mut first = Engine(server_command(dir.path()).spawn().unwrap());
+    let mut first = Engine(
+        server_command(dir.path()).spawn().unwrap(),
+        None,
+        Vec::new(),
+    );
     let old = wait_credential(&mut first, &path);
     let result = server_command(dir.path()).output().unwrap();
     assert!(!result.status.success());
@@ -3034,7 +3019,11 @@ fn live_workspace_is_not_replaced_but_crashed_workspace_is() {
     first.0.kill().unwrap();
     first.0.wait().unwrap();
     assert!(path.is_file());
-    let mut next = Engine(server_command(dir.path()).spawn().unwrap());
+    let mut next = Engine(
+        server_command(dir.path()).spawn().unwrap(),
+        None,
+        Vec::new(),
+    );
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Ok(bytes) = fs::read(&path) {

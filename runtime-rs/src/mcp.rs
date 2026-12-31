@@ -930,37 +930,66 @@ fn task_status(
         .transpose()?;
     let project = locate(project, args.workspace.as_deref())?;
     let database = workspace::database_path(&project);
-    let repo = Repository::open_read_only_with_timeout(&database, Duration::from_millis(50))?
-        .ok_or_else(|| Error::TaskNotFound(args.task_id.clone()))?;
-    repo.require(&args.task_id)?;
-    background::advance(&project, "");
     if args.wait_seconds.is_none() && args.cursor.is_none() && args.details.is_none() {
+        let repo = Repository::open_read_only(&database)?
+            .ok_or_else(|| Error::TaskNotFound(args.task_id.clone()))?;
+        repo.require(&args.task_id)?;
+        background::advance(&project, "");
         return view::status(&repo, &project, &args.task_id);
     }
     let deadline = Instant::now() + Duration::from_secs(seconds as u64);
     let mut baseline = previous;
+    let mut repo = None;
+    let mut advanced = false;
+    let interval = Duration::from_millis(50);
     loop {
         if stopped.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(Error::CancelRequested);
         }
-        let cursor = view::status_cursor(&repo, &project, &args.task_id)?;
-        let left = deadline.saturating_duration_since(Instant::now());
-        if cursor.ready()
-            || left.is_zero()
-            || baseline
-                .as_ref()
-                .is_some_and(|previous| previous != &cursor)
-        {
-            return view::status_with_cursor(
-                &repo,
-                &project,
-                &args.task_id,
-                &cursor,
-                args.details == Some(true),
-            );
+        let read = (|| -> Result<Option<Value>> {
+            if repo.is_none() {
+                repo = Some(
+                    Repository::open_read_only_with_timeout(&database, interval)?
+                        .ok_or_else(|| Error::TaskNotFound(args.task_id.clone()))?,
+                );
+            }
+            let repo = repo.as_ref().unwrap();
+            let cursor = view::status_cursor(repo, &project, &args.task_id)?;
+            if !advanced {
+                advanced = true;
+                // A fila usa uma conexão de escrita com prazo próprio; não bloqueie o status.
+                let project = project.clone();
+                thread::spawn(move || background::advance(&project, ""));
+            }
+            if cursor.ready()
+                || Instant::now() >= deadline
+                || baseline
+                    .as_ref()
+                    .is_some_and(|previous| previous != &cursor)
+            {
+                return view::status_with_cursor(
+                    repo,
+                    &project,
+                    &args.task_id,
+                    &cursor,
+                    args.details == Some(true),
+                )
+                .map(Some);
+            }
+            baseline.get_or_insert(cursor);
+            Ok(None)
+        })();
+        match read {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => (),
+            Err(error) if error.is_busy() && Instant::now() < deadline => (),
+            Err(error) => return Err(error),
         }
-        baseline.get_or_insert(cursor);
-        thread::sleep(left.min(Duration::from_millis(100)));
+        thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(interval),
+        );
     }
 }
 

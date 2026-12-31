@@ -420,6 +420,116 @@ fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
 }
 
 #[test]
+fn interrupted_mcp_status_suggests_cancel_without_a_recoverable_checkpoint() {
+    use orchestrator_runtime::{
+        checkpoint::{Checkpoint, Owner},
+        models::TaskRecord,
+        repository::Repository,
+        state::TaskState,
+        workspace::database_path,
+    };
+
+    for (iteration, checkpoint, expected) in [
+        (0, None, "orchestrator_resume"),
+        (1, None, "orchestrator_cancel"),
+        (1, Some(false), "orchestrator_cancel"),
+        (1, Some(true), "orchestrator_resume"),
+    ] {
+        let dir = project();
+        let path = dir.path();
+        let host = Server::start(vec![]);
+        let database = database_path(path);
+        fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let mut repo = Repository::open(&database).unwrap();
+        let mut task = TaskRecord::new("Tarefa interrompida", &path.to_string_lossy());
+        task.status = TaskState::Planning;
+        task.iteration = iteration;
+        repo.create(&task).unwrap();
+        let mut owner = Owner::claim(path, &task.id).unwrap();
+        owner.park();
+        drop(owner);
+        match checkpoint {
+            Some(true) => Checkpoint::default().save(path, &task.id).unwrap(),
+            Some(false) => fs::write(
+                database
+                    .with_file_name("runs")
+                    .join(format!("{}.json", task.id)),
+                b"{",
+            )
+            .unwrap(),
+            None => (),
+        }
+        let mut client = Client::open(command(path, &host.url));
+        let status = client.ok(
+            "orchestrator_status",
+            json!({"task_id": task.id, "wait_seconds": 0}),
+        );
+        assert_eq!(status["interrupted"], true, "{status}");
+        assert_eq!(status["next_action"], expected, "{status}");
+        assert!(
+            status["message"].as_str().unwrap().contains(expected),
+            "{status}"
+        );
+        assert!(host.finish().is_empty());
+    }
+}
+
+#[test]
+fn mcp_status_waits_through_an_exclusive_database_lock() {
+    use orchestrator_runtime::{
+        models::TaskRecord, repository::Repository, state::TaskState, workspace::database_path,
+    };
+    use std::sync::mpsc;
+
+    let dir = project();
+    let path = dir.path();
+    let host = Server::start(vec![]);
+    let database = database_path(path);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut task = TaskRecord::new("Consulta com banco ocupado", &path.to_string_lossy());
+    task.status = TaskState::Completed;
+    Repository::open(&database).unwrap().create(&task).unwrap();
+
+    for wait in [None, Some(10)] {
+        let writer = rusqlite::Connection::open(&database).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")
+            .unwrap();
+        let mut client = Client::open(command(path, &host.url));
+        let mut arguments = json!({"task_id": task.id});
+        if let Some(seconds) = wait {
+            arguments["wait_seconds"] = json!(seconds);
+        }
+        std::thread::scope(|scope| {
+            let (sent, issued) = mpsc::channel();
+            let (reply, received) = mpsc::channel();
+            scope.spawn(move || {
+                client.write(
+                    &json!({
+                        "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                        "params": {"name": "orchestrator_status", "arguments": arguments}
+                    })
+                    .to_string(),
+                );
+                sent.send(()).unwrap();
+                reply.send(client.receive()).unwrap();
+            });
+            issued.recv_timeout(Duration::from_secs(30)).unwrap();
+            let early = received.recv_timeout(Duration::from_millis(750));
+            writer.execute_batch("COMMIT").unwrap();
+            let response =
+                early.unwrap_or_else(|_| received.recv_timeout(Duration::from_secs(30)).unwrap());
+            assert_eq!(response["result"]["isError"], false, "{response}");
+            let status: Value =
+                serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(status["status"], "COMPLETED", "{status}");
+        });
+    }
+    assert!(host.finish().is_empty());
+}
+
+#[test]
 fn mcp_status_offers_opt_in_compact_responses_with_a_cursor() {
     let dir = project();
     let host = Server::holding(replies(), 0);
@@ -1730,6 +1840,133 @@ fn mcp_read_only_tools_work_without_creating_a_database() {
     assert!(!orchestrator_runtime::workspace::database_path(path).exists());
     let (reason, failed) = client.call("orchestrator_agents", json!({}));
     assert!(failed && reason.contains("missing.env"), "{reason}");
+}
+
+#[test]
+fn finished_baseline_is_saved_while_the_planner_is_still_running() {
+    use orchestrator_runtime::{
+        checkpoint::Checkpoint, repository::Repository, workspace::database_path,
+    };
+
+    let dir = project();
+    let path = dir.path();
+    fs::write(
+        path.join("package.json"),
+        r#"{"scripts":{"test":"node --version"}}"#,
+    )
+    .unwrap();
+    let host = Server::holding(replies(), 0);
+    let mut client = Client::open(command(path, &host.url));
+    let task = client.ok(
+        "orchestrator_run",
+        json!({"objective": "Grave o valor após a preparação"}),
+    );
+    let id = task["task_id"].as_str().unwrap();
+    wait_for("planejador ainda em andamento", || host.is_holding());
+    let database = database_path(path);
+    wait_for("a suíte de base terminou", || {
+        Repository::open(&database)
+            .unwrap()
+            .list_events(id)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "test_completed" && event.data["phase"] == "baseline:")
+    });
+    // O evento pode chegar pouco antes da troca atômica do arquivo.
+    wait_for(
+        "a suíte concluída foi gravada no ponto de retomada antes do plano",
+        || {
+            Checkpoint::load(path, id).unwrap().is_some_and(|saved| {
+                saved.plan.is_none() && saved.baseline_tests.len() == 1 && !saved.developed
+            })
+        },
+    );
+    host.release();
+    assert_delivered(path, id);
+    assert_eq!(host.finish().len(), replies().len());
+}
+
+#[test]
+fn resuming_preparation_reuses_the_plan_and_checks_whether_the_base_changed() {
+    use orchestrator_runtime::{
+        checkpoint::Checkpoint, repository::Repository, workspace::database_path,
+    };
+
+    for changed in [false, true] {
+        let dir = project();
+        let path = dir.path();
+        let control = tempfile::tempdir().unwrap();
+        let first = control.path().join("first");
+        let second = control.path().join("second");
+        let released = control.path().join("released");
+        fs::write(path.join(".gitignore"), "/.orchestrator/\n").unwrap();
+        fs::write(
+            path.join("package.json"),
+            r#"{"scripts":{"test":"node suite.cjs"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            path.join("suite.cjs"),
+            format!("const fs = require('node:fs'); if (!fs.existsSync('../valor.txt')) fs.appendFileSync({}, 'x');", json!(first),),
+        )
+        .unwrap();
+        // A segunda suíte npm precisa estar em outra subpasta, sem npm na raiz.
+        fs::create_dir(path.join("a")).unwrap();
+        fs::create_dir(path.join("b")).unwrap();
+        for name in ["package.json", "suite.cjs"] {
+            fs::rename(path.join(name), path.join("a").join(name)).unwrap();
+        }
+        fs::copy(path.join("a/package.json"), path.join("b/package.json")).unwrap();
+        fs::write(path.join("b/suite.cjs"), format!(
+            "const fs = require('node:fs'); if (!fs.existsSync('../valor.txt')) fs.appendFileSync({}, 'x'); const timer = setInterval(() => {{ if (fs.existsSync({})) clearInterval(timer); }}, 25);",
+            json!(second), json!(released),
+        )).unwrap();
+        git(path, &["init", "-q"]);
+        git(path, &["add", "--", ".gitignore", "a", "b"]);
+        git(path, &["commit", "-qm", "base"]);
+        let host = Server::start(replies());
+        let mut client = Client::open(command(path, &host.url));
+        let task = client.ok(
+            "orchestrator_run",
+            json!({"objective": "Grave o valor após a preparação"}),
+        );
+        let id = task["task_id"].as_str().unwrap();
+        wait_for("plano pronto e segunda suíte em andamento", || {
+            second.exists()
+                && Checkpoint::load(path, id).unwrap().is_some_and(|saved| {
+                    saved.plan.is_some() && saved.baseline_tests.len() == 1 && !saved.developed
+                })
+        });
+        let database = database_path(path);
+        wait_for("sinal com o PID do worker", || {
+            Repository::open(&database)
+                .unwrap()
+                .list_events(id)
+                .unwrap()
+                .iter()
+                .any(|event| event.kind == "loop_progress")
+        });
+        kill_worker(path, id);
+        fs::write(&released, "").unwrap();
+        if changed {
+            fs::write(path.join("mudanca.txt"), "mudança entre queda e retomada").unwrap();
+        }
+        wait_for("worker interrompido", || {
+            query(path, "status", id)["interrupted"] == true
+        });
+        client.ok("orchestrator_resume", json!({"task_id": id}));
+        assert_delivered(path, id);
+        assert_eq!(fs::read(&first).unwrap().len(), if changed { 2 } else { 1 });
+        assert_eq!(fs::read(&second).unwrap().len(), 2);
+        let result = query(path, "result", id);
+        assert_eq!(
+            result["warnings"]
+                .to_string()
+                .contains("Suítes de base descartadas"),
+            changed
+        );
+        assert_eq!(host.finish().len(), replies().len());
+    }
 }
 
 #[test]

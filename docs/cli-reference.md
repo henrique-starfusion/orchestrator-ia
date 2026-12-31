@@ -462,8 +462,8 @@ Resultado em `.orchestrator/agents/probe-results.json`.
 | 3 | Tarefa à espera de resposta |
 | 4 | ai-host não respondeu; no wrapper `orchestrator`, também indica que o runtime ou o PowerShell necessário não foi encontrado |
 | 5 | Comando indisponível no runtime Rust |
-| 130 | Operação interrompida por Ctrl+C |
 | 6 | `.orchestrator/VERSION` > `VERSION` do pacote |
+| 130 | Operação interrompida por Ctrl+C |
 
 ---
 

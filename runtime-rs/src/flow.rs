@@ -342,23 +342,41 @@ impl Flow<'_> {
                 task.id
             )));
         };
-        if let Some(start) = &done.start {
-            let changes = start.changes();
-            let files = changes.files.into_iter();
-            done.changed
-                .extend(files.filter(|f| !agent::is_runtime_state(f)));
-            done.warnings.extend(changes.warnings);
+        if let Some(preparation) = &mut done.preparation {
+            if !done.baseline_tests.is_empty()
+                && preparation.workspace.as_ref().is_none_or(|workspace| {
+                    let changes = workspace.changes();
+                    !workspace.is_available()
+                        || !changes.warnings.is_empty()
+                        || changes
+                            .files
+                            .iter()
+                            .any(|file| !agent::is_runtime_state(file))
+                })
+            {
+                done.baseline_tests.clear();
+                preparation.workspace = None;
+                done.warnings.insert("Suítes de base descartadas na retomada: o projeto mudou ou não foi possível confirmar que continua igual.".into());
+            }
+        } else {
+            if let Some(start) = &done.start {
+                let changes = start.changes();
+                let files = changes.files.into_iter();
+                done.changed
+                    .extend(files.filter(|f| !agent::is_runtime_state(f)));
+                done.warnings.extend(changes.warnings);
+            }
+            if !paused && !done.changed.is_empty() {
+                // O agente que caiu não chegou a dizer quem respondeu.
+                done.authors
+                    .insert(provider(&self.models.executor).to_owned());
+            }
+            done.warnings.insert(
+                "A tarefa foi interrompida e retomada: o que mudou no projeto nesse intervalo \
+                 conta como alteração dela."
+                    .into(),
+            );
         }
-        if !paused && !done.changed.is_empty() {
-            // O agente que caiu não chegou a dizer quem respondeu.
-            done.authors
-                .insert(provider(&self.models.executor).to_owned());
-        }
-        done.warnings.insert(
-            "A tarefa foi interrompida e retomada: o que mudou no projeto nesse intervalo \
-             conta como alteração dela."
-                .into(),
-        );
         // A volta interrompida recomeça. Um ponto antigo não diz qual é: em CORRECTING a
         // anterior já tinha terminado.
         let finished = done.finished_iterations.unwrap_or_else(|| {
@@ -519,47 +537,109 @@ impl Flow<'_> {
         let mut shown = models;
         crate::redact::value(&mut shown, Some(self.host.token()));
         self.event(run, "routing_decided", None, shown)?;
-        if run.resumed {
+        if run.resumed && run.done.preparation.is_none() {
             return Ok(());
         }
-        let suites = testing::discover_all(self.project);
+        let project = self.project;
+        let suites = testing::discover_all(project);
+        let pending: Vec<_> = suites
+            .iter()
+            .filter(|suite| {
+                !run.done
+                    .baseline_tests
+                    .iter()
+                    .any(|old| testing::matches_suite(project, suite, old))
+            })
+            .cloned()
+            .collect();
         let prompt = prompts::planner(&run.task, &run.analysis, &suites, &run.memories);
         let model = self.models.planner.clone();
-        // O que já falha antes da tarefa não é culpa dela (bug-065). As suítes rodam enquanto
-        // o planejador, que só lê, trabalha: as duas esperas viram uma.
-        let project = self.project;
+        let needs_plan = run.done.plan.is_none();
         let deadline = run.deadline;
         let suite_limit = self.policies.suite_timeout();
-        let id = run.task.id.as_str();
+        let id = run.task.id.clone();
         let mut test_repo = Repository::open(self.database)?;
         let stop = AtomicBool::new(false);
+        let token = self.host.token();
+        let started = run.started;
+        let spent_before = run.spent_before;
+        let mut saved = std::mem::take(&mut run.done);
+        saved.warnings.append(run.chain_warnings.get_mut());
+        saved.preparation.get_or_insert_with(Default::default);
+        saved.finished_iterations = Some(run.task.iteration);
+        saved.developed = false;
+        let partial = std::sync::Mutex::new(saved);
+        let save = |saved: &mut Checkpoint| {
+            saved.spent_seconds = spent_before + started.elapsed().as_secs();
+            saved.save(project, &id)
+        };
         let (attempt, tests) = std::thread::scope(|scope| {
             let tests = scope.spawn(|| {
                 testing::run(
                     project,
-                    &suites,
+                    &pending,
                     &[],
-                    deadline,
-                    suite_limit,
+                    testing::SuiteLimits {
+                        deadline,
+                        per_suite: suite_limit,
+                    },
                     &stop,
+                    token,
                     &mut |progress| {
-                        let phase = "baseline:";
-                        record_test_progress(&mut test_repo, id, progress, phase, &run.tracker)
+                        if let testing::Progress::Finished(result) = &progress {
+                            let mut saved = partial.lock().unwrap();
+                            saved.baseline_tests.push((*result).clone());
+                            saved.preparation.as_mut().unwrap().workspace =
+                                Some(Baseline::capture(project));
+                            save(&mut saved)?;
+                        }
+                        record_test_progress(
+                            &mut test_repo,
+                            &id,
+                            progress,
+                            "baseline:",
+                            &run.tracker,
+                        )
                     },
                 )
             });
-            let attempt = self.agent(run, Role::Planner, &model, &prompt, None);
+            let attempt = (|| {
+                if !needs_plan {
+                    return Ok(None);
+                }
+                let attempt = self.agent(run, Role::Planner, &model, &prompt, None)?;
+                if let Ok(text) = &attempt.result {
+                    let mut saved = partial.lock().unwrap();
+                    saved.plan = Some(crate::redact::multiline(text, Some(token)));
+                    save(&mut saved)?;
+                }
+                Ok::<_, Error>(Some(attempt))
+            })();
             if attempt.is_err() {
-                stop.store(true, Ordering::Relaxed); // a tarefa acabou aqui
+                stop.store(true, Ordering::Relaxed);
             }
-            let tests = tests.join();
             (
                 attempt,
-                tests.unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                tests
+                    .join()
+                    .unwrap_or_else(|p| std::panic::resume_unwind(p)),
             )
         });
+        let mut saved = partial.into_inner().unwrap();
+        saved.warnings.append(&mut run.done.warnings);
+        run.done = saved;
         let attempt = attempt?;
-        run.done.baseline_tests = tests?;
+        tests?;
+        let mut saved = std::mem::take(&mut run.done.baseline_tests);
+        run.done.baseline_tests = suites
+            .iter()
+            .filter_map(|suite| {
+                let index = saved
+                    .iter()
+                    .position(|old| testing::matches_suite(project, suite, old))?;
+                Some(saved.remove(index))
+            })
+            .collect();
         for result in &run.done.baseline_tests {
             self.report_test(result, "baseline:");
             if result.status == "timeout" {
@@ -571,17 +651,13 @@ impl Flow<'_> {
             }
         }
         // O plano ajuda, mas não é condição: sem ele o executor ainda tem os critérios.
-        let refined = match attempt.result {
-            Ok(text) => {
-                run.done.plan = Some(text.clone());
-                json!({"plan_refined": true, "plan_text": text})
-            }
-            Err(error) => {
-                run.done
-                    .warnings
-                    .insert(format!("Sem plano do modelo: {error}"));
-                json!({"plan_refined": false, "plan_refine_failure": error.to_string()})
-            }
+        let refined = if let Some(Err(error)) = attempt.map(|attempt| attempt.result) {
+            run.done
+                .warnings
+                .insert(format!("Sem plano do modelo: {error}"));
+            json!({"plan_refined": false, "plan_refine_failure": error.to_string()})
+        } else {
+            json!({"plan_refined": run.done.plan.is_some(), "plan_text": run.done.plan})
         };
         self.annotate(run, refined)?;
         let mut data = json!({"plan": run.task.plan});
@@ -603,6 +679,7 @@ impl Flow<'_> {
             // Depois das suítes de antes da tarefa: o que elas geram não é entrega.
             run.done.start = Some(Baseline::capture(self.project));
         }
+        run.done.preparation = None;
         run.done.finished_iterations = Some(run.task.iteration - 1);
         self.checkpoint(run)?;
         // Quando a tarefa parou no validador, o trabalho desta volta já está no disco.
@@ -858,9 +935,12 @@ impl Flow<'_> {
             self.project,
             &suites,
             &run.done.baseline_tests,
-            run.deadline,
-            self.policies.suite_timeout(),
+            testing::SuiteLimits {
+                deadline: run.deadline,
+                per_suite: self.policies.suite_timeout(),
+            },
             &AtomicBool::new(false),
+            self.host.token(),
             &mut |progress| {
                 record_test_progress(&mut self.repo, &run.task.id, progress, "", &run.tracker)?;
                 if let testing::Progress::Finished(result) = progress {
@@ -1812,6 +1892,7 @@ fn suite_events_are_stored_without_secrets() {
         duration_s: 1.0,
         stdout: String::new(),
         stderr: String::new(),
+        failure_excerpt: String::new(),
         status: "passed",
         discovery_source: suite.source.clone(),
         dir: suite.dir.clone(),

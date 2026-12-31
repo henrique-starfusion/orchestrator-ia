@@ -297,80 +297,183 @@ fn retry_accept(error: &io::Error) -> bool {
     false
 }
 
+#[cfg(test)]
+#[test]
+fn accept_tolerates_transient_unknown_errors_but_stops_on_persistent_errors() {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    enum Attempt {
+        Unknown,
+        Interrupted,
+        Idle,
+        Connected,
+    }
+    use Attempt::*;
+
+    let exercise = |attempts: &[Attempt], stop_after: Option<usize>| {
+        let origin = Instant::now();
+        let steps = Cell::new(0);
+        let mut warnings = Vec::new();
+        let result = accept_loop(
+            || stop_after == Some(steps.get()),
+            || {
+                let index = steps.get();
+                steps.set(index + 1);
+                match attempts[index] {
+                    Unknown => Err(io::Error::other("erro de accept simulado")),
+                    Interrupted => Err(io::ErrorKind::Interrupted.into()),
+                    Idle => Err(io::ErrorKind::WouldBlock.into()),
+                    Connected => Ok(()),
+                }
+            },
+            || origin + Duration::from_secs(steps.get() as u64),
+            || {},
+            |error| warnings.push(error.to_string()),
+        );
+        (result, warnings)
+    };
+
+    let (result, warnings) = exercise(&[Unknown, Idle, Unknown, Connected, Unknown, Idle], Some(6));
+    assert!(result.is_ok());
+    assert_eq!(warnings.len(), 3);
+
+    let (result, warnings) = exercise(
+        &[Unknown, Interrupted, Unknown, Unknown, Unknown, Unknown],
+        None,
+    );
+    assert_eq!(result.unwrap_err().to_string(), "erro de accept simulado");
+    assert_eq!(warnings.len(), 1);
+
+    let (result, warnings) = exercise(&[Unknown, Unknown], Some(2));
+    assert!(result.is_ok());
+    assert_eq!(warnings.len(), 1);
+}
+
+fn accept_loop(
+    stopping: impl Fn() -> bool,
+    mut attempt: impl FnMut() -> io::Result<()>,
+    now: impl Fn() -> Instant,
+    pause: impl Fn(),
+    mut warn: impl FnMut(&io::Error),
+) -> io::Result<()> {
+    let mut failing_since = None;
+    while !stopping() {
+        match attempt() {
+            Ok(()) => failing_since = None,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                failing_since = None;
+                pause();
+            }
+            Err(error) => {
+                if stopping() {
+                    return Ok(());
+                }
+                let time = now();
+                if failing_since.is_some_and(|start| time - start >= Duration::from_secs(5)) {
+                    return Err(error);
+                }
+                if !retry_accept(&error)
+                    && error.kind() != io::ErrorKind::Interrupted
+                    && failing_since.is_none()
+                {
+                    failing_since = Some(time);
+                    warn(&error);
+                }
+                if error.kind() != io::ErrorKind::Interrupted || failing_since.is_some() {
+                    pause();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn accept(listener: &TcpListener, engine: &Arc<Engine>) -> io::Result<()> {
     const MAX_CONNECTIONS: usize = 64;
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
     let mut rejected: Vec<(TcpStream, Instant)> = Vec::new();
-    let result = loop {
-        workers.retain(|worker| !worker.is_finished());
-        rejected.retain_mut(|(stream, deadline)| {
-            if Instant::now() >= *deadline {
-                return false;
-            }
-            match stream.read(&mut [0; 4096]) {
-                Ok(n) => n != 0,
-                Err(error) => matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ),
-            }
-        });
-        if engine.stopping.load(Ordering::Acquire) {
-            break Ok(());
-        }
-        match listener.accept() {
-            Ok((mut stream, _))
-                if workers
-                    .len()
-                    .saturating_sub(engine.websockets.load(Ordering::Acquire))
-                    >= MAX_CONNECTIONS =>
-            {
-                if stream.set_nonblocking(true).is_ok() {
-                    let mut prefix = [0; 5];
-                    let head_only =
-                        matches!(stream.peek(&mut prefix), Ok(5)) && &prefix == b"HEAD ";
-                    let result = http::send(
-                        &mut stream,
-                        http::Response::error(503, "too_many_connections"),
-                        Duration::from_millis(20),
-                        head_only,
-                    );
-                    if result.is_ok() {
-                        if rejected.len() == MAX_CONNECTIONS {
-                            rejected.remove(0);
-                        }
-                        rejected.push((stream, Instant::now() + Duration::from_millis(500)));
-                    }
+    let result = accept_loop(
+        || engine.stopping.load(Ordering::Acquire),
+        || {
+            workers.retain(|worker| !worker.is_finished());
+            rejected.retain_mut(|(stream, deadline)| {
+                if Instant::now() >= *deadline {
+                    return false;
                 }
-            }
-            Ok((stream, _)) => {
-                #[cfg(windows)]
+                match stream.read(&mut [0; 4096]) {
+                    Ok(n) => n != 0,
+                    Err(error) => matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ),
+                }
+            });
+            match listener.accept()? {
+                (mut stream, _)
+                    if workers
+                        .len()
+                        .saturating_sub(engine.websockets.load(Ordering::Acquire))
+                        >= MAX_CONNECTIONS =>
                 {
-                    use std::os::windows::io::AsRawSocket;
-                    use windows_sys::Win32::Foundation::{
-                        HANDLE_FLAG_INHERIT, SetHandleInformation,
-                    };
-
-                    // SAFETY: o socket pertence a esta thread e permanece aberto durante a chamada.
-                    let ok = unsafe {
-                        SetHandleInformation(stream.as_raw_socket() as _, HANDLE_FLAG_INHERIT, 0)
-                    };
-                    if ok == 0 {
-                        continue;
+                    if stream.set_nonblocking(true).is_ok() {
+                        let mut prefix = [0; 5];
+                        let head_only =
+                            matches!(stream.peek(&mut prefix), Ok(5)) && &prefix == b"HEAD ";
+                        let result = http::send(
+                            &mut stream,
+                            http::Response::error(503, "too_many_connections"),
+                            Duration::from_millis(20),
+                            head_only,
+                        );
+                        if result.is_ok() {
+                            if rejected.len() == MAX_CONNECTIONS {
+                                rejected.remove(0);
+                            }
+                            rejected.push((stream, Instant::now() + Duration::from_millis(500)));
+                        }
                     }
                 }
-                let engine = Arc::clone(engine);
-                if let Ok(worker) = thread::Builder::new().spawn(move || {
-                    serve_connection(stream, &engine);
-                }) {
-                    workers.push(worker);
+                (stream, _) => {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::io::AsRawSocket;
+                        use windows_sys::Win32::Foundation::{
+                            HANDLE_FLAG_INHERIT, SetHandleInformation,
+                        };
+
+                        // SAFETY: o socket pertence a esta thread e permanece aberto durante a chamada.
+                        let ok = unsafe {
+                            SetHandleInformation(
+                                stream.as_raw_socket() as _,
+                                HANDLE_FLAG_INHERIT,
+                                0,
+                            )
+                        };
+                        if ok == 0 {
+                            return Ok(());
+                        }
+                    }
+                    let engine = Arc::clone(engine);
+                    if let Ok(worker) = thread::Builder::new().spawn(move || {
+                        serve_connection(stream, &engine);
+                    }) {
+                        workers.push(worker);
+                    }
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
-            Err(error) if retry_accept(&error) => thread::sleep(Duration::from_millis(10)),
-            Err(error) => break Err(error),
-        }
-    };
+            Ok(())
+        },
+        Instant::now,
+        || thread::sleep(Duration::from_millis(10)),
+        |error| {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "accept: erro inesperado (codigo do sistema {:?}); tentando novamente: {error}",
+                error.raw_os_error()
+            );
+        },
+    );
     engine.stopping.store(true, Ordering::Release);
     for worker in workers {
         let _ = worker.join();

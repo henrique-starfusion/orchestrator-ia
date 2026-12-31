@@ -17,6 +17,211 @@ pub(crate) fn clean(text: &str) -> String {
         .replace("\r\n", "\n")
 }
 
+fn signal(line: &str) -> Option<usize> {
+    let trimmed = line.trim();
+    if trimmed.starts_with('✔')
+        || trimmed.starts_with('✓')
+        || trimmed.starts_with("PASS ")
+        || trimmed.starts_with("test result: ok")
+        || trimmed.ends_with(" ... ok")
+        || re!(r"^ok \d+\b|^not ok\b.*(?i:#\s*(?:TODO|SKIP)\b)").is_match(trimmed)
+    {
+        return None;
+    }
+    re!(r"\b[1-9]\d* (?:failed|failing|errors?)\b|\bFailed:\s*[1-9]\d*\b|^(?:#|ℹ) fail [1-9]\d*\b|^(?:--- FAIL:|FAIL(?:\s|:|$)|FAILED\s|ERROR\s|E\s{2,}|not ok\b|✖(?:\s|$)|failing tests:|error: (?:test failed|could not compile)|error\[E\d+\]|_{2,}\s+.+\s+_{2,}$|---- .* stdout ----$)|^Failed .+ \[.+\]$|^\d+\) \S|process didn't exit successfully|^(?:failures:|Summary of all failing tests)$|^error: [1-9]\d* targets? failed\b|\b(?:panicked|AssertionError)\b|\[ERRO\]|\.\.\. FAILED$|^●\s+|^[^\p{L}\p{N}]*Unhandled Errors\b")
+        .find(trimmed)
+        .filter(|_| trimmed != "● Console")
+        .map(|found| line.len() - line.trim_start().len() + found.start())
+}
+
+/// Contexto diagnóstico, separado da identificação usada para comparar falhas.
+pub(crate) fn excerpt(stdout: &str, stderr: &str, max: usize) -> String {
+    const CUT: &str = "[… saída omitida …]\n";
+    const LINE_CUT: &str = "…";
+    let mut excerpt = String::new();
+    for (label, stream) in [("stdout:\n", stdout), ("stderr:\n", stderr)] {
+        let lines: Vec<_> = stream.lines().collect();
+        let signals: Vec<_> = lines.iter().map(|line| signal(line)).collect();
+        if !signals.iter().any(Option::is_some) {
+            continue;
+        }
+        let budget =
+            if label.starts_with("stdout") && stderr.lines().any(|line| signal(line).is_some()) {
+                max / 2
+            } else {
+                max
+            };
+        if excerpt.len() + label.len() + 2 * CUT.len() >= budget {
+            continue;
+        }
+        excerpt.push_str(label);
+        let mut until = 0;
+        let mut candidates = Vec::new();
+        for (index, at) in signals.iter().enumerate() {
+            if at.is_some() {
+                until = index.saturating_add(9).min(lines.len());
+            }
+            if index < until
+                || signals[index..(index + 3).min(lines.len())]
+                    .iter()
+                    .any(Option::is_some)
+            {
+                candidates.push(index);
+            }
+        }
+        let render = |index: usize| {
+            let line = lines[index];
+            let start = line.ceil_char_boundary(signals[index].unwrap_or(0).saturating_sub(120));
+            let end = line.floor_char_boundary((start + 640).min(line.len()));
+            let prefix = if start == 0 { "" } else { LINE_CUT };
+            let suffix = if end == line.len() { "" } else { LINE_CUT };
+            format!("{prefix}{}{suffix}\n", &line[start..end])
+        };
+        // Prioritize actual failure lines over surrounding output. Alternate ends
+        // within each priority so a noisy first failure cannot hide every later one.
+        let mut selected = std::collections::BTreeMap::new();
+        let mut used = excerpt.len() + CUT.len();
+        for priority in [true, false] {
+            let mut rows = candidates
+                .iter()
+                .copied()
+                .filter(|&i| signals[i].is_some() == priority);
+            let mut front = true;
+            while let Some(index) = if front { rows.next() } else { rows.next_back() } {
+                front = !front;
+                let line = render(index);
+                let before = index == 0 || selected.contains_key(&(index - 1));
+                let after = index + 1 == lines.len() || selected.contains_key(&(index + 1));
+                let cost = used + line.len() + usize::from(!before && !after) * CUT.len()
+                    - usize::from(before && after) * CUT.len();
+                if cost <= budget {
+                    selected.insert(index, line);
+                    used = cost;
+                }
+            }
+        }
+        let mut covered = 0;
+        for (index, line) in selected {
+            if covered < index {
+                excerpt.push_str(CUT);
+            }
+            excerpt.push_str(&line);
+            covered = index + 1;
+        }
+        if covered < lines.len() {
+            excerpt.push_str(CUT);
+        }
+    }
+    excerpt
+}
+
+#[test]
+fn excerpt_recognizes_failure_formats_without_treating_zero_totals_as_failures() {
+    for line in [
+        "test module::case ... FAILED",
+        "---- module::case stdout ----",
+        "thread 'case' panicked at src/lib.rs:10",
+        "test result: FAILED. 1 failed; 0 ignored",
+        "error[E0425]: missing name",
+        "FAILED tests/test_example.py::test_example",
+        "ERROR tests/test_example.py",
+        "E   unexpected value",
+        "____ test_example ____",
+        "Failed Example.Test [5 ms]",
+        "Failed! - Failed: 1, Passed: 2",
+        "FAIL test/example.test.js",
+        "● Example › test",
+        "── Unhandled Errors ──",
+        "1 failing",
+        "  1) Example:",
+        "✖ Example",
+        "not ok 1 - Example",
+        "# fail 1",
+        "ℹ fail 1",
+        "FAIL: Example",
+        "--- FAIL: TestX (0.00s)",
+        "    --- FAIL: TestX/subtest (0.00s)",
+        "AssertionError: unexpected value",
+        "[ERRO] Example",
+    ] {
+        assert!(excerpt(line, "", 8000).contains(line), "{line}");
+    }
+    for line in [
+        "# fail 0",
+        "ℹ fail 0",
+        "0 failed, 10 passed",
+        "0 failing",
+        "Failed: 0",
+        "test result: ok. 0 failed",
+        "✔ Example with FAIL: in its title",
+        "ok 1 - FAIL: in its title",
+        "not ok 1 - Example # TODO later",
+        "not ok 1 - Example # SKIP disabled",
+        "● Console",
+    ] {
+        assert!(excerpt(line, "", 8000).is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn excerpt_preserves_later_nested_mocha_failure_after_long_stack() {
+    let input = format!(
+        "  2 failing\n\n  1) outer\n       inner\n         alpha:\n     Error: first failure\n{}\n  2) other\n       nested\n         beta:\n     TypeError: second failure reason\n{}",
+        "      at example (example.js:12:3)\n".repeat(16),
+        "unrelated output\n".repeat(600),
+    );
+    let shown = excerpt(&input, "", 8000);
+    for expected in [
+        "  1) outer\n       inner\n         alpha:\n     Error: first failure",
+        "  2) other\n       nested\n         beta:\n     TypeError: second failure reason",
+    ] {
+        assert!(shown.contains(expected), "missing {expected:?}: {shown}");
+    }
+}
+
+#[test]
+fn excerpt_preserves_go_failure_details_before_the_package_summary() {
+    let input = format!(
+        "=== RUN   TestFirst\n--- FAIL: TestFirst (0.00s)\n    first_test.go:12: unexpected value\n    --- FAIL: TestFirst/subtest (0.00s)\n        first_test.go:19: unexpected state\n--- FAIL: TestSecond (0.00s)\n    second_test.go:24: missing result\n{}FAIL\texample\t0.01s\nFAIL\n",
+        "unrelated output\n".repeat(600),
+    );
+    let shown = excerpt(&input, "", 8000);
+    for expected in [
+        "--- FAIL: TestFirst (0.00s)",
+        "first_test.go:12: unexpected value",
+        "    --- FAIL: TestFirst/subtest (0.00s)",
+        "first_test.go:19: unexpected state",
+        "--- FAIL: TestSecond (0.00s)",
+        "second_test.go:24: missing result",
+        "[… saída omitida …]",
+        "FAIL\texample\t0.01s",
+    ] {
+        assert!(shown.contains(expected), "missing {expected:?}: {shown}");
+    }
+}
+
+#[test]
+fn excerpt_merges_neighboring_windows_and_preserves_utf8_with_a_shared_budget() {
+    let input = format!(
+        "{}FAIL: first\nshared context\n[ERRO] second\n{}",
+        "unrelated\n".repeat(20),
+        "unrelated\n".repeat(20),
+    );
+    let shown = excerpt(&input, "", 8000);
+    assert_eq!(shown.matches("shared context").count(), 1);
+    assert_eq!(shown.matches("saída omitida").count(), 2);
+    let large = format!(
+        "{}AssertionError: motivo{}",
+        "🧪".repeat(500),
+        "á".repeat(600)
+    );
+    let shown = excerpt(&large, "FAIL: stderr", 1600);
+    assert!(shown.len() <= 1600);
+    assert!(shown.contains("AssertionError: motivo"));
+    assert!(shown.contains("FAIL: stderr"));
+    assert!(shown.contains('…'));
+}
+
 pub(crate) fn digest(stdout: &str, stderr: &str) -> String {
     let mut hash = Sha256::new();
     for stream in [stdout, stderr] {

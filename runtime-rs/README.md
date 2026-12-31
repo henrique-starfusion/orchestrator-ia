@@ -156,7 +156,10 @@ para não perder mudanças entre consultas. A espera termina quando o estado,
 o estágio ou a volta muda, a tarefa para ou pede resposta, ou o prazo vence.
 Sinais de vida e passos comuns não encerram a espera. São permitidas até oito
 esperas simultâneas por servidor MCP. Use `details: true` para incluir a cadeia
-e os últimos passos; sem os parâmetros novos, o formato antigo é preservado.
+e os últimos passos; sem os parâmetros novos, o formato e a espera padrão do SQLite
+são preservados. Durante uma espera, bloqueios transitórios do SQLite são tentados
+novamente até o prazo. Para uma tarefa interrompida, `next_action` indica se é
+possível retomar ou se é preciso cancelar.
 Se `orchestrator_run` avisar que a tarefa pode cair com a sessão, use
 `orchestrator_resume` caso isso aconteça.
 
@@ -274,7 +277,11 @@ não são mostrados; o relato fica em `task result`.
    ambas as fases, cada suíte tem o prazo de `agent_timeout_by_role.tester`
    em `policies.json` (600 segundos por padrão), limitado pelo prazo restante da tarefa.
    O resultado e o pedido ao validador indicam as suítes interrompidas pelo prazo
-   (`not_finished`) e o tempo gasto.
+   (`not_finished`) e o tempo gasto. Para suítes com falha, o runtime guarda,
+   além do final da saída, trechos limitados em torno das linhas de falha.
+   Os segredos são ocultados antes do recorte. Os trechos ficam no resultado
+   e, para falhas bloqueantes, chegam ao validador e ao corretor sem mudar
+   a comparação com a base.
 4. **Validar**: um modelo de outro provedor lê o resultado, o diff e a saída dos testes.
 5. **Corrigir**: suíte quebrada ou reprovação volta ao executor e repete 3 e 4, até
    aprovar ou chegar ao limite de voltas.
@@ -322,7 +329,12 @@ conta o tempo gasto antes da pergunta, mas não o tempo de espera pela resposta.
 Depois de registrado o ponto de retomada e a parada, a tarefa pode ser retomada
 ou cancelada mesmo se a publicação do evento ou do resultado falhar.
 O `resume` depois da queda do próprio
-processo não devolve. Se a parada foi no validador, a retomada roda as suítes de
+processo não devolve os recomeços. Antes da primeira alteração, o runtime
+salva o plano e cada suíte de base assim que ficam prontos. Ao retomar,
+reutiliza o plano e roda apenas as suítes pendentes, incluindo qualquer suíte
+interrompida pela queda. Se o projeto mudou ou não foi possível confirmar que
+continua igual, descarta os resultados da base, avisa e roda todas as suítes.
+Se a parada foi no validador, a retomada roda as suítes de
 novo e valida, sem chamar o executor. A tarefa para mesmo que o prazo restante já não
 baste para outra conversa; nesse caso, é o `resume` que a encerra, com
 `maximum_duration_seconds`. Se o processo cair durante a retomada, a próxima continua
@@ -432,6 +444,11 @@ No shutdown, se nenhuma tarefa estiver ativa e restar fila, o 202 inclui `queued
 As credenciais ficam em `.orchestrator/runtime/engine-server.json`, uma por projeto, e `engine-server-control.json`, somente no primeiro projeto. Os arquivos são removidos no encerramento normal. Se um arquivo antigo do Python apontar para um PID reutilizado por outro programa, confirme que nenhum Engine Server atende o projeto e apague apenas `.orchestrator/runtime/engine-server.json` desse projeto.
 
 O primeiro projeto fornece a política `engine_server_idle_timeout_seconds`: o padrão é 1800; um valor negativo desliga a parada por ociosidade. A atividade no banco é amostrada em intervalos de 100 ms a 5 s, conforme o prazo configurado. Um WebSocket aberto conta como atividade, mas não bloqueia o shutdown explícito.
+
+Se `accept` retorna um erro inesperado, o servidor registra um aviso no stderr
+com o código do sistema e tenta de novo. Ele só encerra com erro se a sequência
+persistir por cinco segundos sem uma conexão aceita nem `WouldBlock`. Um pedido
+de parada continua sendo atendido durante as tentativas.
 
 O servidor usa `httparse` com `std::net` e fecha a conexão após uma requisição. Limita o cabeçalho a 16 KiB e 64 campos, a leitura a 10 segundos e o corpo a 64 KiB (2 MiB apenas em `POST /v1/tasks`). Acima de 64 conexões simultâneas, responde 503 `too_many_connections`.
 

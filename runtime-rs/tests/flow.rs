@@ -1858,6 +1858,58 @@ fn a_new_failure_blocks_with_the_same_exit_code() {
 }
 
 #[test]
+fn failure_context_survives_long_suite_output() {
+    let dir = project();
+    let fixture = tempfile::NamedTempFile::new().unwrap();
+    let private = fixture.path().file_name().unwrap().to_str().unwrap();
+    let first_fragment = format!("{private}-primeira");
+    let second_fragment = format!("{private}-segunda");
+    let secret_line = json!(format!("secret: '{first_fragment}\n{second_fragment}'"));
+    node_suite(
+        dir.path(),
+        &format!(
+            "if (require('node:fs').existsSync('quebrado.txt')) {{ console.log('FAIL: teste de integração'); console.log({secret_line}); console.log('motivo no meio da suíte'); console.log('ruído\\n'.repeat(3000)); process.exitCode = 1; }}"
+        ),
+    );
+    let mut request = task(dir.path(), "Grave quebrado.txt e confira a suíte");
+    request.constraints.maximum_iterations = 2;
+    let (result, bodies) = start(
+        dir.path(),
+        request,
+        models(),
+        vec![
+            text("plano"),
+            write("quebrado.txt", "1"),
+            done(),
+            verdict(false, &["a suíte não passou"]),
+            write("quebrado.txt", "2"),
+            done(),
+            verdict(false, &["a suíte continua falhando"]),
+        ],
+        &mut |_| {},
+    );
+    let summary = result.unwrap();
+    let reason = "motivo no meio da suíte";
+    assert!(!summary.tests[0].stdout.contains(reason));
+    let check = |shown: &str| {
+        assert!(shown.contains(reason));
+        assert!(shown.contains("secret: ***"));
+        assert!(!shown.contains(private));
+    };
+    check(prompt(&bodies[3]));
+    check(prompt(&bodies[4]));
+    let artifacts = Repository::open(&database_path(dir.path()))
+        .unwrap()
+        .list_artifacts(&summary.task.id)
+        .unwrap();
+    let saved = artifacts
+        .iter()
+        .find(|artifact| artifact.kind == "task_result")
+        .unwrap();
+    check(saved.meta["tests"][0]["failure_excerpt"].as_str().unwrap());
+}
+
+#[test]
 fn named_failures_are_compared_before_output_is_truncated() {
     let dir = project();
     node_suite(
