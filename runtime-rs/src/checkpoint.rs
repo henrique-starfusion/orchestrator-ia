@@ -22,7 +22,7 @@ use std::{
 #[derive(Default, Deserialize, Serialize)]
 pub struct Checkpoint {
     pub plan: Option<String>,
-    /// Preparacao ainda nao concluida antes da primeira alteracao.
+    /// Preparação ainda não concluída antes da primeira alteração.
     #[serde(default)]
     pub(crate) preparation: Option<Preparation>,
     /// Estado do git antes da primeira alteração; base do diff do validador.

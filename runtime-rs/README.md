@@ -277,11 +277,15 @@ não são mostrados; o relato fica em `task result`.
    ambas as fases, cada suíte tem o prazo de `agent_timeout_by_role.tester`
    em `policies.json` (600 segundos por padrão), limitado pelo prazo restante da tarefa.
    O resultado e o pedido ao validador indicam as suítes interrompidas pelo prazo
-   (`not_finished`) e o tempo gasto. Para suítes com falha, o runtime guarda,
-   além do final da saída, trechos limitados em torno das linhas de falha.
-   Os segredos são ocultados antes do recorte. Os trechos ficam no resultado
-   e, para falhas bloqueantes, chegam ao validador e ao corretor sem mudar
-   a comparação com a base.
+   (`not_finished`) e o tempo gasto. Para suítes que falham ou excedem o prazo,
+   o runtime guarda o final da saída e trechos em torno de falhas reconhecidas,
+   incluindo diagnósticos de compilação e testes do .NET (em inglês e português)
+   e do Angular (TypeScript e Karma). Se nenhum trecho for identificado, o
+   validador e o corretor recebem o aviso e o final da saída disponível.
+   A leitura é limitada a 32 MiB por fluxo (stdout e stderr). Acima desse teto,
+   o runtime lê apenas o começo e o fim, descarta as linhas parciais nas bordas
+   do corte, registra o corte e não usa a saída para comparar falhas com a base.
+   Os segredos são ocultados antes de montar o trecho persistido.
 4. **Validar**: um modelo de outro provedor lê o resultado, o diff e a saída dos testes.
 5. **Corrigir**: suíte quebrada ou reprovação volta ao executor e repete 3 e 4, até
    aprovar ou chegar ao limite de voltas.

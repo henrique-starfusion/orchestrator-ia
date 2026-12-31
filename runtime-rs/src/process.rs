@@ -22,6 +22,8 @@ pub struct Output {
     pub timed_out: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    pub(crate) stdout_cut: Option<usize>,
+    pub(crate) stderr_cut: Option<usize>,
 }
 
 impl Output {
@@ -115,6 +117,32 @@ pub fn run_watched(
     limit: Duration,
     keep_last: Option<u64>,
     stop: &AtomicBool,
+    watch: Option<&mut Watch<'_>>,
+) -> io::Result<Output> {
+    run_with_capture(command, limit, Capture::Tail(keep_last), stop, watch)
+}
+
+pub(crate) fn run_bounded(
+    command: &mut Command,
+    limit: Duration,
+    cap: u64,
+    stop: &AtomicBool,
+    watch: &mut Watch<'_>,
+) -> io::Result<Output> {
+    run_with_capture(command, limit, Capture::Ends(cap), stop, Some(watch))
+}
+
+#[derive(Clone, Copy)]
+enum Capture {
+    Tail(Option<u64>),
+    Ends(u64),
+}
+
+fn run_with_capture(
+    command: &mut Command,
+    limit: Duration,
+    capture: Capture,
+    stop: &AtomicBool,
     mut watch: Option<&mut Watch<'_>>,
 ) -> io::Result<Output> {
     let (mut out, out_tail) = output_file(watch.is_some())?;
@@ -152,21 +180,79 @@ pub fn run_watched(
         let pause = (elapsed / 20).clamp(Duration::from_millis(1), Duration::from_millis(100));
         sleep(pause.min(limit - elapsed));
     };
+    let read = |file: &mut File| match capture {
+        Capture::Ends(cap) => read_ends(file, cap),
+        Capture::Tail(keep_last) => read_back(file, keep_last).map(|bytes| (bytes, None)),
+    };
+    let (stdout, stdout_cut) = read(&mut out)?;
+    let (stderr, stderr_cut) = read(&mut err)?;
     Ok(Output {
         code,
         timed_out,
-        stdout: read_back(&mut out, keep_last)?,
-        stderr: read_back(&mut err, keep_last)?,
+        stdout,
+        stderr,
+        stdout_cut,
+        stderr_cut,
     })
+}
+
+fn read_ends(file: &mut File, limit: u64) -> io::Result<(Vec<u8>, Option<usize>)> {
+    let size = file.metadata()?.len();
+    if size <= limit {
+        return read_range(file, 0, size).map(|bytes| (bytes, None));
+    }
+    let head_size = limit / 2;
+    let tail_size = limit - head_size;
+    let mut head = read_range(file, 0, head_size)?;
+    let tail = read_range(file, size - tail_size, tail_size)?;
+    // Não mostrar linhas parciais nas bordas do corte: elas podem conter segredos.
+    head.truncate(head.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1));
+    let cut = head.len();
+    if let Some(first_end) = tail.iter().position(|&b| b == b'\n') {
+        head.extend_from_slice(&tail[first_end + 1..]);
+    }
+    Ok((head, Some(cut)))
+}
+
+#[test]
+fn bounded_output_keeps_both_ends_without_partial_lines() {
+    use std::io::Write;
+
+    let mut file = tempfile::tempfile().unwrap();
+    let head = b"FAIL: primeira ponta\n";
+    let tail = b"FAIL: segunda ponta\n";
+    file.write_all(head).unwrap();
+    file.write_all(&vec![b'x'; 8192]).unwrap();
+    file.write_all(b"\n").unwrap();
+    file.write_all(tail).unwrap();
+
+    let (bytes, cut) = read_ends(&mut file, 2048).unwrap();
+    assert!(
+        bytes.len() <= 2048,
+        "a leitura devolveu {} bytes",
+        bytes.len()
+    );
+    assert_eq!(cut, Some(head.len()));
+    let (first, last) = bytes.split_at(cut.unwrap());
+    assert_eq!(first, head);
+    assert_eq!(last, tail);
+
+    let (bytes, cut) = read_ends(&mut file, 16384).unwrap();
+    assert_eq!(cut, None);
+    assert_eq!(bytes.len(), head.len() + 8193 + tail.len());
 }
 
 fn read_back(file: &mut File, keep_last: Option<u64>) -> io::Result<Vec<u8>> {
     let size = file.metadata()?.len();
     let start = keep_last.map_or(0, |keep| size.saturating_sub(keep));
+    read_range(file, start, size - start)
+}
+
+fn read_range(file: &mut File, start: u64, len: u64) -> io::Result<Vec<u8>> {
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     // `take`: um neto ainda vivo pode continuar escrevendo no arquivo.
-    file.take(size - start).read_to_end(&mut bytes)?;
+    file.take(len).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 

@@ -961,6 +961,16 @@ fn websocket_without_pong_does_not_keep_server_alive() {
     let mut engine = Engine::spawn(&mut server_command(dir.path()));
     let credential = wait_credential(&mut engine, &token_file(dir.path()));
     let mut socket = connect_events(&credential, 0);
+    let control = wait_credential(
+        &mut engine,
+        &token_file(dir.path()).with_file_name("engine-server-control.json"),
+    );
+    assert!(
+        engine
+            .2
+            .iter()
+            .any(|saved| Some(saved.as_str()) == control["token"].as_str())
+    );
     assert!(matches!(
         socket.read().unwrap(),
         tungstenite::Message::Ping(_)

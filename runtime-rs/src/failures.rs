@@ -20,6 +20,13 @@ pub(crate) fn clean(text: &str) -> String {
 fn signal(line: &str) -> Option<usize> {
     let trimmed = line.trim();
     if trimmed.starts_with('✔')
+        || trimmed.starts_with('√')
+        || trimmed.starts_with("--- PASS:")
+        // Cabeçalhos do node:test descrevem nomes, não resultados.
+        || trimmed.starts_with("# Subtest:")
+        || trimmed.starts_with('▶')
+        || re!(r"(?i)^(?:Passed|Aprovado)\s+.+\s+\[[^\]]+\]$").is_match(trimmed)
+        || re!(r"(?i)(?:::| > ).*\sPASSED(?:\s+\[\s*\d+%\])?$").is_match(trimmed)
         || trimmed.starts_with('✓')
         || trimmed.starts_with("PASS ")
         || trimmed.starts_with("test result: ok")
@@ -27,6 +34,23 @@ fn signal(line: &str) -> Option<usize> {
         || re!(r"^ok \d+\b|^not ok\b.*(?i:#\s*(?:TODO|SKIP)\b)").is_match(trimmed)
     {
         return None;
+    }
+    // Contadores positivos prevalecem sobre outros contadores zerados na mesma linha.
+    let count = re!(r"(?i)\b[1-9]\d*\s+(?:failed|failing|errors?|erros?)\b|\b(?:failed|com falha|fail):\s*[1-9]\d*\b").find(trimmed);
+    let offset = line.len() - line.trim_start().len();
+    if let Some(found) = count {
+        return Some(offset + found.start());
+    }
+    // Não confundir um total com o nome de um teste que termina em `0`.
+    if re!(r"(?i)^(?:fail(?:ed)?\s*:?\s+0|fail(?:ed)?:\s*0)\b|(?:^|[,(;:]|\b\d+\s+passed\s+)\s*0\s+FAILED\b")
+        .is_match(trimmed)
+    {
+        return None;
+    }
+    let diagnostic = re!(r"(?i)\berror\]?\s+[a-z]+\d+:|^(?:error:|npm (?:err!(?:\s|$)|error\b)|traceback \(most recent call last\):|(?:failed|com falha)\s+.+\s+\[[^\]]+\]$)|^[✖✘✗✕×](?:\s|$)|\bFAILED\.?$").find(trimmed)
+        .or_else(|| re!(r"^(?:[\w.]+)?(?:Error|Exception):").find(trimmed));
+    if let Some(found) = diagnostic {
+        return Some(offset + found.start());
     }
     re!(r"\b[1-9]\d* (?:failed|failing|errors?)\b|\bFailed:\s*[1-9]\d*\b|^(?:#|ℹ) fail [1-9]\d*\b|^(?:--- FAIL:|FAIL(?:\s|:|$)|FAILED\s|ERROR\s|E\s{2,}|not ok\b|✖(?:\s|$)|failing tests:|error: (?:test failed|could not compile)|error\[E\d+\]|_{2,}\s+.+\s+_{2,}$|---- .* stdout ----$)|^Failed .+ \[.+\]$|^\d+\) \S|process didn't exit successfully|^(?:failures:|Summary of all failing tests)$|^error: [1-9]\d* targets? failed\b|\b(?:panicked|AssertionError)\b|\[ERRO\]|\.\.\. FAILED$|^●\s+|^[^\p{L}\p{N}]*Unhandled Errors\b")
         .find(trimmed)
@@ -41,7 +65,20 @@ pub(crate) fn excerpt(stdout: &str, stderr: &str, max: usize) -> String {
     let mut excerpt = String::new();
     for (label, stream) in [("stdout:\n", stdout), ("stderr:\n", stderr)] {
         let lines: Vec<_> = stream.lines().collect();
-        let signals: Vec<_> = lines.iter().map(|line| signal(line)).collect();
+        let karma_progress =
+            |line: &str| re!(r"(?i)\bExecuted\s+\d+\s+of\s+\d+\s+\(\d+\s+FAILED\)").is_match(line);
+        let last_progress = lines.iter().rposition(|line| karma_progress(line));
+        let signals: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| {
+                if Some(index) != last_progress && karma_progress(line) {
+                    None
+                } else {
+                    signal(line)
+                }
+            })
+            .collect();
         if !signals.iter().any(Option::is_some) {
             continue;
         }
@@ -71,7 +108,12 @@ pub(crate) fn excerpt(stdout: &str, stderr: &str, max: usize) -> String {
         }
         let render = |index: usize| {
             let line = lines[index];
-            let start = line.ceil_char_boundary(signals[index].unwrap_or(0).saturating_sub(120));
+            let start = line.ceil_char_boundary(
+                signals[index]
+                    .unwrap_or(0)
+                    .saturating_sub(120)
+                    .min(line.len().saturating_sub(640)),
+            );
             let end = line.floor_char_boundary((start + 640).min(line.len()));
             let prefix = if start == 0 { "" } else { LINE_CUT };
             let suffix = if end == line.len() { "" } else { LINE_CUT };
@@ -143,6 +185,30 @@ fn excerpt_recognizes_failure_formats_without_treating_zero_totals_as_failures()
         "    --- FAIL: TestX/subtest (0.00s)",
         "AssertionError: unexpected value",
         "[ERRO] Example",
+        "Program.cs(10,5): error CS1002: ; expected",
+        "error MSB4018: mensagem",
+        "error NETSDK1045: SDK incompatível",
+        "error NU1101: pacote ausente",
+        "Error NG8001: elemento desconhecido",
+        "1 Error(s)",
+        "1 Erro(s)",
+        "Com falha Exemplo.Teste [5 ms]",
+        "Com falha! – Com falha: 1, Aprovado: 2",
+        "Com falha: 0; 1 Error(s)",
+        "Error: src/app/a.ts:3:1 - error TS2304: Cannot find name",
+        "✘ [ERROR] TS2304: Cannot find name",
+        "Chrome Headless 120.0 (Linux) AppComponent should create FAILED",
+        "AppComponent should return 0 FAILED",
+        "ExampleTest > rejectsInvalidInput FAILED",
+        "Executed 3 of 5 (1 FAILED) (0.1 secs)",
+        "Traceback (most recent call last):",
+        "ValueError: motivo",
+        "× soma 3ms",
+        "✕ soma (3 ms)",
+        "error: cannot find crate",
+        "npm ERR! code 1",
+        "BUILD FAILED",
+        "Build FAILED.",
     ] {
         assert!(excerpt(line, "", 8000).contains(line), "{line}");
     }
@@ -158,6 +224,25 @@ fn excerpt_recognizes_failure_formats_without_treating_zero_totals_as_failures()
         "not ok 1 - Example # TODO later",
         "not ok 1 - Example # SKIP disabled",
         "● Console",
+        "0 Error(s)",
+        "0 Erro(s)",
+        "Com falha: 0",
+        "0 FAILED",
+        "TOTAL: 0 FAILED",
+        "Tests: 0 failed",
+        "5 passed 0 failed",
+        "# Subtest: mostra BUILD FAILED",
+        "▶ quando o build FAILED",
+        "Executed 3 of 5 (0 FAILED) (0.1 secs)",
+        "FAIL: 0",
+        "FAIL 0",
+        "FAILED: 0",
+        "√ mensagem error CS1002: exemplo",
+        "--- PASS: Test1 with 1 error",
+        "Passed Example.with 1 error [5 ms]",
+        "Aprovado Exemplo.Com falha: 1 [5 ms]",
+        "tests/test_example.py::test_1 error PASSED [100%]",
+        "ExampleTest > test 1 error PASSED",
     ] {
         assert!(excerpt(line, "", 8000).is_empty(), "{line}");
     }

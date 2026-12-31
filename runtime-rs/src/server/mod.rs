@@ -338,6 +338,26 @@ fn accept_tolerates_transient_unknown_errors_but_stops_on_persistent_errors() {
     assert!(result.is_ok());
     assert_eq!(warnings.len(), 3);
 
+    let tolerated = [
+        Unknown,
+        Interrupted,
+        Interrupted,
+        Interrupted,
+        Interrupted,
+        Interrupted,
+        Interrupted,
+        Interrupted,
+    ];
+    let (result, warnings) = exercise(&tolerated, Some(tolerated.len()));
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(warnings.len(), 1);
+
+    let mut recurring = tolerated.to_vec();
+    recurring.push(Unknown);
+    let (result, warnings) = exercise(&recurring, None);
+    assert_eq!(result.unwrap_err().to_string(), "erro de accept simulado");
+    assert_eq!(warnings.len(), 1);
+
     let (result, warnings) = exercise(
         &[Unknown, Interrupted, Unknown, Unknown, Unknown, Unknown],
         None,
@@ -369,24 +389,38 @@ fn accept_loop(
                 if stopping() {
                     return Ok(());
                 }
-                let time = now();
-                if failing_since.is_some_and(|start| time - start >= Duration::from_secs(5)) {
-                    return Err(error);
+                if retry_accept(&error) {
+                    if error.kind() != io::ErrorKind::Interrupted || failing_since.is_some() {
+                        pause();
+                    }
+                    continue;
                 }
-                if !retry_accept(&error)
-                    && error.kind() != io::ErrorKind::Interrupted
-                    && failing_since.is_none()
-                {
+                let time = now();
+                if let Some(start) = failing_since {
+                    if time - start >= Duration::from_secs(5) {
+                        return Err(error);
+                    }
+                } else {
                     failing_since = Some(time);
                     warn(&error);
                 }
-                if error.kind() != io::ErrorKind::Interrupted || failing_since.is_some() {
-                    pause();
-                }
+                pause();
             }
         }
     }
     Ok(())
+}
+
+fn accept_warning(error: &io::Error) -> String {
+    format!(
+        "accept: erro inesperado (código do sistema {:?}); tentando novamente: {error}",
+        error.raw_os_error()
+    )
+}
+
+#[test]
+fn accept_warning_uses_accented_portuguese() {
+    assert!(accept_warning(&io::Error::other("simulado")).contains("código do sistema"));
 }
 
 fn accept(listener: &TcpListener, engine: &Arc<Engine>) -> io::Result<()> {
@@ -467,11 +501,7 @@ fn accept(listener: &TcpListener, engine: &Arc<Engine>) -> io::Result<()> {
         Instant::now,
         || thread::sleep(Duration::from_millis(10)),
         |error| {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "accept: erro inesperado (codigo do sistema {:?}); tentando novamente: {error}",
-                error.raw_os_error()
-            );
+            let _ = writeln!(io::stderr().lock(), "{}", accept_warning(error));
         },
     );
     engine.stopping.store(true, Ordering::Release);

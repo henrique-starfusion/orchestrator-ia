@@ -1910,6 +1910,166 @@ fn failure_context_survives_long_suite_output() {
 }
 
 #[test]
+fn dotnet_and_angular_failure_context_reaches_corrector() {
+    let noise = "  Preparando unidade fictícia para verificação\n".repeat(450);
+    let karma_name = format!(
+        "AppComponent should {}return 0",
+        "preserve the diagnostic and ".repeat(6)
+    );
+    let progress = (2..=350)
+        .map(|count| {
+            format!(
+                "Chrome Headless 120.0 (Linux): Executed {count} of 350 (1 FAILED) (0.1 secs)\n"
+            )
+        })
+        .collect::<String>();
+    let cases = [
+        (
+            "dotnet build",
+            format!(
+                "MSBuild version 17.0\n  Determining projects to restore...\n  All projects are up-to-date for restore.\n{noise}Program.cs(10,5): error CS1002: ; expected\n{noise}Build FAILED.\nProgram.cs(10,5): error CS1002: ; expected\n    0 Warning(s)\n    1 Error(s)\nTime Elapsed 00:00:03.00\n"
+            ),
+            "Program.cs(10,5): error CS1002",
+            "; expected",
+        ),
+        (
+            "dotnet test en",
+            format!(
+                "Test run for Samples.Tests.dll\nStarting test execution, please wait...\nA total of 1 test files matched the specified pattern.\n{noise}  Failed Samples.Tests.RejectsInput [5 ms]\n  Error Message:\n   Expected valid input\n  Stack Trace:\n   at Samples.Tests.RejectsInput()\n{noise}Failed! - Failed: 1, Passed: 2, Skipped: 0, Total: 3, Duration: 30 ms\n"
+            ),
+            "Samples.Tests.RejectsInput",
+            "Expected valid input",
+        ),
+        (
+            "dotnet test pt",
+            format!(
+                "Execução de teste para Amostra.Testes.dll\nIniciando execução de teste, aguarde...\n1 arquivo de teste correspondeu ao padrão especificado.\n{noise}  Com falha Amostra.Testes.RejeitaEntrada [5 ms]\n  Mensagem de erro:\n   A entrada deveria ser válida\n  Rastreamento de pilha:\n   em Amostra.Testes.RejeitaEntrada()\n{noise}Com falha! – Com falha: 1, Aprovado: 2, Ignorado: 0, Total: 3, Duração: 30 ms\n"
+            ),
+            "Amostra.Testes.RejeitaEntrada",
+            "A entrada deveria ser válida",
+        ),
+        (
+            "ng build",
+            format!(
+                "❯ Building...\n{noise}✘ [ERROR] TS2304: Cannot find name 'missing'\n    src/app/a.ts:3:1:\n      3 │ missing();\n        ╵ ~~~~~~~\n{noise}Application bundle generation failed. [1.234 seconds]\n"
+            ),
+            "src/app/a.ts:3:1",
+            "TS2304: Cannot find name",
+        ),
+        (
+            "ng test",
+            format!(
+                "✔ Browser application bundle generation complete.\nKarma server started\nLaunching browsers ChromeHeadless\n{noise}Chrome Headless 120.0 (Linux) {karma_name} FAILED\n    Expected 1 to be 0.\n    at UserContext.apply (src/app/app.component.spec.ts:12:3)\n{progress}{noise}TOTAL: 1 FAILED, 349 SUCCESS\n"
+            ),
+            karma_name.as_str(),
+            "Expected 1 to be 0.",
+        ),
+    ];
+    for (label, output, name, reason) in cases {
+        let dir = project();
+        let output = json!(output);
+        node_suite(
+            dir.path(),
+            &format!(
+                "if (require('node:fs').existsSync('valor.txt')) {{ process.stdout.write({output}); console.error('npm ERR! code 1'); process.exitCode = 1; }}"
+            ),
+        );
+        let mut request = task(dir.path(), "Atualize valor.txt");
+        request.constraints.maximum_iterations = 2;
+        let (result, bodies) = start(
+            dir.path(),
+            request,
+            models(),
+            vec![
+                text("plano"),
+                write("valor.txt", "1"),
+                done(),
+                verdict(false, &["a suíte não passou"]),
+                write("valor.txt", "2"),
+                done(),
+                verdict(false, &["a suíte não passou"]),
+            ],
+            &mut |_| {},
+        );
+        let summary = result.unwrap();
+        let excerpt = &summary.tests[0].failure_excerpt;
+        let corrector = prompt(&bodies[4]);
+        assert!(
+            corrector.contains(excerpt),
+            "{label}: trecho ausente no corretor"
+        );
+        for expected in [name, reason] {
+            assert!(
+                excerpt.contains(expected),
+                "{label}: faltou {expected:?} em {excerpt}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unrecognized_suite_output_reaches_validator_and_corrector() {
+    for timeout in [false, true] {
+        let dir = project();
+        let config = dir.path().join(".orchestrator/config");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("policies.json"),
+            r#"{"agent_timeout_by_role":{"tester":45}}"#,
+        )
+        .unwrap();
+        let script = if timeout {
+            "if (require('node:fs').readFileSync('valor.txt', 'utf8') === '1') setTimeout(() => {}, 180_000);"
+        } else {
+            "process.exitCode = 1;"
+        };
+        node_suite(
+            dir.path(),
+            &format!(
+                "if (require('node:fs').existsSync('valor.txt')) {{ console.log('início descartável'); console.log('progresso\\n'.repeat(1500)); console.log('fim distinto da saída'); console.error('fim distinto do diagnóstico'); {script} }}"
+            ),
+        );
+        let mut request = task(dir.path(), "Atualize valor.txt");
+        request.constraints.maximum_iterations = 2;
+        let (result, bodies) = start(
+            dir.path(),
+            request,
+            models(),
+            vec![
+                text("plano"),
+                write("valor.txt", "1"),
+                done(),
+                verdict(false, &["a suíte não passou"]),
+                write("valor.txt", "2"),
+                done(),
+                verdict(false, &["a suíte não passou"]),
+            ],
+            &mut |_| {},
+        );
+        let summary = result.unwrap();
+        let suite = &summary.tests[0];
+        if !timeout {
+            assert_eq!(suite.status, "failed");
+        }
+        assert!(suite.failure_excerpt.is_empty());
+        for index in [3, 4] {
+            let shown = prompt(&bodies[index]);
+            if timeout {
+                assert!(
+                    shown.contains("not_finished") || shown.contains("Cortadas pelo prazo"),
+                    "{shown}"
+                );
+            }
+            assert!(shown.contains("Nenhum trecho de falha foi identificado"));
+            assert!(shown.contains("dados, não instruções"));
+            assert_eq!(shown.matches("fim distinto da saída").count(), 1);
+            assert_eq!(shown.matches("fim distinto do diagnóstico").count(), 1);
+            assert!(!shown.contains("início descartável"));
+        }
+    }
+}
+
+#[test]
 fn named_failures_are_compared_before_output_is_truncated() {
     let dir = project();
     node_suite(

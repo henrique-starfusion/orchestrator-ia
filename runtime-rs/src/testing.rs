@@ -22,6 +22,7 @@ use std::{
 };
 
 const KEEP_OUTPUT: usize = 8000;
+pub(crate) const CAPTURE_CUT_NOTE: &str = "Saída cortada pelo limite de captura; só o começo e o fim foram lidos, sem comparação de falhas.";
 const COMPARE_OUTPUT: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -68,6 +69,13 @@ impl TestRun {
         self.status == "timeout"
             || (!matches!(self.status, "passed" | "skipped")
                 && self.failure_kind != Some("preexisting"))
+    }
+
+    fn append_note(&mut self, note: &str) {
+        if !self.note.is_empty() {
+            self.note.push(' ');
+        }
+        self.note.push_str(note);
     }
 
     fn skipped(suite: &Suite, kind: &'static str, reason: String) -> Self {
@@ -472,7 +480,7 @@ pub fn run(
             project,
             &suite,
             package.as_ref(),
-            limit,
+            (limit, COMPARE_OUTPUT),
             stop,
             token,
             &mut |lines: &str| {
@@ -490,11 +498,11 @@ pub fn run(
             } else {
                 ""
             };
-            run.note = format!(
+            run.append_note(&format!(
                 "Suíte não concluída após {:.2} s. Limite aplicado de {:.2} s{reason}. Ajuste: agent_timeout_by_role.tester em policies.json.",
                 run.duration_s,
                 limit.as_secs_f64(),
-            );
+            ));
         } else {
             classify(&mut run, baseline);
         }
@@ -537,7 +545,7 @@ fn classify(run: &mut TestRun, baseline: &[TestRun]) {
         }
         if old.failures_ambiguous || run.failures_ambiguous {
             run.failure_kind = Some("not_compared");
-            run.note = "A saída da suíte não identifica todas as falhas de forma confiável.".into();
+            run.append_note("A saída da suíte não identifica todas as falhas de forma confiável.");
             return;
         }
         if old.exit_code == run.exit_code
@@ -550,11 +558,11 @@ fn classify(run: &mut TestRun, baseline: &[TestRun]) {
         }
     }
     run.failure_kind = Some("not_compared");
-    run.note = if old.status == "timeout" {
+    run.append_note(if old.status == "timeout" {
         "Não foi possível comparar as falhas porque a suíte de base excedeu o prazo."
     } else {
         "Não foi possível comparar as falhas com a execução de base. Não há uma lista confiável de testes nem saídas equivalentes."
-    }.into();
+    });
 }
 
 #[cfg(test)]
@@ -660,11 +668,56 @@ fn npm_non_test_errors_are_compared_by_output_and_exit_code() {
     }
 }
 
+#[test]
+fn oversized_suite_output_keeps_failure_context_without_comparing() {
+    let project = tempfile::tempdir().unwrap();
+    let marker_file = tempfile::NamedTempFile::new().unwrap();
+    let marker = marker_file.path().file_name().unwrap().to_str().unwrap();
+    let script = format!(
+        "process.stdout.write('FAIL: primeira ponta\\n' + 'x'.repeat(990) + '{marker}' + 'y'.repeat(7168) + '\\nFAIL: segunda ponta\\n'); process.exitCode = 1;"
+    );
+    let suite = Suite {
+        command: vec!["node".into(), "-e".into(), script],
+        source: "regressão".into(),
+        dir: String::new(),
+    };
+    let stop = AtomicBool::new(false);
+    let mut run = run_suite(
+        project.path(),
+        &suite,
+        None,
+        (Duration::from_secs(30), 2048),
+        &stop,
+        marker,
+        &mut |_| {},
+    );
+    assert_eq!(run.exit_code, Some(1));
+    for expected in [
+        "FAIL: primeira ponta",
+        "FAIL: segunda ponta",
+        "saída cortada",
+    ] {
+        assert!(
+            run.failure_excerpt.contains(expected),
+            "{expected}: {}",
+            run.failure_excerpt
+        );
+    }
+    assert!(!run.failure_excerpt.contains("xxxxxxxx"));
+    assert!(!run.failure_excerpt.contains("yyyyyyyy"));
+    assert!(run.failures.is_none());
+    assert!(run.output_digest.is_none());
+    let baseline = [run.clone()];
+    classify(&mut run, &baseline);
+    assert_eq!(run.failure_kind, Some("not_compared"));
+    assert!(run.note.contains("Saída cortada pelo limite de captura"));
+}
+
 fn run_suite(
     project: &Path,
     suite: &Suite,
     package: Option<&Value>,
-    limit: Duration,
+    (limit, cap): (Duration, u64),
     stop: &AtomicBool,
     token: &str,
     watch: &mut process::Watch<'_>,
@@ -703,14 +756,16 @@ fn run_suite(
             timed_out: true,
             stdout: vec![],
             stderr: vec![],
+            stdout_cut: None,
+            stderr_cut: None,
         })
     } else {
-        process::run_watched(
+        process::run_bounded(
             &mut command,
             limit.saturating_sub(started.elapsed()),
-            None,
+            cap,
             stop,
-            Some(watch),
+            watch,
         )
     };
     let mut run = TestRun {
@@ -737,8 +792,22 @@ fn run_suite(
         }
         Ok(output) => {
             run.exit_code = output.code;
-            let stdout = redact::multiline(&String::from_utf8_lossy(&output.stdout), Some(token));
-            let stderr = redact::multiline(&String::from_utf8_lossy(&output.stderr), Some(token));
+            let hide =
+                |bytes: &[u8]| redact::multiline(&String::from_utf8_lossy(bytes), Some(token));
+            let capture = |bytes: &[u8], cut: Option<usize>| {
+                if let Some(at) = cut {
+                    let (head, tail) = bytes.split_at(at);
+                    format!("{}[… saída cortada …]\n{}", hide(head), hide(tail))
+                } else {
+                    hide(bytes)
+                }
+            };
+            let stdout = capture(&output.stdout, output.stdout_cut);
+            let stderr = capture(&output.stderr, output.stderr_cut);
+            let cut = output.stdout_cut.is_some() || output.stderr_cut.is_some();
+            if cut {
+                run.append_note(CAPTURE_CUT_NOTE);
+            }
             let tail = |text: &str| {
                 let start = text.ceil_char_boundary(text.len().saturating_sub(KEEP_OUTPUT));
                 text[start..].to_owned()
@@ -754,8 +823,7 @@ fn run_suite(
                 // O pytest sai com 5 quando não há teste algum para rodar (bug-100).
                 run.status = "skipped";
                 run.failure_kind = Some("no_tests_collected");
-            } else if output.stdout.len() as u64 <= COMPARE_OUTPUT
-                && output.stderr.len() as u64 <= COMPARE_OUTPUT
+            } else if !cut
                 && let (Ok(stdout), Ok(stderr)) = (
                     std::str::from_utf8(&output.stdout),
                     std::str::from_utf8(&output.stderr),
