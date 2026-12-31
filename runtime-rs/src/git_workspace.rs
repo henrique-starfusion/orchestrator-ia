@@ -366,6 +366,9 @@ fn content_hash(path: &Path) -> String {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     };
+    if crate::workspace::is_database(path) {
+        return "database".into();
+    }
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => "missing".into(),
         Err(e) => format!("unreadable:{:?}", e.kind()),

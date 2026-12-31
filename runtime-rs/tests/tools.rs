@@ -241,3 +241,21 @@ fn diff_content_is_not_mistaken_for_a_header() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].path, "tests/a.sql");
 }
+
+/// Abrir o banco fora do SQLite soltaria as travas que o próprio processo tem nele.
+#[test]
+fn the_runtime_database_is_neither_read_nor_searched() {
+    let mut p = Project::new("notas.txt", b"marca");
+    let data = p.dir.path().join(".orchestrator/data");
+    fs::create_dir_all(&data).unwrap();
+    for name in ["orchestrator.db", "orchestrator.db-shm"] {
+        fs::write(data.join(name), "marca").unwrap();
+        let path = format!(".orchestrator/data/{name}");
+        assert!(p.call("read_file", json!({ "path": path })).is_err());
+    }
+    let hits = p.call("search", json!({"pattern": "marca"})).unwrap();
+    assert!(
+        hits.contains("notas.txt") && !hits.contains("orchestrator.db"),
+        "{hits}"
+    );
+}

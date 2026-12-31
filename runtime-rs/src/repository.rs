@@ -134,6 +134,7 @@ pub struct QueuePlace {
     pub position: usize,
     pub front: Option<QueueBlocker>,
     pub global_limit: Option<usize>,
+    pub wait_reason: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,6 +166,97 @@ impl QueueBlocker {
 
 const QUEUE_LEASE_SECONDS: i64 = 30;
 const QUEUE_LAUNCH_AT: &str = "queue_launch_at";
+const RESUME_PENDING: &str = "resume_pending_at";
+
+pub fn resume_pending(task: &TaskRecord) -> bool {
+    task.status == TaskState::WaitingForUser
+        && task
+            .analysis
+            .as_ref()
+            .is_some_and(|a| a[RESUME_PENDING].is_i64())
+}
+
+fn answered(task: &TaskRecord) -> bool {
+    task.status == TaskState::WaitingForUser
+        && task
+            .analysis
+            .as_ref()
+            .is_some_and(|a| a["user_message"].is_string())
+}
+
+fn declared(task: &TaskRecord) -> Vec<String> {
+    crate::scope::normalize(&task.constraints.scope)
+}
+
+fn intended_scope(task: &TaskRecord) -> Vec<String> {
+    let mut paths = declared(task);
+    if answered(task)
+        && task
+            .analysis
+            .as_ref()
+            .and_then(|a| a["user_message"].as_str())
+            .is_some_and(|answer| answer.trim().eq_ignore_ascii_case("Ampliar o escopo"))
+    {
+        paths.extend(checkpoint::pending_scope(task));
+    }
+    crate::scope::normalize(&paths)
+}
+
+#[derive(Clone)]
+struct ScopedBlocker {
+    blocker: QueueBlocker,
+    scope: Vec<String>,
+}
+
+#[derive(Clone)]
+struct QueueWait {
+    front: QueueBlocker,
+    reason: &'static str,
+}
+
+fn admission(
+    limit: usize,
+    id: &str,
+    scope: &[String],
+    occupied: &[ScopedBlocker],
+    ahead: &[ScopedBlocker],
+) -> Option<QueueWait> {
+    let occupied = || occupied.iter().filter(|other| other.blocker.id != id);
+    let waiting = |other: &ScopedBlocker, reason| QueueWait {
+        front: other.blocker.clone(),
+        reason,
+    };
+    if limit == 1 {
+        return occupied().next().or_else(|| ahead.first()).map(|other| {
+            waiting(
+                other,
+                if scope.is_empty() || other.scope.is_empty() {
+                    "undeclared_scope"
+                } else {
+                    "project_limit"
+                },
+            )
+        });
+    }
+    let mut using_slots = occupied().filter(|other| counts_toward_limit(&other.blocker));
+    if let Some(first) = using_slots.next()
+        && using_slots.count() >= limit - 1
+    {
+        return Some(waiting(first, "project_limit"));
+    }
+    occupied().chain(ahead.iter()).find_map(|other| {
+        crate::scope::overlap(scope, &other.scope).then(|| {
+            waiting(
+                other,
+                if scope.is_empty() || other.scope.is_empty() {
+                    "undeclared_scope"
+                } else {
+                    "scope_overlap"
+                },
+            )
+        })
+    })
+}
 
 impl Repository {
     /// Abre para escrita e cria as tabelas que faltarem.
@@ -247,44 +339,63 @@ impl Repository {
     /// Fotografia da atividade, sem fazer manutenção da fila nem alterar o banco.
     pub(crate) fn activity(&self, project: &str) -> Result<(usize, usize, bool, usize)> {
         let tx = self.conn.unchecked_transaction()?;
-        let cutoff = adoption_cutoff();
-        let mut running = 0;
-        let mut occupied = false;
-        scan_occupancy(&tx, project, "", &cutoff, |blocker| {
-            occupied = true;
-            if matches!(blocker.reason, "starting" | "running" | "finishing") {
-                running += 1;
+        let queue = AdmissionQueue::read(
+            &tx,
+            project,
+            &adoption_cutoff(),
+            project_limit(project).unwrap_or(1),
+        )?;
+        let running = queue
+            .occupied
+            .iter()
+            .filter(|entry| counts_toward_limit(&entry.blocker))
+            .count();
+        let mut foreground = 0;
+        queue.visit(None, |task, ready| {
+            if ready && checkpoint::lock_state(Path::new(project), &task.id) == LockState::Held {
+                foreground += 1;
             }
             false
-        })?;
-        let queued = queued_tasks(&tx, project)?;
-        let launching = !occupied
-            && queued.first().is_some_and(|head| {
-                checkpoint::lock_state(Path::new(project), &head.id) == LockState::Held
-                    || head
-                        .analysis
-                        .as_ref()
-                        .and_then(|a| a[QUEUE_LAUNCH_AT].as_i64())
-                        .is_some_and(|at| at > Utc::now().timestamp() - QUEUE_LEASE_SECONDS)
-            });
-        let pending = if running > 0 || launching {
-            queued.len()
-        } else {
-            0
-        };
-        let orphan_count: i64 = tx.query_row(
-            "SELECT count(*) FROM tasks WHERE project_path = ?1 AND status = 'RECEIVED' \
-             AND cancel_requested = 0 AND created_at < ?2",
-            params![project, cutoff],
-            |row| row.get(0),
+        });
+        let count = queue.candidates.len();
+        let running = running + foreground;
+        let pending = if running > 0 { count } else { 0 };
+        Ok((running, pending, queue.next(project, "").is_some(), count))
+    }
+
+    /// Escopos declarados de tarefas cujo período de execução cruza com o desta.
+    pub(crate) fn neighbors(&self, project: &str, id: &str) -> Result<Vec<crate::scope::Neighbor>> {
+        let mut stmt = self.conn.prepare(
+            "WITH periods AS (
+                SELECT task_id,
+                       min(CASE WHEN json_extract(data_json, '$.to') = 'ANALYZING' THEN sequence END) AS first,
+                       max(CASE WHEN json_extract(data_json, '$.to') IN ('COMPLETED','INCOMPLETE','FAILED','CANCELLED') THEN sequence END) AS last
+                FROM task_events WHERE workspace_id = ?1 AND type = 'state_changed' GROUP BY task_id
+             )
+             SELECT other.task_id FROM periods other JOIN periods own ON own.task_id = ?2
+             WHERE other.task_id <> ?2 AND other.first IS NOT NULL AND own.first IS NOT NULL
+               AND (own.last IS NULL OR other.first <= own.last)
+               AND (other.last IS NULL OR own.first <= other.last)
+             ORDER BY other.first",
         )?;
-        let orphan_count = usize::try_from(orphan_count).unwrap_or(usize::MAX);
-        Ok((
-            running + usize::from(launching),
-            pending,
-            !occupied && !launching,
-            queued.len().saturating_add(orphan_count),
-        ))
+        let ids = stmt.query_map(params![workspace_id(project), id], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut neighbors = Vec::new();
+        for id in ids {
+            let id = id?;
+            if let Some(task) = get_task(&self.conn, &id)? {
+                let scope = declared(&task);
+                if !scope.is_empty() {
+                    neighbors.push(crate::scope::Neighbor {
+                        id,
+                        scope,
+                        status: task.status,
+                    });
+                }
+            }
+        }
+        Ok(neighbors)
     }
 
     /// Fila FIFO do projeto.
@@ -429,13 +540,21 @@ impl Repository {
         let tx = self.write()?;
         let cutoff = adoption_cutoff();
         adopt_orphans(&tx, &task.project_path, &task.id, &cutoff)?;
-        let (occupant, abandoned) = occupancy(&tx, &task.project_path, &task.id, &cutoff)?;
+        let queue = AdmissionQueue::read(
+            &tx,
+            &task.project_path,
+            &cutoff,
+            project_limit(&task.project_path)?,
+        )?;
+        let wait = queue.wait_for(task, false);
+        let wait_reason = wait.as_ref().map(|wait| wait.reason);
+        let front = wait.map(|wait| wait.front);
+        let abandoned = queue.abandoned;
         let queued = queued_tasks(&tx, &task.project_path)?;
         let global_limit = match when_busy {
-            WhenBusy::GlobalLimit(limit) if occupant.is_none() => Some(limit),
+            WhenBusy::GlobalLimit(limit) if front.is_none() => Some(limit),
             _ => None,
         };
-        let front = occupant.or_else(|| queued.first().map(queued_blocker));
         if when_busy == WhenBusy::Refuse
             && let Some(front) = front
         {
@@ -475,6 +594,7 @@ impl Repository {
                     "blocked_by": blocked_by,
                     "queue_position": position,
                     "reason": reason,
+                    "wait_reason": wait_reason.or(global_limit.map(|_| "global_limit")),
                 }),
             );
             event.agent = Some("runtime".into());
@@ -483,6 +603,7 @@ impl Repository {
                 position,
                 front,
                 global_limit,
+                wait_reason: wait_reason.or(global_limit.map(|_| "global_limit")),
             })
         } else {
             Registration::Ready
@@ -507,28 +628,24 @@ impl Repository {
             });
         }
         let cutoff = adoption_cutoff();
-        let (occupant, abandoned) = occupancy(&tx, &task.project_path, &task.id, &cutoff)?;
-        if let Some(occupant) = occupant {
-            return Err(occupant.refusal());
+        adopt_orphans(&tx, &task.project_path, &task.id, &cutoff)?;
+        let queue = AdmissionQueue::read(
+            &tx,
+            &task.project_path,
+            &cutoff,
+            project_limit(&task.project_path)?,
+        )?;
+        let bypass_queue = current
+            .as_ref()
+            .is_some_and(|t| t.status.is_active() && !resume_pending(t));
+        if let Some(wait) = queue.wait_for(task, bypass_queue) {
+            return Err(wait.front.refusal());
         }
-        if !current.as_ref().is_some_and(|t| t.status.is_active()) {
-            adopt_orphans(&tx, &task.project_path, &task.id, &cutoff)?;
-            let ahead = tx.query_row(
-                "SELECT id FROM tasks WHERE project_path = ?1 AND status = 'QUEUED' AND id <> ?2 \
-                 AND ((created_at, rowid) < (SELECT created_at, rowid FROM tasks WHERE id = ?2) \
-                      OR NOT EXISTS (SELECT 1 FROM tasks WHERE id = ?2)) \
-                 ORDER BY created_at, rowid LIMIT 1",
-                params![task.project_path, task.id], |row| row.get::<_, String>(0),
-            ).optional()?;
-            if let Some(id) = ahead {
-                return Err(QueueBlocker {
-                    id,
-                    status: TaskState::Queued,
-                    reason: "queued",
-                }
-                .refusal());
-            }
-        }
+        let abandoned: Vec<_> = queue
+            .abandoned
+            .into_iter()
+            .filter(|id| id != &task.id)
+            .collect();
         end_abandoned_tasks(&tx, &abandoned)?;
         if let Some(current) = current {
             if current.status == TaskState::Queued {
@@ -542,6 +659,10 @@ impl Repository {
         } else {
             insert_new(&tx, task)?;
         }
+        if let Some(Value::Object(analysis)) = &mut task.analysis {
+            analysis.remove(QUEUE_LAUNCH_AT);
+            analysis.remove(RESUME_PENDING);
+        }
         let next = transition(&tx, task, TaskState::Analyzing, note)?;
         tx.commit()?;
         discard_abandoned(&task.project_path, &abandoned);
@@ -549,41 +670,40 @@ impl Repository {
         Ok(())
     }
 
-    /// Diagnóstico sem escrita: só há uma próxima tarefa a iniciar se o projeto estiver livre.
+    /// Diagnóstico sem escrita: próxima tarefa elegível à reserva de início.
     pub(crate) fn next_pending_if_idle(
         &self,
         project: &str,
         ignore: &str,
     ) -> Result<Option<String>> {
         let tx = self.conn.unchecked_transaction()?;
-        let cutoff = adoption_cutoff();
-        let (occupant, _) = occupancy(&tx, project, ignore, &cutoff)?;
-        if occupant.is_some() {
-            return Ok(None);
-        }
-        let head = tx
-            .query_row(
-                "SELECT id FROM tasks WHERE project_path = ?1 AND \
-                 (status = 'QUEUED' OR (status = 'RECEIVED' AND cancel_requested = 0 \
-                  AND created_at < ?2 AND id <> ?3)) ORDER BY created_at, rowid LIMIT 1",
-                params![project, cutoff, ignore],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        Ok(head.filter(|id| checkpoint::lock_state(Path::new(project), id) != LockState::Held))
+        let queue = AdmissionQueue::read(
+            &tx,
+            project,
+            &adoption_cutoff(),
+            project_limit(project).unwrap_or(1),
+        )?;
+        Ok(queue.next(project, ignore).map(|task| task.id))
     }
 
     pub fn queue_place(&self, id: &str) -> Result<Option<QueuePlace>> {
-        let task = self.require(id)?;
-        if task.status != TaskState::Queued {
+        let tx = self.conn.unchecked_transaction()?;
+        let task = get_task(&tx, id)?.ok_or_else(|| Error::TaskNotFound(id.to_owned()))?;
+        if task.status != TaskState::Queued && !resume_pending(&task) {
             return Ok(None);
         }
-        let queued = self.list_queued(&task.project_path)?;
-        let Some(index) = queued.iter().position(|other| other.id == id) else {
+        let queue = AdmissionQueue::read(
+            &tx,
+            &task.project_path,
+            &adoption_cutoff(),
+            project_limit(&task.project_path).unwrap_or(1),
+        )?;
+        let Some(index) = queue.candidates.iter().position(|other| other.id == id) else {
             return Ok(None);
         };
-        let (occupant, _) = occupancy(&self.conn, &task.project_path, id, &adoption_cutoff())?;
-        let global_limit = if occupant.is_none() {
+        let wait = queue.wait_for(&task, false);
+        drop(tx);
+        let global_limit = if wait.is_none() {
             crate::server::queue_owner(Path::new(&task.project_path))
                 .filter(|owner| owner.manages_queue)
                 .and_then(|owner| {
@@ -609,41 +729,38 @@ impl Repository {
         };
         Ok(Some(QueuePlace {
             position: index + 1,
-            front: occupant.or_else(|| (index > 0).then(|| queued_blocker(&queued[0]))),
+            wait_reason: wait
+                .as_ref()
+                .map(|wait| wait.reason)
+                .or(global_limit.map(|_| "global_limit")),
+            front: wait.map(|wait| wait.front),
             global_limit,
         }))
     }
 
-    /// Reserva somente a cabeça da fila. Uma queda antes de `admit` não tira a tarefa da fila.
+    /// Reserva a próxima tarefa elegível sem tirá-la da fila antes de `admit`.
     pub fn claim_next(&mut self, project: &str, ignore: &str) -> Result<Option<TaskRecord>> {
         let tx = self.write()?;
         let cutoff = adoption_cutoff();
         adopt_orphans(&tx, project, ignore, &cutoff)?;
-        let (occupant, abandoned) = occupancy(&tx, project, ignore, &cutoff)?;
-        end_abandoned_tasks(&tx, &abandoned)?;
-        let mut next = None;
-        if occupant.is_none()
-            && let Some(mut head) = queued_tasks(&tx, project)?.into_iter().next()
-            && checkpoint::lock_state(Path::new(project), &head.id) != LockState::Held
-        {
-            let now = Utc::now().timestamp();
-            let mut analysis = head.analysis.take().unwrap_or_else(|| json!({}));
-            let lease = analysis[QUEUE_LAUNCH_AT].as_i64();
-            if lease.is_none_or(|at| at <= now - QUEUE_LEASE_SECONDS) {
-                if !analysis.is_object() {
-                    analysis = json!({});
-                }
-                analysis[QUEUE_LAUNCH_AT] = now.into();
-                tx.execute(
-                    "UPDATE tasks SET analysis_json = ?2 WHERE id = ?1",
-                    params![head.id, dumps(&analysis)?],
-                )?;
-                head.analysis = Some(analysis);
-                next = Some(head);
-            }
+        let queue = AdmissionQueue::read(&tx, project, &cutoff, project_limit(project)?)?;
+        end_abandoned_tasks(&tx, &queue.abandoned)?;
+        let mut next = queue.next(project, ignore);
+        if let Some(task) = &mut next {
+            let mut analysis = task
+                .analysis
+                .take()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            analysis[QUEUE_LAUNCH_AT] = Utc::now().timestamp().into();
+            tx.execute(
+                "UPDATE tasks SET analysis_json = ?2 WHERE id = ?1",
+                params![task.id, dumps(&analysis)?],
+            )?;
+            task.analysis = Some(analysis);
         }
         tx.commit()?;
-        discard_abandoned(project, &abandoned);
+        discard_abandoned(project, &queue.abandoned);
         Ok(next)
     }
 
@@ -651,31 +768,48 @@ impl Repository {
     pub fn defer_start(&mut self, id: &str) -> Result<()> {
         let tx = self.write()?;
         let mut task = get_task(&tx, id)?.ok_or_else(|| Error::TaskNotFound(id.to_owned()))?;
-        if task.status == TaskState::Queued {
-            tx.execute("UPDATE tasks SET analysis_json = json_remove(analysis_json, '$.queue_launch_at') WHERE id = ?1", [id])?;
-        } else if task.status == TaskState::Received {
-            let (occupant, _) = occupancy(&tx, &task.project_path, id, &adoption_cutoff())?;
-            let queued = queued_tasks(&tx, &task.project_path)?;
-            let front = occupant.or_else(|| queued.first().map(queued_blocker));
+        let limit = project_limit(&task.project_path)?;
+        if task.status == TaskState::Queued || task.status == TaskState::Received || answered(&task)
+        {
+            let queue = AdmissionQueue::read(&tx, &task.project_path, &adoption_cutoff(), limit)?;
+            let wait = queue.wait_for(&task, answered(&task) && !resume_pending(&task));
+            let by = wait.as_ref().map(|wait| wait.front.id.as_str());
+            let wait_reason = wait.as_ref().map(|wait| wait.reason);
             let position: i64 = tx.query_row(
                 "SELECT count(*) + 1 FROM tasks WHERE project_path = ?1 AND status = 'QUEUED' \
                  AND (created_at, rowid) < (SELECT created_at, rowid FROM tasks WHERE id = ?2)",
                 params![task.project_path, id],
                 |r| r.get(0),
             )?;
-            let by = front.as_ref().map(|f| f.id.as_str());
-            task.error = by.map(|by| format!("queued_behind:{by}|pos={position}"));
-            transition(
-                &tx,
-                &mut task,
-                TaskState::Queued,
-                TransitionNote::new("workspace_busy"),
-            )?;
+            if task.status == TaskState::Received {
+                task.error = by.map(|by| format!("queued_behind:{by}|pos={position}"));
+                task = transition(
+                    &tx,
+                    &mut task,
+                    TaskState::Queued,
+                    TransitionNote::new("workspace_busy"),
+                )?;
+            } else {
+                let mut analysis = task
+                    .analysis
+                    .take()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                analysis.as_object_mut().unwrap().remove(QUEUE_LAUNCH_AT);
+                if task.status == TaskState::WaitingForUser {
+                    analysis[RESUME_PENDING] = Utc::now().timestamp().into();
+                }
+                tx.execute(
+                    "UPDATE tasks SET analysis_json = ?2 WHERE id = ?1",
+                    params![id, dumps(&analysis)?],
+                )?;
+            }
             let mut event = Event::new(
                 "task_queued",
                 json!({
-                    "to": TaskState::Queued, "summary": format!("QUEUED pos={position}"),
+                    "to": task.status, "summary": format!("Na fila: posição {position}"),
                     "blocked_by": by, "queue_position": position, "reason": "workspace_busy",
+                    "wait_reason": wait_reason,
                 }),
             );
             event.agent = Some("runtime".into());
@@ -1581,19 +1715,41 @@ fn queued_blocker(task: &TaskRecord) -> QueueBlocker {
     }
 }
 
-/// Classifica sem escrever para que o mesmo diagnóstico funcione em `task status`.
+/// Uma reserva de lançamento ocupa uma vaga antes de o worker assumir a tarefa.
+fn launch_reserved(task: &TaskRecord, now: i64) -> bool {
+    task.analysis
+        .as_ref()
+        .and_then(|a| a[QUEUE_LAUNCH_AT].as_i64())
+        .is_some_and(|at| at > now - QUEUE_LEASE_SECONDS)
+}
+
+fn counts_toward_limit(blocker: &QueueBlocker) -> bool {
+    matches!(blocker.reason, "starting" | "running" | "finishing")
+}
+
+#[cfg(test)]
 fn occupancy(
     conn: &Connection,
     project: &str,
     ignore: &str,
     cutoff: &str,
 ) -> Result<(Option<QueueBlocker>, Vec<String>)> {
-    let mut first = None;
+    let (occupants, abandoned) = occupants(conn, project, ignore, cutoff)?;
+    Ok((occupants.into_iter().next(), abandoned))
+}
+
+fn occupants(
+    conn: &Connection,
+    project: &str,
+    ignore: &str,
+    cutoff: &str,
+) -> Result<(Vec<QueueBlocker>, Vec<String>)> {
+    let mut occupants = Vec::new();
     let abandoned = scan_occupancy(conn, project, ignore, cutoff, |blocker| {
-        first = Some(blocker);
-        true
+        occupants.push(blocker);
+        false
     })?;
-    Ok((first, abandoned))
+    Ok((occupants, abandoned))
 }
 
 fn scan_occupancy(
@@ -1660,6 +1816,142 @@ fn scan_occupancy(
         }
     }
     Ok(abandoned)
+}
+
+struct AdmissionQueue {
+    limit: usize,
+    occupied: Vec<ScopedBlocker>,
+    candidates: Vec<TaskRecord>,
+    abandoned: Vec<String>,
+}
+
+impl AdmissionQueue {
+    fn read(conn: &Connection, project: &str, cutoff: &str, limit: usize) -> Result<Self> {
+        let (blockers, abandoned) = occupants(conn, project, "", cutoff)?;
+        let mut occupied = Vec::new();
+        for blocker in blockers {
+            if let Some(task) = get_task(conn, &blocker.id)? {
+                occupied.push(ScopedBlocker {
+                    scope: declared(&task),
+                    blocker,
+                });
+            }
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_COLUMNS} FROM tasks WHERE project_path = ?1 AND cancel_requested = 0 \
+             AND (status IN ('QUEUED', 'WAITING_FOR_USER') OR (status = 'RECEIVED' AND created_at < ?2)) \
+             ORDER BY (status <> 'WAITING_FOR_USER'), created_at, rowid"
+        ))?;
+        let now = Utc::now().timestamp();
+        let mut candidates = Vec::new();
+        for task in stmt.query_map(params![project, cutoff], task_from_row)? {
+            let task = task?;
+            match task.status {
+                TaskState::WaitingForUser if !resume_pending(&task) => continue,
+                TaskState::Received if occupied.iter().any(|o| o.blocker.id == task.id) => continue,
+                _ => (),
+            }
+            if launch_reserved(&task, now) {
+                if task.status == TaskState::WaitingForUser {
+                    occupied.retain(|o| o.blocker.id != task.id);
+                }
+                occupied.push(ScopedBlocker {
+                    scope: intended_scope(&task),
+                    blocker: QueueBlocker {
+                        reason: "starting",
+                        ..queued_blocker(&task)
+                    },
+                });
+            }
+            candidates.push(task);
+        }
+        Ok(Self {
+            limit,
+            occupied,
+            candidates,
+            abandoned,
+        })
+    }
+
+    fn reserved(&self, id: &str) -> bool {
+        self.occupied
+            .iter()
+            .any(|o| o.blocker.id == id && o.blocker.reason == "starting")
+    }
+
+    fn visit(
+        &self,
+        stop_at: Option<&str>,
+        mut visit: impl FnMut(&TaskRecord, bool) -> bool,
+    ) -> (Vec<ScopedBlocker>, Vec<ScopedBlocker>) {
+        let mut occupied = self.occupied.clone();
+        let mut ahead = Vec::new();
+        for task in &self.candidates {
+            if stop_at == Some(task.id.as_str()) {
+                break;
+            }
+            let scope = intended_scope(task);
+            let reserved = self.reserved(&task.id);
+            let ready =
+                !reserved && admission(self.limit, &task.id, &scope, &occupied, &ahead).is_none();
+            if visit(task, ready) {
+                break;
+            }
+            if !reserved {
+                let entry = ScopedBlocker {
+                    scope,
+                    blocker: queued_blocker(task),
+                };
+                if ready {
+                    occupied.push(ScopedBlocker {
+                        blocker: QueueBlocker {
+                            reason: "starting",
+                            ..entry.blocker
+                        },
+                        scope: entry.scope,
+                    });
+                } else {
+                    ahead.push(entry);
+                }
+            }
+        }
+        (occupied, ahead)
+    }
+
+    fn wait_for(&self, task: &TaskRecord, bypass_queue: bool) -> Option<QueueWait> {
+        let scope = intended_scope(task);
+        if bypass_queue {
+            return admission(self.limit, &task.id, &scope, &self.occupied, &[]);
+        }
+        let (occupied, mut ahead) = self.visit(Some(&task.id), |_, _| false);
+        if self.reserved(&task.id) {
+            // The slot already belongs to this task; check predecessors' scopes,
+            // but do not charge their simulated slots against its reservation.
+            ahead.extend(occupied[self.occupied.len()..].iter().cloned());
+            return admission(self.limit, &task.id, &scope, &self.occupied, &ahead);
+        }
+        admission(self.limit, &task.id, &scope, &occupied, &ahead)
+    }
+
+    fn next(&self, project: &str, ignore: &str) -> Option<TaskRecord> {
+        let mut next = None;
+        self.visit(None, |task, ready| {
+            if ready
+                && task.id != ignore
+                && checkpoint::lock_state(Path::new(project), &task.id) != LockState::Held
+            {
+                next = Some(task.clone());
+                true
+            } else {
+                false
+            }
+        });
+        next
+    }
+}
+
+fn project_limit(project: &str) -> Result<usize> {
+    Ok(crate::policies::Policies::load(Path::new(project))?.max_parallel_tasks)
 }
 
 fn end_abandoned_tasks(conn: &Connection, ids: &[String]) -> Result<()> {

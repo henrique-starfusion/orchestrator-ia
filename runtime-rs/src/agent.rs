@@ -96,6 +96,9 @@ pub struct Attempt {
     pub tool_calls: usize,
     pub changed_files: BTreeSet<String>,
     pub warnings: Vec<String>,
+    pub(crate) written: BTreeSet<String>,
+    pub(crate) neighbors: Vec<crate::scope::Neighbor>,
+    pub(crate) excluded: crate::scope::Excluded,
     /// Modelos que responderam de fato.
     pub models: BTreeSet<String>,
 }
@@ -151,6 +154,16 @@ pub fn run(host: &AiHost, job: &Job<'_>, observe: &mut Observer<'_>) -> Result<O
 /// Só falha se nem deu para começar. O erro do agente vem em `Attempt::result`,
 /// junto do que ele já tinha alterado.
 pub fn attempt(host: &AiHost, job: &Job<'_>, observe: &mut Watcher<'_>) -> Result<Attempt> {
+    attempt_with_neighbors(host, job, observe, Vec::new(), &|| Ok(Vec::new()))
+}
+
+pub(crate) fn attempt_with_neighbors(
+    host: &AiHost,
+    job: &Job<'_>,
+    observe: &mut Watcher<'_>,
+    neighbors: Vec<crate::scope::Neighbor>,
+    lookup: &dyn Fn() -> Result<Vec<crate::scope::Neighbor>>,
+) -> Result<Attempt> {
     let mut toolbox = Toolbox::new(job.project, job.role.access())?.with_scope(job.scope);
     // Quem só lê não tem o que comparar: o que mudasse no intervalo seria de outra pessoa.
     let baseline = (job.role.access() == Access::Write).then(|| Baseline::capture(job.project));
@@ -160,6 +173,9 @@ pub fn attempt(host: &AiHost, job: &Job<'_>, observe: &mut Watcher<'_>) -> Resul
         tool_calls: 0,
         changed_files: BTreeSet::new(),
         warnings: vec![],
+        written: BTreeSet::new(),
+        neighbors,
+        excluded: Default::default(),
         models: BTreeSet::new(),
     };
     attempt.result = converse(
@@ -169,15 +185,82 @@ pub fn attempt(host: &AiHost, job: &Job<'_>, observe: &mut Watcher<'_>) -> Resul
         baseline.as_ref(),
         &mut attempt,
         observe,
+        lookup,
     );
     let changes = baseline.map(|b| b.changes()).unwrap_or_default();
     attempt.changed_files = changes.files;
+    attempt.written = toolbox.written().clone();
     attempt
         .changed_files
-        .extend(toolbox.written().iter().cloned());
+        .extend(attempt.written.iter().cloned());
     attempt.changed_files.retain(|f| !is_runtime_state(f));
-    attempt.warnings = changes.warnings;
+    attempt.warnings.extend(changes.warnings);
+    if job.role.access() == Access::Write {
+        refresh_neighbors(&mut attempt, lookup);
+        crate::scope::exclude_neighbors(
+            &mut attempt.changed_files,
+            job.scope,
+            &attempt.written,
+            &attempt.neighbors,
+            &mut attempt.excluded,
+        );
+    }
     Ok(attempt)
+}
+
+fn refresh_neighbors(
+    attempt: &mut Attempt,
+    lookup: &dyn Fn() -> Result<Vec<crate::scope::Neighbor>>,
+) {
+    match lookup() {
+        Ok(neighbors) => {
+            for neighbor in neighbors {
+                if let Some(previous) = attempt
+                    .neighbors
+                    .iter_mut()
+                    .find(|other| other.id == neighbor.id)
+                {
+                    *previous = neighbor;
+                } else {
+                    attempt.neighbors.push(neighbor);
+                }
+            }
+        }
+        Err(_) => {
+            let warning =
+                "Não foi possível conferir tarefas vizinhas; usando a última lista conhecida.";
+            if !attempt.warnings.iter().any(|entry| entry == warning) {
+                attempt.warnings.push(warning.into());
+            }
+        }
+    }
+}
+
+fn neighbor_notice(attempt: &Attempt, seen: &mut BTreeSet<String>, host: &AiHost) -> String {
+    let lines = attempt
+        .neighbors
+        .iter()
+        .filter(|neighbor| !neighbor.status.is_terminal() && seen.insert(neighbor.id.clone()))
+        .map(|neighbor| {
+            crate::redact::hide(
+                &format!(
+                    "{} ({}): {}",
+                    neighbor.id,
+                    neighbor.status,
+                    neighbor.scope.join(", ")
+                ),
+                Some(host.token()),
+            )
+        })
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nTarefas vizinhas no mesmo projeto:\n{}\nNão reverta nem corrija arquivos desses escopos e não use comandos git que mexam na árvore inteira.\n",
+            lines.join("\n")
+        )
+    }
 }
 
 /// O próprio orquestrador grava aqui durante a tarefa.
@@ -229,11 +312,17 @@ fn converse(
     baseline: Option<&Baseline>,
     attempt: &mut Attempt,
     observe: &mut Watcher<'_>,
+    lookup: &dyn Fn() -> Result<Vec<crate::scope::Neighbor>>,
 ) -> Result<String> {
     let deadline = Instant::now() + job.timeout;
     let expired = || Error::AgentDeadline(job.timeout.as_secs());
     let tools = toolbox.definitions();
-    let instructions = instructions(job);
+    let mut instructions = instructions(job);
+    let mut seen_neighbors = BTreeSet::new();
+    if baseline.is_some() {
+        refresh_neighbors(attempt, lookup);
+        instructions.push_str(&neighbor_notice(attempt, &mut seen_neighbors, host));
+    }
     const MAX_CONTEXT_RETRIES: usize = 3;
     let mut conversation = Conversation::new(job.prompt);
     let mut reported = BTreeSet::new();
@@ -308,6 +397,14 @@ fn converse(
             {
                 let mut changed = baseline.changes().files;
                 changed.retain(|path| !is_runtime_state(path));
+                refresh_neighbors(attempt, lookup);
+                crate::scope::exclude_neighbors(
+                    &mut changed,
+                    job.scope,
+                    toolbox.written(),
+                    &attempt.neighbors,
+                    &mut attempt.excluded,
+                );
                 let outside = crate::scope::outside(&changed, job.scope);
                 let new: Vec<_> = outside.difference(&warned_outside).collect();
                 if !new.is_empty() {
@@ -346,7 +443,13 @@ fn converse(
                 effect,
                 files,
             })?;
-            let output = result.unwrap_or_else(|e| format!("ERRO: {e}"));
+            let mut output = result.unwrap_or_else(|e| format!("ERRO: {e}"));
+            if baseline.is_some() {
+                if !matches!(effect, Some(Effect::Command { .. })) {
+                    refresh_neighbors(attempt, lookup);
+                }
+                output.push_str(&neighbor_notice(attempt, &mut seen_neighbors, host));
+            }
             conversation.push_output(
                 &call,
                 match scope_warning {

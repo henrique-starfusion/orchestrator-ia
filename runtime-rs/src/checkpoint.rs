@@ -29,6 +29,12 @@ pub struct Checkpoint {
     pub start: Option<Baseline>,
     pub changed: BTreeSet<String>,
     #[serde(default)]
+    pub(crate) written: BTreeSet<String>,
+    #[serde(default)]
+    pub(crate) neighbors: Vec<crate::scope::Neighbor>,
+    #[serde(default)]
+    pub(crate) excluded: crate::scope::Excluded,
+    #[serde(default)]
     pub outside_scope: BTreeSet<String>,
     pub baseline_tests: Vec<TestRun>,
     pub tests: Vec<TestRun>,

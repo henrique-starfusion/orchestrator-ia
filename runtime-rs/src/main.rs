@@ -363,6 +363,14 @@ fn execute(
         }
         if options.json {
             print_json(&view::status(&repo, &project, &task.id)?)?;
+        } else if let Some(place) = repo.queue_place(&task.id)? {
+            writeln!(
+                io::stdout(),
+                "{} {} — {}",
+                task.id,
+                task.status,
+                view::queue_message(&place)
+            )?;
         } else {
             writeln!(io::stdout(), "{} {}", task.id, task.status)?;
         }
@@ -391,7 +399,9 @@ fn execute(
                 }
                 return Ok(None);
             }
-            if current.status == TaskState::Queued {
+            if current.status == TaskState::Queued
+                || orchestrator_runtime::repository::resume_pending(&current)
+            {
                 let place = repo.queue_place(&task.id)?;
                 if place != last_place {
                     if let Some(place) = &place {
@@ -403,14 +413,22 @@ fn execute(
                     }
                     last_place = place;
                 }
-                if last_place.as_ref().is_some_and(|p| p.front.is_some()) {
+                if last_place.as_ref().is_some_and(|p| p.wait_reason.is_some()) {
                     background::advance(&project, "");
                     std::thread::sleep(Duration::from_secs(1));
                     continue;
                 }
             }
             match run_flow(&host, &mut repo, &project, current.clone(), &mut owner) {
-                Err(error) if new && workspace_occupied(&error) => {
+                Err(error)
+                    if workspace_occupied(&error)
+                        && (new
+                            || current.status == TaskState::WaitingForUser
+                                && current
+                                    .analysis
+                                    .as_ref()
+                                    .is_some_and(|a| a["user_message"].is_string())) =>
+                {
                     repo.defer_start(&task.id)?;
                     background::advance(&project, "");
                     std::thread::sleep(Duration::from_secs(1));
@@ -477,6 +495,11 @@ fn work(id: &str, project: &str, fresh_only: bool) -> Result<ExitCode> {
             }
             return Ok(ExitCode::SUCCESS);
         }
+        let answered = task.status == TaskState::WaitingForUser
+            && task
+                .analysis
+                .as_ref()
+                .is_some_and(|a| a["user_message"].is_string());
         let outcome = AiHost::from_env().and_then(|host| {
             let summary = run_flow(&host, &mut repo, &project, task, &mut owner)?;
             log_summary(&summary, &host);
@@ -490,7 +513,7 @@ fn work(id: &str, project: &str, fresh_only: bool) -> Result<ExitCode> {
                 if matches!(error, Error::AlreadyTerminal { .. }) {
                     return Ok(ExitCode::SUCCESS);
                 }
-                if fresh && workspace_occupied(&error) {
+                if (fresh || answered && refused) && workspace_occupied(&error) {
                     repo.defer_start(id)?;
                     return Ok(ExitCode::SUCCESS);
                 }

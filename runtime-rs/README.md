@@ -120,7 +120,7 @@ orchestrator-runtime-rs mcp                           # servidor MCP por stdio
 Repita `--scope` para declarar os caminhos que a tarefa pode alterar. O runtime
 normaliza barras, remove duplicatas e ordena os caminhos. Recusa valores vazios,
 absolutos, com letra de unidade ou com segmentos `..` antes de criar a tarefa.
-Caminhos ainda inexistentes são aceitos. A fila continua com uma tarefa por projeto.
+Caminhos ainda inexistentes são aceitos. Por padrão, o runtime Rust executa uma tarefa por projeto. Com `max_parallel_tasks` maior que 1 em `.orchestrator/config/policies.json`, tarefas com escopos declarados disjuntos podem rodar juntas, até o teto configurado. Escopo inferido não autoriza paralelismo. Veja o [exemplo na referência da CLI](../docs/cli-reference.md).
 
 `task status`, `task result` e as consultas equivalentes no MCP mostram `scope` e
 `scope_origin`: `declared` prevalece sobre `inferred`, e a ausência de ambos é
@@ -418,10 +418,13 @@ Em primeiro plano, Ctrl+C cancela a própria tarefa, mesmo se ainda estiver na f
 Com `--background`, o código indica se a tarefa foi admitida ou enfileirada, não
 se ela terminou com sucesso.
 
-Cada projeto executa uma tarefa por vez. `run` e `orchestrator_run` enfileiram
-por ordem de chegada; use `run --no-queue` ou `queue: false` no MCP para recusar
-se o projeto estiver ocupado no registro. Se um `run --no-queue` perder a vez
-entre o registro e a admissão, ele vai para a fila em vez de ser recusado.
+Por padrão, cada projeto executa uma tarefa por vez, em ordem de chegada. Com
+`max_parallel_tasks` maior que `1`, uma tarefa só passa à frente se seu escopo
+ declarado não cruzar com o de nenhuma tarefa anterior na fila. Uma tarefa sem
+escopo declarado roda sozinha, mesmo que tenha escopo inferido. Use `run --no-queue`
+ou `queue: false` no MCP para recusar quando a admissão não for possível no registro.
+Se um `run --no-queue` perder a vez entre o registro e a admissão, ele vai para a
+fila em vez de ser recusado.
 Se a tarefa anterior já terminou e ainda está
 soltando a trava, a recusa espera brevemente e, se necessário, pede nova tentativa.
 `run` em primeiro plano mostra a posição na saída
@@ -430,15 +433,21 @@ a posição e a tarefa da frente. O tempo de fila não conta no prazo de execuç
 Se um `run` em primeiro plano for encerrado à força enquanto espera na fila,
 a tarefa não é perdida: quando chegar a vez dela, roda em segundo plano.
 
-A próxima tarefa começa em processo próprio quando a anterior termina. Uma
-pergunta, interrupção ou pausa segura a fila; `task status`, `task watch` e
-`orchestrator_status` mostram o bloqueio e como liberar a fila. `task watch`
-continua acompanhando quando a tarefa começa. `cancel` também remove uma tarefa
-que ainda não começou. Se a fila ficar parada, um novo `run` ou `orchestrator_status`
-pode iniciar a próxima. Sem configuração do ai-host, o cancelamento continua
-valendo. A saída de erro só avisa se o projeto estiver livre e houver tarefa
-pendente; se outra tarefa ainda ocupa o projeto, a espera é normal.
-`resume --background` informa o motivo se a retomada for recusada.
+Quando uma tarefa libera vaga, a fila pode iniciar várias tarefas elegíveis em
+processos próprios. Com teto maior que `1`, perguntas, interrupções e pausas
+reservam o escopo, mas não consomem vaga. Uma resposta que amplia o escopo ou
+chega com o teto cheio pode ficar na fila sem perder a resposta nem o ponto de
+retomada. `task status`, `task watch` e `orchestrator_status` mostram por que a
+tarefa espera. `task watch` continua acompanhando quando a tarefa começa. `cancel`
+também remove uma tarefa que ainda não começou. Se a fila ficar parada, um novo
+`run` ou `orchestrator_status` pode fazê-la avançar. Sem configuração do ai-host,
+o cancelamento continua valendo.
+
+O resultado e o diff do validador não incluem mudanças fora do escopo da tarefa
+atribuídas a uma vizinha, mesmo se ela já terminou. O resultado avisa quais
+arquivos foram excluídos, pois um comando da própria tarefa também pode tê-los
+alterado. As suítes ainda usam a árvore compartilhada e podem observar trabalho
+em andamento de outra tarefa.
 `task list`, `task status` e `task watch` só leem.
 
 Ao avançar a fila, o runtime adota também tarefas em `RECEIVED` há pelo menos

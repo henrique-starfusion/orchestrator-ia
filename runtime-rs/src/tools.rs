@@ -484,6 +484,9 @@ fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
     if meta.len() > MAX_FILE {
         return Err(format!("arquivo de {} bytes, grande demais", meta.len()));
     }
+    if crate::workspace::is_database(path) {
+        return Err("o banco do orquestrador não pode ser lido como arquivo".into());
+    }
     fs::read(path).map_err(|e| e.to_string())
 }
 

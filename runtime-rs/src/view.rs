@@ -162,8 +162,16 @@ pub fn queue_message(place: &QueuePlace) -> String {
         "queued" => "Também está na fila.".into(),
         _ => "Está em execução.".into(),
     };
+    let reason = match place.wait_reason {
+        Some("project_limit") => " Teto de tarefas do projeto atingido.",
+        Some("scope_overlap") => " O escopo cruza com o da tarefa indicada.",
+        Some("undeclared_scope") => {
+            " Uma das tarefas não tem escopo declarado e precisa rodar sozinha."
+        }
+        _ => "",
+    };
     format!(
-        "Na fila: posição {position}, tarefa da frente {id} ({}). {action}",
+        "Na fila: posição {position}, tarefa da frente {id} ({}).{reason} {action}",
         front.status
     )
 }
@@ -182,7 +190,7 @@ pub fn add_scope(out: &mut Value, task: &crate::models::TaskRecord) {
 }
 
 pub fn add_question(out: &mut Value, task: &crate::models::TaskRecord) {
-    if task.status != TaskState::WaitingForUser {
+    if task.status != TaskState::WaitingForUser || crate::repository::resume_pending(task) {
         return;
     }
     let Some(analysis) = &task.analysis else {
@@ -206,7 +214,11 @@ pub fn add_question(out: &mut Value, task: &crate::models::TaskRecord) {
 /// Resposta da inscrição, com a posição observada na própria transação.
 pub fn queued_status(task: &crate::models::TaskRecord, place: &QueuePlace) -> Value {
     let mut out = json!({
-        "task_id": task.id, "status": TaskState::Queued, "terminal": false, "interrupted": false,
+        "task_id": task.id,
+        "status": if crate::repository::resume_pending(task) { task.status } else { TaskState::Queued },
+        "terminal": false, "interrupted": false,
+        "wait_reason": place.wait_reason,
+        "resume_pending": crate::repository::resume_pending(task),
         "queue_position": place.position,
         "blocked_by": place.front.as_ref().map(|front| &front.id),
         "blocked_by_status": place.front.as_ref().map(|front| front.status),
@@ -225,6 +237,8 @@ pub(crate) struct StatusCursor {
     version: u8,
     task_id: String,
     state: TaskState,
+    #[serde(default)]
+    resume_pending: bool,
     iteration: i64,
     stage: Option<String>,
     transition: Option<i64>,
@@ -243,7 +257,7 @@ impl StatusCursor {
 
     pub(crate) fn ready(&self) -> bool {
         self.state.is_terminal()
-            || self.state == TaskState::WaitingForUser
+            || (self.state == TaskState::WaitingForUser && !self.resume_pending)
             || self.interrupted
             || self.paused
     }
@@ -256,6 +270,7 @@ pub(crate) fn status_cursor(repo: &Repository, project: &Path, id: &str) -> Resu
         version: 1,
         task_id: task.id.clone(),
         state: task.status,
+        resume_pending: crate::repository::resume_pending(&task),
         iteration: task.iteration,
         stage: repo.current_stage(id)?,
         transition: repo
@@ -285,7 +300,7 @@ pub(crate) fn status_with_cursor(
     }
     let next_action = if cursor.state.is_terminal() {
         "orchestrator_result"
-    } else if cursor.state == TaskState::WaitingForUser {
+    } else if cursor.state == TaskState::WaitingForUser && !cursor.resume_pending {
         "orchestrator_message"
     } else if cursor.paused || cursor.interrupted {
         if checkpoint::can_recover(project, id, cursor.iteration) {
@@ -312,7 +327,7 @@ pub fn status(repo: &Repository, project: &Path, id: &str) -> Result<Value> {
 
 fn status_inner(repo: &Repository, project: &Path, id: &str, details: bool) -> Result<Value> {
     let mut task = repo.require(id)?;
-    if task.status == TaskState::Queued {
+    if task.status == TaskState::Queued || crate::repository::resume_pending(&task) {
         if let Some(place) = repo.queue_place(id)? {
             let out = queued_status(&task, &place);
             return Ok(if details { out } else { compact_status(out) });
@@ -464,6 +479,8 @@ fn compact_status(mut out: Value) -> Value {
                     | "current_step"
                     | "queue_position"
                     | "blocked_reason"
+                    | "wait_reason"
+                    | "resume_pending"
                     | "blocked_by"
                     | "scope"
                     | "scope_origin"

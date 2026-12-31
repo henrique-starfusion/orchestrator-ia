@@ -72,6 +72,14 @@ pub fn locate(explicit: Option<&str>) -> Result<PathBuf> {
         .to_owned())
 }
 
+/// O banco e os auxiliares dele (`-wal`, `-shm`). Em Unix, abrir e fechar um deles fora do
+/// SQLite solta as travas do processo inteiro; outro processo então encurta o `-shm` em uso
+/// e a tarefa cai com SIGBUS.
+pub(crate) fn is_database(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with("orchestrator.db"))
+}
+
 pub fn database_path(project: &Path) -> PathBuf {
     project
         .join(".orchestrator")

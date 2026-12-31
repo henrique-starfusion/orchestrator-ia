@@ -71,7 +71,7 @@ fn ended(project: &Path, task: &TaskRecord) -> Option<End> {
         Some(End::Completed)
     } else if task.status.is_terminal() {
         Some(End::Failed)
-    } else if task.status == TaskState::WaitingForUser {
+    } else if task.status == TaskState::WaitingForUser && !crate::repository::resume_pending(task) {
         Some(End::Question)
     } else if checkpoint::paused(task).is_some() {
         Some(End::Paused)

@@ -208,3 +208,24 @@ fn the_diff_ignores_user_prefixes_and_keeps_accents() {
     let diff = baseline.diff(&baseline.changes().files);
     assert!(diff.contains("+++ b/ação.txt"), "{diff}");
 }
+
+/// Abrir o banco fora do SQLite soltaria as travas que o próprio processo tem nele.
+#[test]
+fn the_runtime_database_is_never_read_as_a_project_file() {
+    let dir = repo();
+    let data = dir.path().join(".orchestrator/data");
+    fs::create_dir_all(&data).unwrap();
+    let names = [
+        "orchestrator.db",
+        "orchestrator.db-wal",
+        "orchestrator.db-shm",
+    ];
+    for name in names {
+        fs::write(data.join(name), "antes").unwrap();
+    }
+    let baseline = Baseline::capture(dir.path());
+    for name in names {
+        fs::write(data.join(name), "depois").unwrap();
+    }
+    assert!(files(&baseline).is_empty());
+}

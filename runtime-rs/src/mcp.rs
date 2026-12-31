@@ -1056,6 +1056,16 @@ const FOLLOW_STATUS: &str = "Acompanhe com orchestrator_status usando wait_secon
 
 fn started(repo: &Repository, project: &Path, task: &crate::models::TaskRecord) -> Result<Value> {
     let (task, warning) = background::start(repo, project, task)?;
+    if crate::repository::resume_pending(&task)
+        && let Some(place) = repo.queue_place(&task.id)?
+    {
+        let mut status = view::queued_status(&task, &place);
+        status["message"] = json!(format!(
+            "{} {FOLLOW_STATUS}",
+            status["message"].as_str().unwrap_or_default()
+        ));
+        return Ok(status);
+    }
     Ok(started_status(task, warning))
 }
 

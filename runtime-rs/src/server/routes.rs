@@ -86,7 +86,9 @@ impl Engine {
             activity.pending += pending;
             activity.queued += queued;
             if let Some(id) = ready {
-                waiting_for_capacity += queued;
+                if pending == 0 {
+                    waiting_for_capacity += queued;
+                }
                 activity.ready.push((workspace, id));
             }
         }

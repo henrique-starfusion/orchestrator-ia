@@ -4,6 +4,44 @@ use crate::models::TaskRecord;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct Neighbor {
+    pub id: String,
+    pub scope: Vec<String>,
+    pub status: crate::state::TaskState,
+}
+
+pub(crate) type Excluded = std::collections::BTreeMap<String, BTreeSet<String>>;
+
+pub(crate) fn exclude_neighbors(
+    files: &mut BTreeSet<String>,
+    scope: &[String],
+    written: &BTreeSet<String>,
+    neighbors: &[Neighbor],
+    excluded: &mut Excluded,
+) {
+    let outside = if normalize(scope).is_empty() {
+        files.clone()
+    } else {
+        self::outside(files.iter(), scope)
+    };
+    files.retain(|path| {
+        if !outside.contains(path) || written.contains(path) {
+            return true;
+        }
+        if let Some(neighbor) = neighbors.iter().find(|n| {
+            !n.scope.is_empty() && self::outside(std::iter::once(path), &n.scope).is_empty()
+        }) {
+            excluded
+                .entry(neighbor.id.clone())
+                .or_default()
+                .insert(path.clone());
+            return false;
+        }
+        true
+    });
+}
+
 pub(crate) fn project_path(raw: &str) -> Option<String> {
     let text = raw.replace('\\', "/");
     let parts: Vec<_> = text

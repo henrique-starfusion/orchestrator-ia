@@ -233,9 +233,16 @@ fn advance_unmanaged(project: &Path, ignore: &str) {
             return;
         }
     };
-    if let Err(error) = advance_queue(project, ignore) {
-        let message = redact::hide(&error.to_string(), Some(host.token()));
-        eprintln!("[AVISO] não foi possível avançar a fila: {message}");
+    loop {
+        match advance_queue(project, ignore) {
+            Ok(true) => (),
+            Ok(false) => break,
+            Err(error) => {
+                let message = redact::hide(&error.to_string(), Some(host.token()));
+                eprintln!("[AVISO] não foi possível avançar a fila: {message}");
+                break;
+            }
+        }
     }
 }
 
@@ -247,8 +254,13 @@ pub(crate) fn advance_queue(project: &Path, ignore: &str) -> Result<bool> {
     keep_stdio_private();
     // Não usa process::run: no Ctrl+C os comandos do executor já foram bloqueados.
     let launched = (|| -> Result<()> {
-        let status = Command::new(worker_executable()?)
-            .args(["launch", &task.id, "--fresh", "--project"])
+        let mut command = Command::new(worker_executable()?);
+        command.args(["launch", &task.id]);
+        if !crate::repository::resume_pending(&task) {
+            command.arg("--fresh");
+        }
+        let status = command
+            .arg("--project")
             .arg(project)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

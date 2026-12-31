@@ -589,6 +589,7 @@ def check_queue(tmp: Path) -> None:
         assert queued == {
             "to": "QUEUED", "summary": f"QUEUED behind {front} pos={position}",
             "blocked_by": front, "queue_position": position, "reason": "workspace_busy",
+            "wait_reason": "undeclared_scope",
         }
 
 

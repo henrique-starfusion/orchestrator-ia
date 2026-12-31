@@ -107,7 +107,16 @@ Opções de `run`: `--project`, `--max-iterations`, `--timeout`, `--planner`, `-
 orchestrator run --background --scope src/auth --scope docs --prompt "Documente a autenticação em docs"
 ```
 
-Cada caminho deve ser relativo à raiz do projeto. Caminhos absolutos, letras de unidade, segmentos `..` e valores vazios são recusados antes de criar a tarefa. O caminho não precisa existir. A fila continua executando uma tarefa por projeto, mesmo com escopos disjuntos.
+Cada caminho deve ser relativo à raiz do projeto. Caminhos absolutos, letras de unidade, segmentos `..` e valores vazios são recusados antes de criar a tarefa. O caminho não precisa existir.
+
+No runtime Rust, inclua `"max_parallel_tasks": 2` no objeto existente em `.orchestrator/config/policies.json`. Em um projeto com as pastas `src` e `docs`, execute:
+
+```sh
+orchestrator run --background --scope src --prompt "Revise as mensagens de erro em src"
+orchestrator run --background --scope docs --prompt "Atualize o guia de contribuição em docs"
+```
+
+Se ambas ainda estiverem em execução, podem rodar juntas porque os escopos declarados são disjuntos. Uma tarefa sem escopo declarado roda sozinha. Sem a chave, ou com valor `1`, a fila continua serial. Consulte `orchestrator task status <id> --json` para ver o motivo da espera em `wait_reason`.
 
 `task status` e `task result` mostram `scope` e `scope_origin` em JSON (padrão) ou uma linha de escopo com `--text`. A origem é `declared`, `inferred` ou `unknown`. As ferramentas de edição recusam escritas cujo caminho resolvido esteja fora do escopo declarado; o escopo inferido não limita escritas. O shell não é bloqueado nem revertido. Desvios detectados pelo Git são avisados na saída do comando para o agente, no status, no resultado e ao validador, sem reprovação automática. Essa detecção não cobre arquivos ignorados pelo Git.
 

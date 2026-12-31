@@ -202,10 +202,36 @@ impl Learning {
         }
         let path = project.join(relative_path(&self.task_id));
         atomic_write(&path, ".learning-", self.markdown(digest).as_bytes())?;
-        self.update_index(&project.join(".orchestrator/memory/index.json"), digest)
+        self.update_index(project, digest)
     }
 
-    fn update_index(&self, path: &Path, digest: &str) -> Result<()> {
+    fn update_index(&self, project: &Path, digest: &str) -> Result<()> {
+        // Mantenha o arquivo de trava entre exportações: removê-lo permitiria que
+        // dois processos travassem arquivos distintos com o mesmo nome.
+        let lock_path =
+            crate::workspace::database_path(project).with_file_name("learning-index.lock");
+        fs::create_dir_all(lock_path.parent().expect("a trava tem pasta"))?;
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock_path)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(Error::Workspace(
+                        "prazo esgotado ao travar o índice de aprendizados".into(),
+                    ));
+                }
+                Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
+        let path = &project.join(".orchestrator/memory/index.json");
         let mut index: Value = match fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
@@ -263,4 +289,79 @@ fn atomic_write(path: &Path, prefix: &str, data: &[u8]) -> Result<()> {
         }
     }
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn concurrent_exports_preserve_both_learning_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let barrier = Barrier::new(2);
+        let learning = |id: &str| Learning {
+            task_id: id.into(),
+            objective: id.into(),
+            status: "COMPLETED".into(),
+            success: true,
+            score: None,
+            task_type: "test".into(),
+            strategy: None,
+            roles: BTreeMap::new(),
+            decisions: vec![],
+            skills_used: vec![],
+            files_touched: vec![],
+            tests: vec![],
+            blockers: vec![],
+            recommendations: vec![],
+            documentation: Value::Null,
+        };
+        let lock_path =
+            crate::workspace::database_path(project).with_file_name("learning-index.lock");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let lock = fs::File::create(lock_path).unwrap();
+        lock.lock().unwrap();
+        let index_path = project.join(".orchestrator/memory/index.json");
+        std::thread::scope(|threads| {
+            let jobs: Vec<_> = ["primeira", "segunda"]
+                .into_iter()
+                .map(|id| {
+                    let barrier = &barrier;
+                    let entry = learning(id);
+                    threads.spawn(move || {
+                        barrier.wait();
+                        entry.export(project, id).unwrap();
+                    })
+                })
+                .collect();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !["primeira", "segunda"]
+                .iter()
+                .all(|id| project.join(relative_path(id)).is_file())
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "exportações não gravaram os aprendizados"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let index_written_while_locked = index_path.exists();
+            drop(lock);
+            for job in jobs {
+                job.join().unwrap();
+            }
+            assert!(!index_written_while_locked);
+        });
+        let index: Value = serde_json::from_slice(&fs::read(index_path).unwrap()).unwrap();
+        let mut ids: Vec<_> = index["learnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["task_id"].as_str().unwrap())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["primeira", "segunda"]);
+    }
 }

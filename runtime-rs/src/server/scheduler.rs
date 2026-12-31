@@ -40,11 +40,7 @@ fn handoff_first<T>(candidates: impl Iterator<Item = T>, launch: impl FnMut(T) -
 
 impl State {
     fn free(&self, activity: &Activity, limit: usize) -> usize {
-        let occupied = activity
-            .running
-            .iter()
-            .map(|(id, running)| (*running).max(usize::from(self.reserved.contains(id))))
-            .sum::<usize>();
+        let occupied = activity.running.values().sum::<usize>() + self.reserved.len();
         limit.saturating_sub(occupied)
     }
 
@@ -257,6 +253,22 @@ mod tests {
         net::{Ipv4Addr, SocketAddr},
         sync::atomic::{AtomicBool, AtomicUsize},
     };
+
+    #[test]
+    fn global_capacity_counts_two_running_tasks_and_a_launch_reservation_in_one_project() {
+        let activity = Activity {
+            running: BTreeMap::from([("projeto".into(), 2)]),
+            pending: 0,
+            ready: Vec::new(),
+            queued: 0,
+        };
+        let state = State {
+            reserved: BTreeSet::from(["projeto".into()]),
+            ..Default::default()
+        };
+        assert_eq!(state.free(&activity, 3), 0);
+        assert_eq!(state.free(&activity, 4), 1);
+    }
 
     #[test]
     fn exit_handoff_skips_projects_that_did_not_launch() {

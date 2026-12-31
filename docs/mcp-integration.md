@@ -27,13 +27,13 @@ orchestrator health
 
 ## Acompanhar tarefas pelo MCP
 
-Envie `scope: ["src/auth", "docs"]` em `orchestrator_run` para declarar os caminhos que a tarefa pode alterar. `orchestrator_status` e `orchestrator_result` mostram o escopo efetivo em `scope` e a origem em `scope_origin` (`declared`, `inferred` ou `unknown`). As ferramentas de edição recusam escritas cujo caminho resolvido esteja fora do escopo declarado. O shell não é bloqueado nem revertido, mas o runtime avisa sobre desvios detectados pelo Git. Citar ou exigir um caminho no objetivo não amplia o escopo: declare-o em `scope` ou encaminhe a aprovação do usuário quando a tarefa perguntar. A declaração não altera a fila.
+Envie `scope: ["src/auth", "docs"]` em `orchestrator_run` para declarar os caminhos que a tarefa pode alterar. `orchestrator_status` e `orchestrator_result` mostram o escopo efetivo em `scope` e a origem em `scope_origin` (`declared`, `inferred` ou `unknown`). As ferramentas de edição recusam escritas cujo caminho resolvido esteja fora do escopo declarado. O shell não é bloqueado nem revertido, mas o runtime avisa sobre desvios detectados pelo Git. Citar ou exigir um caminho no objetivo não amplia o escopo: declare-o em `scope` ou encaminhe a aprovação do usuário quando a tarefa perguntar. No runtime Rust, com `max_parallel_tasks` maior que `1`, escopos declarados disjuntos podem executar ao mesmo tempo. Consulte `wait_reason` em `orchestrator_status` para distinguir teto do projeto (`project_limit`), conflito de escopo (`scope_overlap`), falta de escopo declarado (`undeclared_scope`) e teto global (`global_limit`).
 
 Após `orchestrator_run`, chame `orchestrator_status` com `task_id` e `wait_seconds: 50`. Na chamada seguinte, envie também o `cursor` devolvido para não perder mudanças entre consultas. Não faça consultas em sequência sem espera.
 
 `wait_seconds` aceita inteiros de 0 a 50 (padrão 0). A espera termina quando muda o estado, o estágio ou a volta, quando a tarefa para ou pede uma resposta, ou quando o prazo acaba. Sinais de vida e passos comuns não encerram a espera. Com espera ou cursor, a resposta é curta; use `details: true` para incluir a cadeia e os últimos passos. Sem esses parâmetros, a resposta mantém o formato anterior.
 
-Em `WAITING_FOR_USER`, mostre a pergunta e as opções recebidas de `orchestrator_status` ou `orchestrator_result`. Para decisões de escopo, mostre também `scope_paths`. A decisão é do usuário: não escolha nem envie uma opção por ele. Encaminhe somente a resposta que ele der usando `orchestrator_message`.
+Em `WAITING_FOR_USER`, se `resume_pending` for verdadeiro, a resposta já foi recebida: continue acompanhando com `orchestrator_status`, sem pedir que o usuário responda novamente. Caso contrário, mostre a pergunta e as opções recebidas de `orchestrator_status` ou `orchestrator_result`. Para decisões de escopo, mostre também `scope_paths`. A decisão é do usuário: não escolha nem envie uma opção por ele. Encaminhe somente a resposta que ele der usando `orchestrator_message`.
 
 Se `orchestrator_run` informar em `warning` que a tarefa pode cair com a sessão, use `orchestrator_resume` caso isso aconteça.
 

@@ -307,6 +307,25 @@ impl Flow<'_> {
                 run.done.report += &format!("\n\nFicou de fora por decisão do usuário: {paths}");
             }
         }
+        let mut excluded = Vec::new();
+        for (neighbor, files) in &run.done.excluded {
+            for file in files.difference(&run.done.changed) {
+                excluded.push(run.tracker.safe(&format!("{file} (tarefa {neighbor})")));
+            }
+        }
+        if !excluded.is_empty() {
+            let extra = excluded.len().saturating_sub(20);
+            excluded.truncate(20);
+            let suffix = if extra == 0 {
+                String::new()
+            } else {
+                format!(" e mais {extra}")
+            };
+            run.done.warnings.insert(format!(
+                "Arquivos atribuídos a tarefas vizinhas e excluídos deste resultado: {}{suffix}. Um comando desta tarefa também pode tê-los alterado.",
+                excluded.join(", "),
+            ));
+        }
         let mut summary = Summary {
             task: run.task,
             changed_files: run.done.changed,
@@ -372,13 +391,19 @@ impl Flow<'_> {
         if let Some(preparation) = &mut done.preparation {
             if !done.baseline_tests.is_empty()
                 && preparation.workspace.as_ref().is_none_or(|workspace| {
-                    let changes = workspace.changes();
+                    let mut changes = workspace.changes();
+                    changes.files.retain(|file| !agent::is_runtime_state(file));
+                    self.filter_recovered(
+                        task,
+                        &mut changes.files,
+                        &done.written,
+                        &mut done.neighbors,
+                        &mut done.excluded,
+                        &mut done.warnings,
+                    );
                     !workspace.is_available()
                         || !changes.warnings.is_empty()
-                        || changes
-                            .files
-                            .iter()
-                            .any(|file| !agent::is_runtime_state(file))
+                        || !changes.files.is_empty()
                 })
             {
                 done.baseline_tests.clear();
@@ -387,10 +412,17 @@ impl Flow<'_> {
             }
         } else {
             if let Some(start) = &done.start {
-                let changes = start.changes();
-                let files = changes.files.into_iter();
-                done.changed
-                    .extend(files.filter(|f| !agent::is_runtime_state(f)));
+                let mut changes = start.changes();
+                changes.files.retain(|f| !agent::is_runtime_state(f));
+                self.filter_recovered(
+                    task,
+                    &mut changes.files,
+                    &done.written,
+                    &mut done.neighbors,
+                    &mut done.excluded,
+                    &mut done.warnings,
+                );
+                done.changed.extend(changes.files);
                 done.warnings.extend(changes.warnings);
             }
             if !paused && !done.changed.is_empty() {
@@ -399,8 +431,8 @@ impl Flow<'_> {
                     .insert(provider(&self.models.executor).to_owned());
             }
             done.warnings.insert(
-                "A tarefa foi interrompida e retomada: o que mudou no projeto nesse intervalo \
-                 conta como alteração dela."
+                "A tarefa foi interrompida e retomada: as mudanças no intervalo foram \
+                 comparadas com o escopo declarado das tarefas vizinhas."
                     .into(),
             );
         }
@@ -418,6 +450,43 @@ impl Flow<'_> {
         // Antes de `admit` mudar o estado: esta retomada também pode cair.
         done.save(self.project, &task.id)?;
         Ok(Some(done))
+    }
+
+    fn filter_recovered(
+        &self,
+        task: &TaskRecord,
+        files: &mut BTreeSet<String>,
+        written: &BTreeSet<String>,
+        neighbors: &mut Vec<crate::scope::Neighbor>,
+        excluded: &mut crate::scope::Excluded,
+        warnings: &mut BTreeSet<String>,
+    ) {
+        match self.repo.neighbors(&task.project_path, &task.id) {
+            Ok(fresh) => {
+                for neighbor in fresh {
+                    if let Some(previous) =
+                        neighbors.iter_mut().find(|other| other.id == neighbor.id)
+                    {
+                        *previous = neighbor;
+                    } else {
+                        neighbors.push(neighbor);
+                    }
+                }
+            }
+            Err(_) => {
+                warnings.insert(
+                    "Não foi possível conferir tarefas vizinhas; usando a última lista conhecida."
+                        .into(),
+                );
+            }
+        }
+        crate::scope::exclude_neighbors(
+            files,
+            &task.constraints.scope,
+            written,
+            neighbors,
+            excluded,
+        );
     }
 
     /// Tempo de execução que a tarefa já tinha gasto no último sinal de vida.
@@ -825,7 +894,12 @@ impl Flow<'_> {
                 },
                 self.host.token(),
             );
-            let attempt = self.agent(run, role, &model, &prompt, Some(&format))?;
+            let mut attempt = self.agent(run, role, &model, &prompt, Some(&format))?;
+            run.done.written.append(&mut attempt.written);
+            run.done.neighbors = std::mem::take(&mut attempt.neighbors);
+            for (id, files) in std::mem::take(&mut attempt.excluded) {
+                run.done.excluded.entry(id).or_default().extend(files);
+            }
             let changed = !attempt.changed_files.is_empty();
             run.done.changed.extend(attempt.changed_files);
             self.check_scope(run, role)?;
@@ -1517,6 +1591,12 @@ impl Flow<'_> {
             run.chain_warnings.borrow_mut().insert(warning);
         }
         let Self { repo, report, .. } = self;
+        let database = self.database;
+        let project = &run.task.project_path;
+        let neighbors = || match Repository::open_read_only(database)? {
+            Some(repo) => repo.neighbors(project, id),
+            None => Ok(Vec::new()),
+        };
         let tracker = &run.tracker;
         let begin = |what: &str| tracker.start(Lane::Agent, what, Some(role.name()), Some(model));
         let progress = |data: Value| Event {
@@ -1524,73 +1604,76 @@ impl Flow<'_> {
             agent: Some(provider(&shown_model).into()),
             ..Event::new("agent_progress", data)
         };
-        let mut attempt = agent::attempt(self.host, &job, &mut |activity| {
-            // Daqui em diante o nome só vai para eventos.
-            let model = shown_model.as_str();
-            match activity {
-                // O que só serve para mostrar não derruba a tarefa se não puder ser gravado.
-                Activity::Waiting { round } => {
-                    let what = format!("esperando a resposta do modelo (turno {round})");
-                    begin(&what);
-                    let _ = repo.add_event(
-                        id,
-                        &progress(json!({
-                            "phase": "started", "tool": "model", "round": round,
-                            "model": model, "summary": what,
-                        })),
-                    );
-                }
-                Activity::RetryWait => {}
-                Activity::Retry(retry) => {
-                    let wait = retry.wait.as_secs_f64();
-                    let what = format!(
-                        "esperando o modelo: {}; tentativa {}/{} após espera de {wait} s",
-                        retry.reason, retry.attempt, retry.limit
-                    );
-                    begin(&what);
-                    let _ = repo.add_event(
-                        id,
-                        &progress(json!({
-                            "phase": "retry", "tool": "model", "model": model,
-                            "reason": retry.reason, "attempt": retry.attempt,
-                            "limit": retry.limit, "wait_s": wait, "summary": what,
-                        })),
-                    );
-                }
-                Activity::ToolStarted(call) => {
-                    if let Some(data) = start_tool(tracker, call, role, model) {
-                        let _ = repo.add_event(id, &progress(data));
+        let mut attempt = agent::attempt_with_neighbors(
+            self.host,
+            &job,
+            &mut |activity| {
+                // Daqui em diante o nome só vai para eventos.
+                let model = shown_model.as_str();
+                match activity {
+                    // O que só serve para mostrar não derruba a tarefa se não puder ser gravado.
+                    Activity::Waiting { round } => {
+                        let what = format!("esperando a resposta do modelo (turno {round})");
+                        begin(&what);
+                        let _ = repo.add_event(
+                            id,
+                            &progress(json!({
+                                "phase": "started", "tool": "model", "round": round,
+                                "model": model, "summary": what,
+                            })),
+                        );
                     }
-                }
-                Activity::ToolFinished {
-                    call,
-                    ok,
-                    took,
-                    effect,
-                    files,
-                } => {
-                    tracker.finish(Lane::Agent);
-                    let tool = tracker.safe(&call.name);
-                    let target = tracker.safe(&target(&call.arguments));
-                    report(&format!(
-                        "  {tool} {target}{}",
-                        if ok { "" } else { " (erro)" }
-                    ));
-                    let mut data = json!({
-                        "phase": "finished", "tool": tool, "target": target, "ok": ok,
-                        "duration_s": took.as_secs_f64(),
-                        "summary": outcome(call, &tool, &target, ok, took, effect),
-                    });
-                    match effect {
-                        Some(Effect::Created) => data["effect"] = "created".into(),
-                        Some(Effect::Changed) => data["effect"] = "changed".into(),
-                        Some(Effect::Command { code, timed_out }) => {
-                            data["effect"] = "command".into();
-                            data["exit_code"] = json!(code);
-                            data["timed_out"] = timed_out.into();
-                            let mut summary = outcome(call, &tool, &target, ok, took, effect);
-                            let total = files.len();
-                            let entries: Vec<_> = files.into_iter().take(200).enumerate().map(|(index, (path, created))| {
+                    Activity::RetryWait => {}
+                    Activity::Retry(retry) => {
+                        let wait = retry.wait.as_secs_f64();
+                        let what = format!(
+                            "esperando o modelo: {}; tentativa {}/{} após espera de {wait} s",
+                            retry.reason, retry.attempt, retry.limit
+                        );
+                        begin(&what);
+                        let _ = repo.add_event(
+                            id,
+                            &progress(json!({
+                                "phase": "retry", "tool": "model", "model": model,
+                                "reason": retry.reason, "attempt": retry.attempt,
+                                "limit": retry.limit, "wait_s": wait, "summary": what,
+                            })),
+                        );
+                    }
+                    Activity::ToolStarted(call) => {
+                        if let Some(data) = start_tool(tracker, call, role, model) {
+                            let _ = repo.add_event(id, &progress(data));
+                        }
+                    }
+                    Activity::ToolFinished {
+                        call,
+                        ok,
+                        took,
+                        effect,
+                        files,
+                    } => {
+                        tracker.finish(Lane::Agent);
+                        let tool = tracker.safe(&call.name);
+                        let target = tracker.safe(&target(&call.arguments));
+                        report(&format!(
+                            "  {tool} {target}{}",
+                            if ok { "" } else { " (erro)" }
+                        ));
+                        let mut data = json!({
+                            "phase": "finished", "tool": tool, "target": target, "ok": ok,
+                            "duration_s": took.as_secs_f64(),
+                            "summary": outcome(call, &tool, &target, ok, took, effect),
+                        });
+                        match effect {
+                            Some(Effect::Created) => data["effect"] = "created".into(),
+                            Some(Effect::Changed) => data["effect"] = "changed".into(),
+                            Some(Effect::Command { code, timed_out }) => {
+                                data["effect"] = "command".into();
+                                data["exit_code"] = json!(code);
+                                data["timed_out"] = timed_out.into();
+                                let mut summary = outcome(call, &tool, &target, ok, took, effect);
+                                let total = files.len();
+                                let entries: Vec<_> = files.into_iter().take(200).enumerate().map(|(index, (path, created))| {
                                 let path = crate::redact::hide(&path, Some(self.host.token()));
                                 if index < 10 {
                                     let verb = if created { "criou" } else { "alterou" };
@@ -1598,19 +1681,22 @@ impl Flow<'_> {
                                 }
                                 json!({"path": path, "effect": if created { "created" } else { "changed" }})
                             }).collect();
-                            if total > 10 {
-                                summary.push_str(&format!("; mais {} arquivo(s)", total - 10));
+                                if total > 10 {
+                                    summary.push_str(&format!("; mais {} arquivo(s)", total - 10));
+                                }
+                                data["summary"] = summary.into();
+                                data["files"] = entries.into();
                             }
-                            data["summary"] = summary.into();
-                            data["files"] = entries.into();
+                            None => {}
                         }
-                        None => {}
+                        let _ = repo.add_event(id, &progress(data));
                     }
-                    let _ = repo.add_event(id, &progress(data));
                 }
-            }
-            check_cancelled(repo, id)
-        })?;
+                check_cancelled(repo, id)
+            },
+            run.done.neighbors.clone(),
+            &neighbors,
+        )?;
         tracker.finish(Lane::Agent);
         let error = attempt.result.as_ref().err().map(ToString::to_string);
         // Uma rota de reserva do ai-host aparece aqui.

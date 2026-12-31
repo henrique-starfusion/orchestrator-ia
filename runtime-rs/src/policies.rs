@@ -8,6 +8,7 @@ use std::{fs, path::Path, time::Duration};
 pub struct Policies {
     pub maximum_iterations: i64,
     pub engine_server_idle_timeout_seconds: i64,
+    pub max_parallel_tasks: usize,
     pub engine_server_global_max_parallel_tasks: usize,
     pub skill_selection_enabled: bool,
     pub max_skills: usize,
@@ -31,6 +32,7 @@ impl Default for Policies {
         Self {
             maximum_iterations: 3,
             engine_server_idle_timeout_seconds: 1800,
+            max_parallel_tasks: 1,
             engine_server_global_max_parallel_tasks: 4,
             skill_selection_enabled: true,
             max_skills: 5,
@@ -54,31 +56,26 @@ impl Default for Policies {
     }
 }
 
-fn global_limit(value: &Value) -> Result<usize> {
+fn task_limit(value: &Value, default: usize, key: &str) -> Result<usize> {
+    let invalid = || Error::Workspace(format!("{key} precisa ser conversível para inteiro"));
     let limit = match value {
-        Value::Null | Value::Bool(false) => 4,
+        Value::Null | Value::Bool(false) => default,
         Value::Bool(true) => 1,
         Value::Number(n) => {
-            let n = n.as_f64().ok_or_else(invalid_global_limit)?;
-            if n == 0.0 { 4 } else { n as usize }
+            let n = n.as_f64().ok_or_else(invalid)?;
+            if n == 0.0 { default } else { n as usize }
         }
-        Value::String(s) if s.is_empty() => 4,
+        Value::String(s) if s.is_empty() => default,
         Value::String(s) => s
             .trim()
             .parse::<i128>()
-            .map_err(|_| invalid_global_limit())?
+            .map_err(|_| invalid())?
             .clamp(1, usize::MAX as i128) as usize,
-        Value::Array(items) if items.is_empty() => 4,
-        Value::Object(items) if items.is_empty() => 4,
-        _ => return Err(invalid_global_limit()),
+        Value::Array(items) if items.is_empty() => default,
+        Value::Object(items) if items.is_empty() => default,
+        _ => return Err(invalid()),
     };
     Ok(limit.max(1))
-}
-
-fn invalid_global_limit() -> Error {
-    Error::Workspace(
-        "engine_server_global_max_parallel_tasks precisa ser conversível para inteiro".into(),
-    )
 }
 
 impl Policies {
@@ -106,8 +103,10 @@ impl Policies {
     }
 
     fn apply(&mut self, raw: &Value) -> Result<()> {
-        self.engine_server_global_max_parallel_tasks =
-            global_limit(&raw["engine_server_global_max_parallel_tasks"])?;
+        const PROJECT: &str = "max_parallel_tasks";
+        const GLOBAL: &str = "engine_server_global_max_parallel_tasks";
+        self.max_parallel_tasks = task_limit(&raw[PROJECT], 1, PROJECT)?;
+        self.engine_server_global_max_parallel_tasks = task_limit(&raw[GLOBAL], 4, GLOBAL)?;
         let compact = &raw["context_compaction"];
         if let Some(enabled) = compact["enabled"].as_bool() {
             self.context_compaction_enabled = enabled;
@@ -190,6 +189,29 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn project_limit_defaults_to_serial_and_names_invalid_key() {
+        let mut policies = Policies::default();
+        assert_eq!(policies.max_parallel_tasks, 1);
+        for (value, expected) in [
+            (json!(null), 1),
+            (json!(false), 1),
+            (json!(0), 1),
+            (json!(-2), 1),
+            (json!(" 2 "), 2),
+            (json!(3.9), 3),
+        ] {
+            policies
+                .apply(&json!({"max_parallel_tasks": value}))
+                .unwrap();
+            assert_eq!(policies.max_parallel_tasks, expected);
+        }
+        let error = policies
+            .apply(&json!({"max_parallel_tasks": "2.9"}))
+            .unwrap_err();
+        assert!(error.to_string().contains("max_parallel_tasks precisa"));
+    }
+
+    #[test]
     fn engine_global_limit_uses_python_defaults_and_conversion() {
         assert_eq!(
             Policies::default().engine_server_global_max_parallel_tasks,
@@ -208,7 +230,14 @@ mod tests {
             (json!(" 12 "), 12),
             (json!("0"), 1),
         ] {
-            assert_eq!(global_limit(&value).unwrap(), expected, "{value}");
+            let mut policies = Policies::default();
+            policies
+                .apply(&json!({"engine_server_global_max_parallel_tasks": value}))
+                .unwrap();
+            assert_eq!(
+                policies.engine_server_global_max_parallel_tasks, expected,
+                "{value}"
+            );
         }
         for value in [json!("abc"), json!("2.9"), json!([1])] {
             let mut policies = Policies::default();

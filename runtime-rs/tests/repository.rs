@@ -161,6 +161,119 @@ fn only_one_connection_reserves_the_queue_head_after_the_owner_releases_it() {
 }
 
 #[test]
+fn a_serial_waiter_keeps_its_turn_and_scoped_claims_share_the_last_slot() {
+    use orchestrator_runtime::{
+        checkpoint::Owner,
+        repository::{Registration, WhenBusy},
+        workspace::database_path,
+    };
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.to_str().unwrap();
+    let config = root.join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("policies.json"), r#"{"max_parallel_tasks":2}"#).unwrap();
+    let path = database_path(root);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&path).unwrap();
+    let scoped = |name: &str, scope: &str| {
+        let mut task = TaskRecord::new(name, project);
+        task.constraints.scope = vec![scope.into()];
+        task
+    };
+    let mut active = scoped("ativa", "src");
+    let _active_owner = Owner::claim(root, &active.id).unwrap();
+    repo.admit(&mut active, note()).unwrap();
+    let crossing = scoped("sobreposta", "src/sub");
+    let serial = TaskRecord::new("serial", project);
+    let first = scoped("primeira", "docs");
+    let second = scoped("segunda", "tests");
+    for (task, reason) in [
+        (&crossing, "scope_overlap"),
+        (&serial, "undeclared_scope"),
+        (&first, "undeclared_scope"),
+        (&second, "undeclared_scope"),
+    ] {
+        let Registration::Queued(place) = repo.register(task, WhenBusy::Queue).unwrap() else {
+            panic!("{} não respeitou a fila", task.id);
+        };
+        assert_eq!(place.wait_reason, Some(reason));
+    }
+    assert!(repo.claim_next(project, "").unwrap().is_none());
+    repo.cancel(&serial.id, "teste").unwrap();
+    let start = root.join("claim-start");
+    let mut contenders = Vec::new();
+    for index in 0..2 {
+        contenders.push(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "queue_claim_subprocess"])
+                .env("TEST_QUEUE_CLAIM_PROJECT", root)
+                .env("TEST_QUEUE_CLAIM_INDEX", index.to_string())
+                .spawn()
+                .unwrap(),
+        );
+    }
+    let await_ready = || (0..2).all(|index| root.join(format!("claim-ready-{index}")).exists());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !await_ready() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let both_ready = await_ready();
+    fs::write(start, []).unwrap();
+    for mut child in contenders {
+        assert!(child.wait().unwrap().success());
+    }
+    assert!(both_ready, "os dois processos devem disputar a vaga");
+    let winners: Vec<_> = (0..2)
+        .map(|index| fs::read_to_string(root.join(format!("claim-result-{index}"))).unwrap())
+        .filter(|id| !id.is_empty())
+        .collect();
+    assert_eq!(winners, vec![first.id]);
+    assert_eq!(
+        repo.queue_place(&second.id).unwrap().unwrap().wait_reason,
+        Some("project_limit")
+    );
+}
+
+#[test]
+fn queue_claim_subprocess() {
+    use std::{
+        fs,
+        path::PathBuf,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let Some(project) = std::env::var_os("TEST_QUEUE_CLAIM_PROJECT") else {
+        return;
+    };
+    let root = PathBuf::from(project);
+    let index = std::env::var("TEST_QUEUE_CLAIM_INDEX").unwrap();
+    let mut repo =
+        Repository::open(&orchestrator_runtime::workspace::database_path(&root)).unwrap();
+    fs::write(root.join(format!("claim-ready-{index}")), []).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !root.join("claim-start").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "o processo pai não liberou a disputa"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let winner = repo
+        .claim_next(root.to_str().unwrap(), "")
+        .unwrap()
+        .map(|task| task.id);
+    fs::write(
+        root.join(format!("claim-result-{index}")),
+        winner.unwrap_or_default(),
+    )
+    .unwrap();
+}
+
+#[test]
 fn concurrent_cancel_wins_and_leaves_no_ghost_event() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("o.db");

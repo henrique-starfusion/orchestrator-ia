@@ -992,6 +992,482 @@ fn cli_and_mcp_reject_invalid_scope_without_registering_a_task() {
 }
 
 #[test]
+fn disjoint_background_tasks_write_concurrently_without_mixing_results() {
+    let dir = project();
+    let path = dir.path();
+    let config = path.join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("policies.json"), r#"{"max_parallel_tasks":2}"#).unwrap();
+    let git = Command::new("git")
+        .current_dir(path)
+        .args(["init", "-q"])
+        .output()
+        .unwrap();
+    assert!(git.status.success(), "{git:?}");
+
+    let script = |file: &str| {
+        let mut turns = replies();
+        turns[1] = calls(&[("write_file", json!({"path": file, "content": "certo"}))]);
+        Server::holding(turns, 2)
+    };
+    let first = script("primeira.txt");
+    let second = script("segunda.txt");
+    let start = |host: &Server, file: &str| {
+        let out = command(path, &host.url)
+            .args([
+                "run",
+                "--background",
+                "--json",
+                "--scope",
+                file,
+                "--prompt",
+                file,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let task = json_of(&out);
+        assert_ne!(task["status"], "QUEUED", "{task}");
+        task["task_id"].as_str().unwrap().to_owned()
+    };
+    let a = start(&first, "primeira.txt");
+    wait_for("a primeira tarefa gravou e aguarda o modelo", || {
+        first.is_holding()
+    });
+    let b = start(&second, "segunda.txt");
+    wait_for(
+        "a segunda tarefa gravou enquanto a primeira aguarda",
+        || second.is_holding(),
+    );
+    assert!(first.is_holding());
+    assert!(path.join("primeira.txt").is_file());
+    assert!(path.join("segunda.txt").is_file());
+    second.release();
+    wait_for_the_end(path, &b);
+    first.release();
+    wait_for_the_end(path, &a);
+    for (id, file) in [(&a, "primeira.txt"), (&b, "segunda.txt")] {
+        let result = query(path, "result", id);
+        assert_eq!(result["changed_files"], json!([file]), "{result}");
+    }
+    let result = query(path, "result", &a);
+    let excluded = result["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|warning| {
+            warning
+                .as_str()
+                .is_some_and(|text| text.contains("segunda.txt") && text.contains(&b))
+        })
+        .count();
+    assert_eq!(excluded, 1, "{result}");
+    let second_requests = second.finish();
+    let executor = second_requests[1].to_string();
+    assert!(
+        executor.contains(&a)
+            && executor.contains("primeira.txt")
+            && executor.contains("não use comandos git que mexam na árvore inteira"),
+        "{executor}"
+    );
+    let first_requests = first.finish();
+    let validation = first_requests[3].to_string();
+    assert!(
+        validation.contains("primeira.txt") && !validation.contains("segunda.txt"),
+        "{validation}"
+    );
+}
+
+#[test]
+fn cancelling_an_unscoped_waiter_starts_both_disjoint_queued_tasks() {
+    let dir = project();
+    let path = dir.path();
+    let config = path.join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("policies.json"), r#"{"max_parallel_tasks":2}"#).unwrap();
+    let question = json!({
+        "status": "needs_decision", "summary": "Escolha o formato", "remaining": [],
+        "question": "Qual formato?", "options": ["txt", "json"],
+    });
+    let asking = Server::start(vec![
+        text("Confirme o formato"),
+        text(&question.to_string()),
+    ]);
+    let mut client = Client::open(command(path, &asking.url));
+    let front = client.ok(
+        "orchestrator_run",
+        json!({"objective": "Confirme o formato"}),
+    );
+    let front = front["task_id"].as_str().unwrap();
+    wait_for("a tarefa sem escopo espera resposta", || {
+        query(path, "status", front)["status"] == "WAITING_FOR_USER"
+    });
+    let mut ids = Vec::new();
+    for file in ["primeira.txt", "segunda.txt"] {
+        let queued = client.ok(
+            "orchestrator_run",
+            json!({"objective": file, "scope": [file]}),
+        );
+        assert_eq!(queued["status"], "QUEUED", "{queued}");
+        assert_eq!(queued["wait_reason"], "undeclared_scope", "{queued}");
+        ids.push(queued["task_id"].as_str().unwrap().to_owned());
+    }
+    drop(client);
+    asking.finish();
+
+    let host = Server::holding_first(vec![text("Plano"); 2], 2);
+    let mut client = Client::open(command(path, &host.url));
+    assert_eq!(
+        client.ok("orchestrator_cancel", json!({"task_id": front}))["status"],
+        "CANCELLED"
+    );
+    wait_for(
+        "os dois planejadores chegam ao host sem nova consulta de status pelo MCP",
+        || host.is_holding(),
+    );
+    for id in ids {
+        assert_eq!(query(path, "status", &id)["status"], "SELECTING_AGENTS");
+        assert_eq!(
+            client.ok("orchestrator_cancel", json!({"task_id": id}))["status"],
+            "CANCELLED"
+        );
+    }
+    host.release();
+    let requests = host.finish();
+    for file in ["primeira.txt", "segunda.txt"] {
+        assert!(
+            requests
+                .iter()
+                .any(|request| request["input"].to_string().contains(file)),
+            "{requests:?}"
+        );
+    }
+}
+
+#[test]
+fn a_third_scoped_task_waits_until_one_of_two_slots_is_released() {
+    let dir = project();
+    let path = dir.path();
+    let config = path.join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("policies.json"), r#"{"max_parallel_tasks":2}"#).unwrap();
+
+    let script = |file: &str| {
+        let mut turns = replies();
+        turns[1] = calls(&[("write_file", json!({"path": file, "content": "certo"}))]);
+        turns
+    };
+    let first = Server::holding(
+        script("um.txt")
+            .into_iter()
+            .chain(script("tres.txt"))
+            .collect(),
+        2,
+    );
+    let second = Server::holding(script("dois.txt"), 2);
+    let start = |host: &Server, file: &str| {
+        let out = command(path, &host.url)
+            .args([
+                "run",
+                "--background",
+                "--json",
+                "--scope",
+                file,
+                "--prompt",
+                file,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        json_of(&out)
+    };
+    start(&first, "um.txt");
+    wait_for("primeira vaga ocupada", || first.is_holding());
+    let second_task = start(&second, "dois.txt");
+    wait_for("segunda vaga ocupada", || second.is_holding());
+    let third = start(&first, "tres.txt");
+    assert_eq!(third["status"], "QUEUED", "{third}");
+    assert_eq!(third["wait_reason"], "project_limit", "{third}");
+    assert_eq!(first.received(), 3);
+    first.release();
+    let third_id = third["task_id"].as_str().unwrap();
+    assert_eq!(wait_for_the_end(path, third_id)["status"], "COMPLETED");
+    assert!(second.is_holding());
+    assert_eq!(
+        query(path, "result", third_id)["changed_files"],
+        json!(["tres.txt"])
+    );
+    second.release();
+    wait_for_the_end(path, second_task["task_id"].as_str().unwrap());
+    first.finish();
+    second.finish();
+}
+
+#[test]
+fn interrupted_scoped_task_resumes_while_its_neighbor_is_still_running() {
+    let dir = project();
+    let path = dir.path();
+    let config = path.join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("policies.json"), r#"{"max_parallel_tasks":2}"#).unwrap();
+    git(path, &["init", "-q"]);
+
+    let original = Server::holding(replies(), 2);
+    let mut turns = replies();
+    turns[1] = calls(&[(
+        "write_file",
+        json!({"path": "vizinha.txt", "content": "vizinha"}),
+    )]);
+    let neighbor = Server::holding(turns, 2);
+    let start = |host: &Server, file: &str| {
+        let output = command(path, &host.url)
+            .args([
+                "run",
+                "--background",
+                "--json",
+                "--scope",
+                file,
+                "--prompt",
+                file,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let task = json_of(&output);
+        assert_ne!(task["status"], "QUEUED", "{task}");
+        task["task_id"].as_str().unwrap().to_owned()
+    };
+    let first = start(&original, "valor.txt");
+    wait_for("primeira tarefa gravou", || original.is_holding());
+    let second = start(&neighbor, "vizinha.txt");
+    wait_for("vizinha gravou enquanto a primeira executava", || {
+        neighbor.is_holding()
+    });
+    kill_worker(path, &first);
+    original.release();
+    wait_for("primeira tarefa interrompida", || {
+        query(path, "status", &first)["interrupted"] == true
+    });
+
+    let resumed = Server::start(replies().into_iter().skip(1).collect());
+    let output = command(path, &resumed.url)
+        .args(["resume", &first, "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(neighbor.is_holding());
+    let result = query(path, "result", &first);
+    assert_eq!(result["changed_files"], json!(["valor.txt"]), "{result}");
+    assert!(
+        result["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| {
+                warning
+                    .as_str()
+                    .is_some_and(|text| text.contains(&second) && text.contains("vizinha.txt"))
+            }),
+        "{result}"
+    );
+    let requests = resumed.finish();
+    assert!(requests[0].to_string().contains(&second));
+    assert!(!requests[2].to_string().contains("vizinha.txt"));
+    neighbor.release();
+    wait_for_the_end(path, &second);
+    neighbor.finish();
+}
+
+fn scoped_parallel_project(path: &Path) {
+    let config = path.join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("policies.json"), r#"{"max_parallel_tasks":2}"#).unwrap();
+    fs::write(path.join(".gitignore"), "/.orchestrator/\n").unwrap();
+    git(path, &["init", "-q"]);
+}
+
+fn start_scoped_background(path: &Path, host: &Server, scope: &str, prompt: &str) -> String {
+    let output = command(path, &host.url)
+        .args([
+            "run",
+            "--background",
+            "--json",
+            "--scope",
+            scope,
+            "--prompt",
+            prompt,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let task = json_of(&output);
+    assert_ne!(task["status"], "QUEUED", "{task}");
+    task["task_id"].as_str().unwrap().to_owned()
+}
+
+fn held_neighbor(file: &str) -> Server {
+    let mut script = replies();
+    script[1] = calls(&[("write_file", json!({"path": file, "content": "vizinha"}))]);
+    Server::holding(script, 2)
+}
+
+#[test]
+fn command_output_does_not_report_a_parallel_neighbors_file_as_outside_scope() {
+    let dir = project();
+    let path = dir.path();
+    scoped_parallel_project(path);
+    fs::create_dir(path.join("vizinha")).unwrap();
+    let file = "vizinha/alteracao.txt";
+    // O comando sinaliza que começou, mas só termina depois que a vizinha gravar.
+    // O marcador fica no estado interno, fora da comparação de mudanças.
+    let shell = if cfg!(windows) {
+        "Set-Content .orchestrator/data/command-started ready; while (-not (Test-Path .orchestrator/data/command-release)) { Start-Sleep -Milliseconds 50 }; Write-Output command-finished"
+    } else {
+        "echo ready > .orchestrator/data/command-started; while [ ! -f .orchestrator/data/command-release ]; do sleep 0.05; done; echo command-finished"
+    };
+    let mut script = replies();
+    script.insert(
+        1,
+        calls(&[(
+            "run_command",
+            json!({"command": shell, "timeout_seconds": 90}),
+        )]),
+    );
+    let host = Server::start(script);
+    let id = start_scoped_background(
+        path,
+        &host,
+        "valor.txt",
+        "Execute o comando e grave valor.txt",
+    );
+    wait_for("comando em execução", || {
+        path.join(".orchestrator/data/command-started").is_file()
+    });
+    assert!(!path.join(file).exists());
+
+    let neighbor = held_neighbor(file);
+    let other = start_scoped_background(
+        path,
+        &neighbor,
+        "vizinha",
+        "Grave o arquivo da tarefa vizinha",
+    );
+    wait_for("vizinha gravou durante o comando", || {
+        neighbor.is_holding() && path.join(file).is_file()
+    });
+    fs::write(path.join(".orchestrator/data/command-release"), "").unwrap();
+    assert_delivered(path, &id);
+    neighbor.release();
+    assert_eq!(wait_for_the_end(path, &other)["status"], "COMPLETED");
+    neighbor.finish();
+
+    let requests = host.finish();
+    let tool_output = requests[2]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| {
+            item["type"] == "function_call_output" && item["call_id"] == "call_run_command_0"
+        })
+        .and_then(|item| item["output"].as_str())
+        .expect("saída do comando enviada ao modelo");
+    assert!(tool_output.contains("command-finished"), "{tool_output}");
+    assert!(
+        !tool_output.contains("mudanças detectadas fora do escopo declarado"),
+        "{tool_output}"
+    );
+    assert!(!tool_output.contains(file), "{tool_output}");
+}
+
+#[test]
+fn resuming_preparation_keeps_baseline_when_only_a_parallel_neighbor_wrote() {
+    use orchestrator_runtime::{
+        checkpoint::Checkpoint, repository::Repository, workspace::database_path,
+    };
+
+    let dir = project();
+    let path = dir.path();
+    scoped_parallel_project(path);
+    fs::create_dir(path.join("vizinha")).unwrap();
+    fs::write(
+        path.join("package.json"),
+        r#"{"scripts":{"test":"node --version"}}"#,
+    )
+    .unwrap();
+    git(path, &["add", "--", ".gitignore", "package.json"]);
+    git(path, &["commit", "-qm", "base"]);
+
+    // Segura o planejador para garantir que a suíte terminou, mas o executor não começou.
+    let original = Server::holding(vec![text("1. gravar")], 0);
+    let id = start_scoped_background(
+        path,
+        &original,
+        "valor.txt",
+        "Grave valor.txt depois da preparação",
+    );
+    let repo = Repository::open(&database_path(path)).unwrap();
+    wait_for("planejador retido e suíte de base salva", || {
+        original.is_holding()
+            && Checkpoint::load(path, &id).unwrap().is_some_and(|saved| {
+                saved.plan.is_none() && saved.baseline_tests.len() == 1 && !saved.developed
+            })
+            && repo
+                .list_events(&id)
+                .unwrap()
+                .iter()
+                .any(|event| event.kind == "loop_progress")
+    });
+    kill_worker(path, &id);
+    original.release();
+    wait_for("tarefa interrompida antes da primeira alteração", || {
+        query(path, "status", &id)["interrupted"] == true
+    });
+    assert!(!path.join("valor.txt").exists());
+    original.finish();
+
+    let file = "vizinha/alteracao.txt";
+    let neighbor = held_neighbor(file);
+    let other = start_scoped_background(
+        path,
+        &neighbor,
+        "vizinha",
+        "Grave na pasta vizinha durante a interrupção",
+    );
+    wait_for("vizinha gravou entre a queda e a retomada", || {
+        neighbor.is_holding() && path.join(file).is_file()
+    });
+
+    let resumed = Server::start(replies());
+    let output = command(path, &resumed.url)
+        .args(["resume", &id, "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_delivered(path, &id);
+    let result = query(path, "result", &id);
+    let warnings = result["warnings"].to_string();
+    assert!(!warnings.contains("Suítes de base descartadas"), "{result}");
+    assert!(
+        warnings.contains(file) && warnings.contains(&other),
+        "{result}"
+    );
+    let starts = repo
+        .list_events(&id)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "test_started" && event.data["phase"] == "baseline:")
+        .count();
+    assert_eq!(
+        starts, 1,
+        "a suíte de base não deve ser repetida na retomada"
+    );
+    resumed.finish();
+    neighbor.release();
+    assert_eq!(wait_for_the_end(path, &other)["status"], "COMPLETED");
+    neighbor.finish();
+}
+
+#[test]
 fn cli_and_mcp_queue_in_fifo_order_and_watch_follows_the_handoff() {
     let dir = project();
     let path = dir.path();
@@ -1416,6 +1892,80 @@ fn expanding_scope_resolves_the_warning_in_status_events_and_watch() {
     assert!(shown.contains("Desvio de escopo resolvido"), "{shown}");
     assert!(!shown.contains("fora do escopo declarado (0)"), "{shown}");
     assert_eq!(host.finish().len(), 6);
+}
+
+#[test]
+fn scope_expansion_waits_for_a_running_neighbor_without_losing_the_answer() {
+    use orchestrator_runtime::checkpoint::Checkpoint;
+
+    let dir = project();
+    let path = dir.path();
+    let config = path.join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("policies.json"), r#"{"max_parallel_tasks":2}"#).unwrap();
+    let question = json!({
+        "status": "scope_needed", "summary": "Preciso editar o índice",
+        "scope_paths": ["valor.txt"],
+    });
+    let mut script = vec![text("plano original"), text(&question.to_string())];
+    script.extend(replies());
+    script.extend(replies().into_iter().skip(1));
+    let host = Server::holding(script, 2);
+    let output = command(path, &host.url)
+        .args([
+            "run",
+            "--json",
+            "--scope",
+            "src",
+            "--prompt",
+            "Atualize o índice",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let waiting = json_of(&output);
+    let id = waiting["task"]["id"].as_str().unwrap();
+    let output = command(path, &host.url)
+        .args([
+            "run",
+            "--background",
+            "--json",
+            "--scope",
+            "valor.txt",
+            "--prompt",
+            "Prepare o valor",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let active = json_of(&output);
+    assert_ne!(active["status"], "QUEUED", "{active}");
+    wait_for(
+        "vizinha admitida enquanto a primeira espera resposta",
+        || host.is_holding(),
+    );
+
+    let mut client = Client::open(command(path, &host.url));
+    let deferred = client.ok(
+        "orchestrator_message",
+        json!({"task_id": id, "message": "Ampliar o escopo"}),
+    );
+    assert_eq!(deferred["resume_pending"], true, "{deferred}");
+    assert_eq!(deferred["wait_reason"], "scope_overlap", "{deferred}");
+    let status = query(path, "status", id);
+    assert_eq!(status["scope"], json!(["src"]), "{status}");
+    assert!(Checkpoint::load(path, id).unwrap().is_some());
+    assert_eq!(host.received(), 3);
+    host.release();
+    let result = wait_for_the_end(path, id);
+    assert_eq!(result["status"], "COMPLETED", "{result}");
+    assert_eq!(result["scope"], json!(["src", "valor.txt"]), "{result}");
+    let bodies = host.finish();
+    assert!(
+        bodies[6].to_string().contains("Ampliar o escopo"),
+        "{}",
+        bodies[6]
+    );
 }
 
 #[test]
