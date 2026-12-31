@@ -1,0 +1,61 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const { removeWithRetry } = require('./runtime-helpers');
+
+test('release preparation only stages an executable and updates a local manifest', { timeout: 360000 }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-release-'));
+  t.after(() => removeWithRetry(root, true));
+  for (const dir of ['runtime-rs', 'scripts', 'empty-path']) fs.mkdirSync(path.join(root, dir));
+  fs.cpSync(path.join(__dirname, '../bin'), path.join(root, 'bin'), { recursive: true });
+  const script = path.join(root, 'scripts', 'prepare-runtime-release.js');
+  fs.copyFileSync(path.join(__dirname, '../scripts/prepare-runtime-release.js'), script);
+  const manifest = path.join(root, 'runtime-binaries.json');
+  const setCargoVersion = (version) => fs.writeFileSync(path.join(root, 'runtime-rs/Cargo.toml'), `[package]\nversion = '${version}'\n`);
+  const version = process.versions.node;
+  const key = `${process.platform}-${process.arch}`;
+  const suffix = process.platform === 'win32' ? '.exe' : '';
+  const name = `orchestrator-runtime-rs-${version}-${key}${suffix}`;
+  const other = { name: 'other-runtime', size: 1, sha256: '0'.repeat(64) };
+  const out = path.join(root, 'out');
+  const target = path.join(out, name);
+  const writeManifest = (v) => fs.writeFileSync(manifest, JSON.stringify({ version: v, binaries: { 'other-arch': other } }));
+  const readManifest = () => JSON.parse(fs.readFileSync(manifest, 'utf8'));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(PATH|NODE_OPTIONS)$/i.test(name)));
+  env.PATH = path.join(root, 'empty-path');
+  const run = () => {
+    const result = spawnSync(process.execPath, [script, '--binary', process.execPath, '--out', out], { cwd: root, env, encoding: 'utf8', windowsHide: true, timeout: 120000 });
+    assert.ifError(result.error);
+    return result;
+  };
+  const successful = () => { const result = run(); assert.equal(result.status, 0, result.stderr); };
+  const checkRejected = (expected) => {
+    const before = fs.readFileSync(manifest, 'utf8');
+    const result = run();
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, expected);
+    assert.equal(fs.readFileSync(manifest, 'utf8'), before);
+    assert.deepEqual(fs.readdirSync(out), [name]);
+  };
+  setCargoVersion(version);
+  writeManifest(version);
+  successful();
+  const original = fs.readFileSync(process.execPath);
+  assert.deepEqual(fs.readFileSync(target), original);
+  const entry = { name, size: original.length, sha256: createHash('sha256').update(original).digest('hex') };
+  assert.deepEqual(readManifest(), { version, binaries: { 'other-arch': other, [key]: entry } });
+  writeManifest('0.0.0');
+  successful();
+  assert.deepEqual(readManifest(), { version, binaries: { [key]: entry } });
+  setCargoVersion('0.0.0');
+  checkRejected(/Versão incompatível/);
+  setCargoVersion(version);
+  fs.appendFileSync(target, 'changed');
+  checkRejected(/conteúdo diferente/);
+});

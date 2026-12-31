@@ -30,6 +30,8 @@ function fixture(t) {
   t.after(() => removeWithRetry(root, true));
   for (const dir of [source, profile, tmp, emptyPath]) fs.mkdirSync(dir, { recursive: true });
   fs.cpSync(path.join(__dirname, '../bin'), path.join(pkg, 'bin'), { recursive: true });
+  fs.copyFileSync(path.join(__dirname, '../package.json'), path.join(pkg, 'package.json'));
+  fs.writeFileSync(path.join(pkg, 'runtime-binaries.json'), JSON.stringify({ version: process.versions.node, binaries: {} }));
   fs.copyFileSync(process.execPath, candidate);
   const setVersion = (version) => fs.writeFileSync(manifest, `[package]\nname = 'fixture'\nversion = "${version}"\n`);
   setVersion(process.versions.node);
@@ -50,6 +52,36 @@ function fixture(t) {
   };
   return { root, pkg, profile, source, manifest, dest, candidate, tmp, env, run, install, setVersion };
 }
+
+test('missing --from source has a dedicated diagnostic', (t) => {
+  const f = fixture(t);
+  const result = f.run('install', '--from', 'missing-runtime');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Arquivo não encontrado:.*missing-runtime/);
+  assert.doesNotMatch(result.stderr, /ENOENT/);
+  assert.ok(!fs.existsSync(path.dirname(f.dest)));
+});
+
+test('installation cleans abandoned stages, but keeps live stages', { timeout: 360000 }, async (t) => {
+  const f = fixture(t);
+  const ended = spawn(process.execPath, ['-e', ''], { windowsHide: true });
+  assert.deepEqual(await once(ended, 'close'), [0, null]);
+  const dir = path.dirname(f.dest);
+  fs.mkdirSync(dir);
+  const stage = (pid) => path.join(dir, `orchestrator-runtime-rs.new-${pid}-12345678-abcd-4000-8000-123456789abc${suffix}`);
+  for (const pid of [ended.pid, process.pid]) fs.writeFileSync(stage(pid), 'fixture');
+  const result = f.run('install', '--from', f.candidate);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(!fs.existsSync(stage(ended.pid)));
+  assert.equal(fs.readFileSync(stage(process.pid), 'utf8'), 'fixture');
+});
+
+test('Windows removes the newly retired executable when it is not in use', { skip: !win, timeout: 360000 }, (t) => {
+  const f = fixture(t);
+  f.install();
+  f.install();
+  assert.deepEqual(fs.readdirSync(path.dirname(f.dest)), [name]);
+});
 
 test('install --from preserves profile files and refuses an incompatible or invalid replacement', { timeout: 360000 }, (t) => {
   const f = fixture(t);
@@ -103,6 +135,7 @@ test('build requests a locked release in a disposable target; no option selects 
   for (const args of [['--from'], ['--from', f.candidate, '--build'], ['--unknown']]) {
     assert.equal(f.run('install', ...args).status, 2);
   }
+  f.env.CARGO_BUILD_TARGET = 'fixture-target';
   const cargoPath = path.join(f.env.PATH, `cargo${suffix}`);
   fs.copyFileSync(process.execPath, cargoPath);
   fs.writeFileSync(path.join(f.source, 'build'), `
@@ -110,16 +143,21 @@ test('build requests a locked release in a disposable target; no option selects 
     const fs = require('node:fs');
     const path = require('node:path');
     const args = process.argv.slice(2);
-    assert.deepEqual(args.slice(0, -1), ['--release', '--locked', '--manifest-path', ${JSON.stringify(f.manifest)}, '--target-dir']);
+    assert.deepEqual(args.slice(0, -1), ['--release', '--locked', '--manifest-path', ${JSON.stringify(f.manifest)}, '--message-format=json-render-diagnostics', '--target-dir']);
     const target = args.at(-1);
     assert.equal(path.dirname(target), ${JSON.stringify(f.tmp)});
-    const out = path.join(target, 'release');
-    fs.mkdirSync(out);
-    fs.copyFileSync(${JSON.stringify(f.candidate)}, path.join(out, ${JSON.stringify(name)}));
+    const out = path.join(target, process.env.CARGO_BUILD_TARGET, 'release');
+    fs.mkdirSync(out, { recursive: true });
+    const executable = path.join(out, ${JSON.stringify(name)});
+    fs.copyFileSync(${JSON.stringify(f.candidate)}, executable);
+    console.error('cargo fixture progress');
+    console.log('not JSON');
+    console.log(JSON.stringify({ reason: 'compiler-artifact', target: { name: 'orchestrator-runtime-rs', kind: ['bin'] }, executable }));
   `);
   for (const args of [['--build'], []]) {
     const result = f.run('install', ...args);
     assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    assert.match(result.stderr, /cargo fixture progress/);
     assert.equal(digest(f.dest), digest(f.candidate));
     assert.deepEqual(fs.readdirSync(f.tmp), []);
     assert.ok(!fs.existsSync(path.join(f.source, 'target')));

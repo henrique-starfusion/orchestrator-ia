@@ -89,8 +89,10 @@ decide para onde encaminhar.
 - `run`, `task`, `mcp serve` por stdio, `agents`, `health` e `server` usam o
   runtime Rust. Os subcomandos legados sem paridade são recusados pelo launcher.
 - `runtime install` e `runtime status` são tratados no Node (`bin/runtime-install.js`),
-  inclusive quando ainda não há executável. O pacote fornece as fontes Rust;
-  `install` e `update` apenas verificam a versão do executável selecionado.
+  inclusive quando ainda não há executável. `bin/runtime-download.js` confere o
+  download contra `runtime-binaries.json` antes de a instalação executar o arquivo.
+  O pacote também fornece as fontes Rust. `install` e `update` apenas verificam
+  a versão do executável selecionado, sem baixar nem compilar.
 - Os comandos do instalador (`install`, `update`, `verify`, `repair`, `uninstall`, `status`,
   `analyze`, `global-tools`, `route`, `dispatch`, `legacy`) vai para o
   PowerShell (`runInstaller` em `bin/orchestrator.js`).

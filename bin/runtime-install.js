@@ -7,10 +7,11 @@ const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: wait } = require('node:timers/promises');
 const {
-  runtimeName, runtimeSource, installedRuntimePath, locateRuntime, findRuntime, launch, fail,
+  runtimeSource, installedRuntimePath, locateRuntime, findRuntime, launch, fail,
 } = require('./runtime');
+const { download, publishedBinary, platformKey } = require('./runtime-download');
 
-const usage = 'orchestrator runtime install [--build | --from <arquivo>]';
+const usage = 'orchestrator runtime install [--download | --build | --from <arquivo>]';
 const windows = process.platform === 'win32';
 const stem = 'orchestrator-runtime-rs';
 const suffix = windows ? '.exe' : '';
@@ -69,28 +70,59 @@ async function cleanTemporary(file) {
   catch { console.error(`[AVISO] Não foi possível remover o temporário: ${file}`); }
 }
 
-async function installBinary(source, expected) {
-  if (!fs.statSync(source).isFile()) throw new Error('A origem do runtime deve ser um arquivo comum.');
+function stageCopy(source) {
+  const stat = fs.statSync(source, { throwIfNoEntry: false });
+  if (!stat) throw new Error(`Arquivo não encontrado: ${source}`);
+  if (!stat.isFile()) throw new Error('A origem do runtime deve ser um arquivo comum.');
+  return (staged) => fs.copyFileSync(source, staged, fs.constants.COPYFILE_EXCL);
+}
+
+async function unlinkRetired(file, retries = 0) {
+  for (let attempt = 0; ; attempt += 1) {
+    try { await fs.promises.unlink(file); return; }
+    catch (error) {
+      if (attempt >= retries || !['EPERM', 'EBUSY', 'EACCES'].includes(error.code)) return;
+      await wait(100);
+    }
+  }
+}
+
+function abandoned(dir, kind) {
+  const suffixPattern = windows ? '\\.exe' : '';
+  const pattern = new RegExp(`^${stem}\\.${kind}-([1-9]\\d*)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}${suffixPattern}$`);
+  return fs.readdirSync(dir).flatMap((name) => {
+    const match = name.match(pattern);
+    if (!match) return [];
+    const pid = Number(match[1]);
+    if (!Number.isInteger(pid) || pid > 0x7fffffff) return [];
+    try { process.kill(pid, 0); }
+    catch (error) { if (error.code === 'ESRCH') return [path.join(dir, name)]; }
+    return [];
+  });
+}
+
+async function installBinary(writeStaged, expected) {
   const destination = installedRuntimePath();
   const dir = path.dirname(destination);
   fs.mkdirSync(dir, { recursive: true });
   const id = `${process.pid}-${randomUUID()}`;
   const staged = path.join(dir, `${stem}.new-${id}${suffix}`);
   const backup = path.join(dir, `${stem}.old-${id}${suffix}`);
-  const oldNames = windows ? fs.readdirSync(dir).filter((name) => /^orchestrator-runtime-rs\.old-\d+-[0-9a-f-]{36}\.exe$/.test(name)) : [];
+  for (const file of abandoned(dir, 'new')) await unlinkRetired(file);
+  // Only clean backups from dead installers, never one still needed for rollback.
+  const oldFiles = windows ? abandoned(dir, 'old') : [];
   try {
-    fs.copyFileSync(source, staged, fs.constants.COPYFILE_EXCL);
+    await writeStaged(staged);
     if (!windows) fs.chmodSync(staged, 0o755);
     const fd = fs.openSync(staged, 'r+');
     try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     const actual = probeVersion(staged);
     if (actual !== expected) throw new Error(`Versão incompatível: esperada ${expected}, encontrada ${actual}.`);
     await replaceBinary(staged, destination, backup);
-    for (const name of oldNames) {
-      try { fs.unlinkSync(path.join(dir, name)); } catch { /* Pode estar em uso. */ }
-    }
+    for (const file of oldFiles) await unlinkRetired(file);
+    if (windows) await unlinkRetired(backup, 3);
   } finally {
-    await cleanTemporary(staged);
+    await unlinkRetired(staged, 10);
   }
   console.log(`Runtime Rust ${expected} instalado em ${destination}.`);
   if (locateRuntime() !== destination) {
@@ -99,22 +131,45 @@ async function installBinary(source, expected) {
   console.log('Reinicie os clientes MCP abertos para usar o novo runtime.');
 }
 
-async function install(args) {
+function cargoExecutable(stdout) {
+  let executable;
+  for (const line of stdout.split(/\r?\n/)) {
+    let message;
+    try { message = JSON.parse(line); } catch { continue; }
+    if (message?.reason === 'compiler-artifact' && message.target?.name === stem &&
+        message.target.kind?.includes('bin') && typeof message.executable === 'string' && message.executable) {
+      executable = message.executable;
+    }
+  }
+  return executable;
+}
+
+async function install(args, transport) {
   const from = args.length === 2 && args[0] === '--from' && args[1] && !args[1].startsWith('--');
-  if (args.length && !from && !(args.length === 1 && args[0] === '--build')) return fail(2, usage);
-  if (!args.length) {
-    const cargo = spawnSync('cargo', ['--version'], { stdio: 'ignore', timeout: 60000, windowsHide: true });
-    if (cargo.status !== 0) return fail(4, 'Cargo não disponível. Use orchestrator runtime install --from <arquivo> ou configure o Cargo e use orchestrator runtime install --build.');
+  const build = args.length === 1 && args[0] === '--build';
+  const fetch = args.length === 1 && args[0] === '--download';
+  if (args.length && !from && !build && !fetch) return fail(2, usage);
+  if (from) {
+    const copy = stageCopy(path.resolve(args[1]));
+    return installBinary(copy, expectedVersion());
   }
   const expected = expectedVersion();
-  if (from) return installBinary(path.resolve(args[1]), expected);
+  if (!build) {
+    const entry = publishedBinary(expected);
+    if (entry) return installBinary((staged) => download(entry, staged, transport), expected);
+    const unavailable = `Nenhum binário publicado para o runtime ${expected} em ${platformKey}.`;
+    const alternatives = 'Use orchestrator runtime install --build com Cargo ou orchestrator runtime install --from <arquivo>.';
+    if (fetch) return fail(4, `${unavailable} ${alternatives}`);
+    const cargo = spawnSync('cargo', ['--version'], { stdio: 'ignore', timeout: 60000, windowsHide: true });
+    if (cargo.status !== 0) return fail(4, `${unavailable} Cargo não disponível. ${alternatives}`);
+  }
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'orchestrator-runtime-'));
   try {
-    const result = await launch('cargo', ['build', '--release', '--locked', '--manifest-path', path.join(runtimeSource, 'Cargo.toml'), '--target-dir', temp], runtimeSource);
+    const result = await launch('cargo', ['build', '--release', '--locked', '--manifest-path', path.join(runtimeSource, 'Cargo.toml'), '--message-format=json-render-diagnostics', '--target-dir', temp], runtimeSource, true);
     if (result.code !== 0) return fail(result.code || 1, 'Falha ao compilar com Cargo. Confira a toolchain ou use orchestrator runtime install --from <arquivo>.');
-    const bin = path.join(temp, 'release', runtimeName);
-    if (!fs.existsSync(bin)) throw new Error('Cargo não produziu o binário esperado na pasta temporária.');
-    await installBinary(bin, expected);
+    const bin = cargoExecutable(result.stdout);
+    if (!bin) throw new Error('Cargo não informou o executável do runtime nos artefatos da compilação.');
+    await installBinary(stageCopy(path.resolve(runtimeSource, bin)), expected);
   } finally {
     await cleanTemporary(temp);
   }
@@ -178,17 +233,17 @@ async function status() {
   if (error) fail(1, error);
 }
 
-async function runRuntimeManagement(args) {
+async function runRuntimeManagement(args, transport) {
   const [action, ...rest] = args;
   if (!action || (args.length === 1 && ['--help', '-h', 'help'].includes(action))) {
-    console.log(`${usage}\norchestrator runtime status\n--build usa Cargo e pode baixar dependências da compilação; não baixa um binário pronto.`);
+    console.log(`${usage}\norchestrator runtime status\n--download baixa um binário verificado quando publicado; --build usa Cargo; --from instala um arquivo local.`);
     return;
   }
   try {
-    if (action === 'install') await install(rest);
+    if (action === 'install') await install(rest, transport);
     else if (action === 'status' && !rest.length) await status();
     else fail(2, 'Consulte orchestrator runtime --help.');
   } catch (error) { fail(1, error.message); }
 }
 
-module.exports = { runRuntimeManagement, replaceBinary };
+module.exports = { runRuntimeManagement, replaceBinary, expectedVersion, probeVersion };

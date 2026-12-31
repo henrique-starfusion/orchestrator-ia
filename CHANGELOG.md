@@ -9,6 +9,8 @@
   instalar um binário local sem compilar. `install` e `update` avisam sobre
   binário ausente ou incompatível sem compilar automaticamente. Para tarefas
   que usam modelos, configure o ai-host em `~/.orchestrator-ia/ai-host.env`.
+- `runtime install --download` confere tamanho e SHA-256 do binário contra o manifesto antes de executá-lo. Sem opção, prefere um binário publicado e só recorre ao Cargo quando não há entrada compatível. O manifesto inicial não lista binários publicados.
+- A compilação usa o executável informado pelo Cargo, inclusive com alvo configurado. A instalação também limpa arquivos temporários abandonados sem remover os de processos ativos.
 - MCP permanece disponível por stdio com a configuração existente. Os
   diagnósticos do launcher vão para stderr. `version --json` mantém `version`
   e `code_fingerprint`, acrescenta `runtime_version` e não retorna mais

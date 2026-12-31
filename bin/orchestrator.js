@@ -36,7 +36,7 @@ Disponível no runtime em Rust:
   orchestrator mcp serve [--transport stdio]
   orchestrator agents [--json]
   orchestrator health
-  orchestrator runtime install [--build | --from <arquivo>]
+  orchestrator runtime install [--download | --build | --from <arquivo>]
   orchestrator runtime status
   orchestrator version [--json]   # versão + fingerprint (detecta MCP stale)
 

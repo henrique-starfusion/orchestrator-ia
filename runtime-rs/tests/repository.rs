@@ -483,6 +483,7 @@ fn refuses_an_older_schema() {
         let message = error.to_string();
         assert!(message.contains("orchestrator update"), "{message}");
         assert!(message.contains("Python"), "{message}");
+        assert!(message.contains("docs/troubleshooting.md"), "{message}");
     }
 }
 

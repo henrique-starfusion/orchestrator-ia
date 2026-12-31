@@ -27,7 +27,10 @@ modelos canônicos.
 incompatíveis, status, a troca com o executável antigo aberto no Windows e o
 conteúdo do pacote com `npm pack --dry-run`. `tests/Test-RuntimeCheck.ps1`
 confere os avisos de `install` e `update` em um workspace temporário. Os testes
-de instalação do runtime usam um perfil temporário, não o perfil real.
+de instalação do runtime usam um perfil temporário, não o perfil real. A suíte
+usa um servidor local com transporte injetado para testar download e rejeição de
+respostas inválidas, sem acesso à internet. Também verifica a preparação local
+do binário e do manifesto da release.
 
 ## Suíte do runtime (pytest)
 

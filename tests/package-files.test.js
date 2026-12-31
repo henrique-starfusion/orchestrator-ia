@@ -29,4 +29,16 @@ test('npm pack includes exactly the Rust build inputs', { timeout: 180000 }, () 
   const actual = pack.files.map(({ path: file }) => file)
     .filter((file) => file.startsWith('runtime-rs/') && file !== 'runtime-rs/README.md').sort();
   assert.deepEqual(actual, ['runtime-rs/Cargo.toml', 'runtime-rs/Cargo.lock', ...filesBelow(root, 'runtime-rs/src')].sort());
+  assert.ok(pack.files.some(({ path: file }) => file === 'runtime-binaries.json'));
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'runtime-binaries.json'), 'utf8'));
+  assert.match(manifest.version, /^\d+\.\d+\.\d+/);
+  assert.ok(manifest.binaries && typeof manifest.binaries === 'object' && !Array.isArray(manifest.binaries));
+});
+
+test('CLI layers list both Node runtime management commands', () => {
+  const doc = fs.readFileSync(path.join(__dirname, '../docs/cli-reference.md'), 'utf8');
+  const table = doc.split('## Instalar e conferir')[0];
+  for (const action of ['install', 'status']) {
+    assert.ok(table.split(/\r?\n/).some((line) => line.startsWith('|') && line.includes(`\`runtime ${action}\``) && /\bNode\b/.test(line)), action);
+  }
 });

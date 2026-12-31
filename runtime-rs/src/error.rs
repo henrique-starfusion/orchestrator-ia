@@ -23,7 +23,8 @@ pub enum Error {
     #[error(
         "O banco {0} é de uma versão anterior à 0.4.88. Execute `orchestrator update` na \
          pasta do projeto para aplicar as migrações ao atualizar a versão do workspace. \
-         Essa conversão ainda precisa do Python 3.11 ou superior."
+         Se a versão do projeto já estiver atualizada, siga o procedimento manual em \
+         docs/troubleshooting.md. Essa conversão ainda precisa do Python 3.11 ou superior."
     )]
     OlderSchema(String),
     #[error("Configuração do ai-host: {0}")]

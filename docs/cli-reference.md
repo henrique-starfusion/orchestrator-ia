@@ -12,6 +12,7 @@ A partir de **0.2.0**, a CLI tem duas camadas:
 |---|---|---|
 | Installer | `install`, `update`, `verify`, `repair`, `uninstall`, `status`, `route`, `dispatch`, `global-tools` | PowerShell |
 | Runtime | `run`, `task list/status/result/logs/artifacts/watch/cancel/resume`, `agents`, `health` | Rust |
+| Gerenciamento do runtime | `runtime install`, `runtime status` | Node |
 | Engine Server | `server` | Rust, HTTP/WebSocket local |
 | MCP | `mcp serve` (stdio) | Rust |
 
@@ -26,13 +27,19 @@ orchestrator runtime install --build
 orchestrator runtime status
 ```
 
-O pacote inclui `Cargo.toml`, `Cargo.lock` e as fontes do runtime. `--build` usa
-Cargo em uma pasta temporária e pode baixar dependências de compilação. Use
-`orchestrator runtime install --from <arquivo>` para instalar um executável local
-já compilado, sem baixar nada. Sem opção, o comando usa Cargo se disponível.
-O binário é validado contra a versão em `Cargo.toml` antes de substituir a
-instalação no perfil; a configuração do ai-host é preservada. Reinicie os
-clientes MCP abertos após a troca.
+O pacote inclui `Cargo.toml`, `Cargo.lock` e as fontes do runtime. Sem opção,
+`runtime install` baixa o binário quando o manifesto do pacote lista um para a
+versão, o sistema e a arquitetura atuais; caso contrário, tenta compilar se
+houver Cargo. `--download` exige um binário publicado. O manifesto inicial
+não lista nenhum. O download usa HTTPS e confere tamanho e SHA-256 antes de
+executar o arquivo. Falha de download não faz o comando tentar compilar.
+
+`--build` usa Cargo em uma pasta temporária e pode baixar dependências de
+compilação. `--from <arquivo>` instala um executável local, sem baixar nada.
+Nos três casos, o comando confere a versão do binário contra `Cargo.toml` antes
+da troca e preserva a configuração do ai-host. Reinicie os clientes MCP após a troca.
+O código 4 indica que não há binário publicado quando o download é exigido, ou
+que também não há Cargo no modo automático. Argumentos inválidos retornam 2.
 
 `runtime status` mostra caminho, versão, impressão digital e estado da configuração
 do ai-host, sem revelar seus valores. Se você usa `get.ps1` e não tem `orchestrator`

@@ -6,14 +6,40 @@ Comandos verificados contra `bin/orchestrator.js` e `bin/runtime.js` (roteamento
 ## Pré-requisitos
 
 - **Node 18 ou superior**.
-- **Runtime Rust**, sem fallback para Python. Instale com
-  `orchestrator runtime install --build` (requer Cargo) ou use `--from` com
-  um binário local compatível. `install` e `update` avisam se faltar um
-  binário compatível, mas não compilam automaticamente. Veja a
+- **Runtime Rust**, sem fallback para Python. Use `orchestrator runtime install`
+  para baixar quando houver um binário publicado ou compilar quando houver Cargo.
+  Use `--build` para forçar a compilação ou `--from` para instalar um binário local.
+  `install` e `update` avisam se faltar um binário, mas não baixam nem compilam
+  automaticamente. Veja a
   [referência da CLI](cli-reference.md#instalar-e-conferir-o-runtime-em-rust).
 - **ai-host** configurado em `~/.orchestrator-ia/ai-host.env` para acessar modelos.
 - **PowerShell 5.1 ou superior** para o instalador
   (`scripts/Install-Orchestrator.ps1:1`).
+
+## Preparar e publicar binários do runtime Rust
+
+**A publicação exige autorização do dono do projeto a cada versão e torna o
+binário público.** O script abaixo só prepara arquivos locais; não cria tag ou
+release e não envia nada.
+
+1. Obtenha a autorização para a versão que será publicada.
+2. Compile o runtime em modo release. Antes de publicar, verifique se o binário
+   contém caminhos pessoais da máquina de compilação.
+3. No sistema e na arquitetura do binário, sem emulação, execute
+   `node scripts/prepare-runtime-release.js --binary <arquivo> --out <pasta>`.
+   O script confere a versão e registra o nome, o tamanho e o SHA-256 da cópia
+   em `runtime-binaries.json`. Prepare os sistemas em sequência para preservar
+   as entradas já registradas para a mesma versão.
+4. Revise o manifesto e, somente com a autorização, crie a tag
+   `runtime-v<versão do Cargo.toml>` e a release com os arquivos preparados.
+5. Baixe os arquivos da release sem login e confira tamanho e SHA-256 contra o
+   manifesto. Só então distribua o pacote com o manifesto atualizado; a ordem
+   inversa pode causar HTTP 404 para usuários.
+
+Não substitua um arquivo já publicado: pacotes distribuídos guardam o hash
+anterior. Publique correções em uma nova versão autorizada. O SHA-256 protege
+contra a troca do arquivo na release, mas não substitui uma assinatura digital.
+O binário não tem assinatura digital.
 
 ## Instalar num projeto
 

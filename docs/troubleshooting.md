@@ -134,6 +134,9 @@ usam modelos, configure o ai-host em `~/.orchestrator-ia/ai-host.env`.
 | Sintoma | Ação |
 |---|---|
 | Código 4: executável não encontrado | Execute `orchestrator runtime install` e confira `orchestrator runtime status`. Se `ORCHESTRATOR_RUNTIME_BIN` estiver definido, corrija-o ou remova-o para usar a busca padrão. |
+| `runtime install --download`: nenhum binário publicado | Use `runtime install --build` com Cargo ou `runtime install --from <arquivo>` com um binário local compatível. |
+| Falha de rede, prazo ou HTTP 404 no download | Confira a conexão e a disponibilidade do arquivo na release. A instalação anterior é preservada. |
+| Tamanho ou SHA-256 divergente | O arquivo foi rejeitado antes de ser executado. Não ignore a divergência; confira a release e o manifesto do pacote. |
 | Código 4: tarefa pausada por falta de resposta do ai-host | Confira `orchestrator health` e retome com `orchestrator task resume` quando o ai-host voltar. |
 | Código 5: comando indisponível | `task create`, `task run`, MCP por HTTP, `mcp status`, `mcp doctor` e `cursor configure`, `verify` e `print-config` ainda não estão disponíveis. Use MCP por stdio. |
 | Ferramentas MCP ausentes no chat | Confira a configuração stdio e reinicie o cliente. Compare `version --json` com `orchestrator_handshake` para verificar o binário. |
