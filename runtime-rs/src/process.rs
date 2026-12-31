@@ -22,8 +22,14 @@ pub struct Output {
     pub timed_out: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
-    pub(crate) stdout_cut: Option<usize>,
-    pub(crate) stderr_cut: Option<usize>,
+    pub(crate) stdout_cut: Option<Cut>,
+    pub(crate) stderr_cut: Option<Cut>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Cut {
+    pub at: usize,
+    pub omitted: u64,
 }
 
 impl Output {
@@ -196,7 +202,7 @@ fn run_with_capture(
     })
 }
 
-fn read_ends(file: &mut File, limit: u64) -> io::Result<(Vec<u8>, Option<usize>)> {
+fn read_ends(file: &mut File, limit: u64) -> io::Result<(Vec<u8>, Option<Cut>)> {
     let size = file.metadata()?.len();
     if size <= limit {
         return read_range(file, 0, size).map(|bytes| (bytes, None));
@@ -211,6 +217,10 @@ fn read_ends(file: &mut File, limit: u64) -> io::Result<(Vec<u8>, Option<usize>)
     if let Some(first_end) = tail.iter().position(|&b| b == b'\n') {
         head.extend_from_slice(&tail[first_end + 1..]);
     }
+    let cut = Cut {
+        at: cut,
+        omitted: size - head.len() as u64,
+    };
     Ok((head, Some(cut)))
 }
 
@@ -232,14 +242,42 @@ fn bounded_output_keeps_both_ends_without_partial_lines() {
         "a leitura devolveu {} bytes",
         bytes.len()
     );
-    assert_eq!(cut, Some(head.len()));
-    let (first, last) = bytes.split_at(cut.unwrap());
+    assert_eq!(
+        cut,
+        Some(Cut {
+            at: head.len(),
+            omitted: 8193
+        })
+    );
+    let (first, last) = bytes.split_at(cut.unwrap().at);
     assert_eq!(first, head);
     assert_eq!(last, tail);
 
     let (bytes, cut) = read_ends(&mut file, 16384).unwrap();
     assert_eq!(cut, None);
     assert_eq!(bytes.len(), head.len() + 8193 + tail.len());
+}
+
+#[test]
+fn bounded_output_counts_omitted_bytes_when_an_end_has_no_complete_line() {
+    use std::io::Write;
+
+    let partial = "á".repeat(4096);
+    for (head, tail) in [("", "fim\n"), ("início\n", ""), ("", "")] {
+        let separator = if tail.is_empty() { "" } else { "\n" };
+        let input = format!("{head}{partial}{separator}{tail}");
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(input.as_bytes()).unwrap();
+        let (bytes, cut) = read_ends(&mut file, 2048).unwrap();
+        assert_eq!(bytes, format!("{head}{tail}").as_bytes());
+        assert_eq!(
+            cut,
+            Some(Cut {
+                at: head.len(),
+                omitted: (partial.len() + separator.len()) as u64
+            })
+        );
+    }
 }
 
 fn read_back(file: &mut File, keep_last: Option<u64>) -> io::Result<Vec<u8>> {

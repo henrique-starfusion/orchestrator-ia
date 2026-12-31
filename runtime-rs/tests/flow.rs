@@ -1772,6 +1772,166 @@ fn node_suite(dir: &Path, script: &str) {
 }
 
 #[test]
+fn dotnet_baseline_build_errors_do_not_block_unrelated_changes() {
+    const CHILD: &str = "ORCHESTRATOR_TEST_FAKE_DOTNET";
+    if std::env::var_os(CHILD).is_none() {
+        let bin = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        fs::write(
+            bin.path().join("dotnet.cmd"),
+            "@echo off\r\nnode fixture.cjs\r\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = bin.path().join("dotnet");
+            fs::write(&script, "#!/bin/sh\nexec node fixture.cjs\n").unwrap();
+            fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths(std::iter::once(bin.path().to_owned()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "dotnet_baseline_build_errors_do_not_block_unrelated_changes",
+                "--nocapture",
+            ])
+            .env("PATH", path)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    compiler_baseline_flow(true);
+}
+
+#[test]
+fn angular_baseline_build_errors_do_not_block_unrelated_changes() {
+    compiler_baseline_flow(false);
+}
+
+fn compiler_baseline_flow(dotnet: bool) {
+    for introduce in [false, true] {
+        let dir = project();
+        let path = dir.path();
+        let source = "class Sample {}";
+        fs::write(path.join("P.cs"), source).unwrap();
+        let (before, after, extra, file, code) = if dotnet {
+            fs::write(path.join("P.csproj"), "<Project />").unwrap();
+            (
+                vec![
+                    "P.cs(2,3): error CS1002: first [P.csproj]",
+                    "P.cs(5,3): error CS1513: second [P.csproj]",
+                ],
+                vec![
+                    "P.cs(15,3): error CS1513: second [P.csproj]",
+                    "P.cs(12,3): error CS1002: first [P.csproj]",
+                ],
+                "P.cs(14,3): error CS0103: new diagnostic [P.csproj]",
+                "P.cs",
+                "CS0103",
+            )
+        } else {
+            (
+                vec![
+                    "a.ts:2:3 - error TS1005: first",
+                    "b.ts:5:3 - error NG8001: second",
+                ],
+                vec![
+                    "b.ts:15:3 - error NG8001: second",
+                    "a.ts:12:3 - error TS1005: first",
+                ],
+                "a.ts:14:3 - error TS2304: new diagnostic",
+                "a.ts",
+                "TS2304",
+            )
+        };
+        let report = |mut rows: Vec<&str>, current: bool| {
+            if current && introduce {
+                rows.insert(1, extra);
+            }
+            let count = rows.len();
+            let diagnostics = rows.join("\n");
+            if dotnet {
+                let (restore, elapsed) = if current {
+                    (
+                        "Todos os projetos estão atualizados para restauração.",
+                        "00:00:00,70",
+                    )
+                } else {
+                    ("Restaurado P.csproj (em 1,25 seg)", "00:00:00,40")
+                };
+                rows.reverse();
+                format!(
+                    "{restore}\n{diagnostics}\n\nBuild FAILED.\n{}\n    0 Warning(s)\n    {count} Error(s)\n\nTime Elapsed {elapsed}\n",
+                    rows.join("\n")
+                )
+            } else {
+                format!("{diagnostics}\nFound {count} errors.\n")
+            }
+        };
+        let script = format!(
+            "process.stdout.write(require('node:fs').existsSync('cores.txt') ? {} : {}); process.exitCode = 1;",
+            json!(report(after, true)),
+            json!(report(before, false)),
+        );
+        if dotnet {
+            fs::write(path.join("fixture.cjs"), script).unwrap();
+        } else {
+            node_suite(path, &script);
+        }
+        let mut request = task(
+            path,
+            "A suíte já falha hoje. Crie cores.txt sem alterar os arquivos .cs",
+        );
+        request.constraints.maximum_iterations = 1;
+        let (result, bodies) = start(
+            path,
+            request,
+            models(),
+            vec![
+                text("Criar cores.txt"),
+                write("cores.txt", "azul"),
+                done(),
+                verdict(true, &[]),
+            ],
+            &mut |_| {},
+        );
+        let summary = result.unwrap();
+        assert_eq!(fs::read_to_string(path.join("P.cs")).unwrap(), source);
+        assert!(path.join("cores.txt").is_file());
+        assert!(
+            !bodies
+                .iter()
+                .any(|body| prompt(body).contains("Roteiro: bug"))
+        );
+        let suite = &summary.tests[0];
+        assert_eq!(suite.exit_code, Some(1));
+        if introduce {
+            assert_eq!(summary.task.status, TaskState::Incomplete);
+            assert_eq!(suite.failure_kind, Some("introduced"));
+            assert_eq!(
+                suite.new_failures,
+                [format!("compilação :: {file} :: {code} :: new diagnostic")]
+            );
+        } else {
+            assert_eq!(summary.task.status, TaskState::Completed, "{suite:?}");
+            assert_eq!(suite.failure_kind, Some("preexisting"));
+            assert!(suite.new_failures.is_empty());
+        }
+    }
+}
+
+#[test]
 fn identical_node_tap_errors_with_zero_failed_tests_are_preexisting() {
     let dir = project();
     node_suite(

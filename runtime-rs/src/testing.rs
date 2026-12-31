@@ -534,12 +534,26 @@ fn classify(run: &mut TestRun, baseline: &[TestRun]) {
     }
     if old.status == "failed" {
         if let (Some(before), Some(after)) = (&old.failures, &run.failures) {
+            let old_build_failed = before
+                .iter()
+                .any(|name| name.starts_with(failures::BUILD_PREFIX));
             run.new_failures = failures::difference(before, after);
             if !run.new_failures.is_empty() {
+                if old_build_failed
+                    && run
+                        .new_failures
+                        .iter()
+                        .any(|name| !name.starts_with(failures::BUILD_PREFIX))
+                {
+                    run.append_note("A base não compilava; a compilação pode ter impedido a execução dos testes que agora falham.");
+                }
                 return;
             }
             if !old.failures_ambiguous && !run.failures_ambiguous {
                 run.failure_kind = Some("preexisting");
+                if old_build_failed {
+                    run.append_note("A base já não compilava. Os diagnósticos observados não são novos, mas a compilação pode esconder falhas de etapas posteriores.");
+                }
                 return;
             }
         }
@@ -669,6 +683,150 @@ fn npm_non_test_errors_are_compared_by_output_and_exit_code() {
 }
 
 #[test]
+fn dotnet_tests_revealed_after_a_build_failure_are_new() {
+    let build = "P.cs(3,1): error CS1002: ; expected\n1 Error(s)\n";
+    let test = "  Com falha Amostra.Teste [5 ms]\nCom falha! – Com falha: 1\n";
+    let make_run = |output: &str| {
+        let args = ["dotnet".to_owned(), "test".to_owned()];
+        let (failures, failures_ambiguous) = failures::parse(&args, output, "");
+        TestRun {
+            command: args.join(" "),
+            exit_code: Some(1),
+            duration_s: 0.0,
+            stdout: output.into(),
+            stderr: String::new(),
+            failure_excerpt: String::new(),
+            status: "failed",
+            discovery_source: "dotnet".into(),
+            dir: String::new(),
+            failure_kind: Some("introduced"),
+            failures,
+            failures_ambiguous,
+            new_failures: Vec::new(),
+            output_digest: Some(failures::digest(output, "")),
+            note: String::new(),
+        }
+    };
+    let mut revealed = make_run(test);
+    classify(&mut revealed, &[make_run(build)]);
+    assert_eq!(revealed.failure_kind, Some("introduced"));
+    assert_eq!(revealed.new_failures, ["Amostra.Teste"]);
+    assert!(revealed.note.contains("A base não compilava"));
+    assert!(revealed.is_blocking());
+
+    let mixed = format!("{build}{test}");
+    let mut unchanged = make_run(&mixed);
+    classify(&mut unchanged, &[make_run(&mixed)]);
+    assert_eq!(unchanged.failure_kind, Some("preexisting"));
+    assert!(!unchanged.is_blocking());
+
+    for summary in [
+        "2 Error(s)",
+        "Build failed with 2 error(s) in 2.3s",
+        "Build failed with 2 error(s) in 2,3s",
+        "Build failed with 2 error(s) and 1 warning(s) in 2.3s",
+        "Build failed with 2 error(s) and 1 warning(s) in 2,3s",
+    ] {
+        let bad_total = build.replace("1 Error(s)", summary);
+        let mut inconsistent = make_run(&bad_total);
+        classify(&mut inconsistent, &[make_run(&bad_total)]);
+        assert_eq!(inconsistent.failure_kind, Some("not_compared"), "{summary}");
+        assert!(inconsistent.is_blocking(), "{summary}");
+    }
+}
+
+#[test]
+fn compilation_comparison_rejects_unexplained_failures_and_inconsistent_totals() {
+    let make_run = |command: &str, stdout: &str, stderr: &str| {
+        let args: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
+        let (failures, failures_ambiguous) = failures::parse(&args, stdout, stderr);
+        TestRun {
+            command: command.into(),
+            exit_code: Some(1),
+            duration_s: 0.0,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            failure_excerpt: String::new(),
+            status: "failed",
+            discovery_source: "fixture".into(),
+            dir: String::new(),
+            failure_kind: Some("introduced"),
+            failures,
+            failures_ambiguous,
+            new_failures: Vec::new(),
+            output_digest: Some(failures::digest(stdout, stderr)),
+            note: String::new(),
+        }
+    };
+    let net_build = "A.cs(3,1): error CS1002: ; expected [A.csproj]\n1 Error(s)\n";
+    let ts_build =
+        "a.ts(3,1): error TS2304: missing name\nb.ts(4,1): error TS1005: missing semicolon\n";
+    let cases = [
+        (
+            "dotnet test",
+            net_build.to_owned(),
+            "The active test run was aborted. Reason: Test host process crashed",
+            "not_compared",
+            None,
+        ),
+        (
+            "dotnet test",
+            net_build.to_owned(),
+            "Unhandled exception. System.InvalidOperationException: runner failed",
+            "not_compared",
+            None,
+        ),
+        (
+            "npm run build",
+            ts_build.replace("\nb.ts", "\n./src/styles.scss - Error: Module build failed (from sass-loader): Invalid CSS\nb.ts"),
+            "",
+            "introduced",
+            Some("compilação :: ./src/styles.scss ::  :: Module build failed (from sass-loader): Invalid CSS"),
+        ),
+        (
+            "npx ng build",
+            ts_build.replace("\nb.ts", "\n./src/main.ts:5:0-40 - Error: Module not found: missing module\nb.ts"),
+            "",
+            "introduced",
+            Some("compilação :: ./src/main.ts ::  :: Module not found: missing module"),
+        ),
+        (
+            "npx tsc",
+            format!("{ts_build}Found 1 error in a.ts:3\n"),
+            "",
+            "not_compared",
+            None,
+        ),
+        (
+            "npx tsc",
+            "a.ts(3,1): error TS2304: missing name\nFound 2 errors in the same file, starting at: a.ts:3\n".into(),
+            "",
+            "not_compared",
+            None,
+        ),
+    ];
+    for (command, stdout, stderr, kind, new_failure) in cases {
+        let baseline = if command.starts_with("dotnet") {
+            net_build
+        } else {
+            ts_build
+        };
+        let mut current = make_run(command, &stdout, stderr);
+        classify(&mut current, &[make_run(command, baseline, "")]);
+        assert_eq!(
+            current.failure_kind,
+            Some(kind),
+            "{command}: {stdout}{stderr}"
+        );
+        assert!(current.is_blocking(), "{command}: {stdout}{stderr}");
+        assert_eq!(
+            current.new_failures,
+            new_failure.into_iter().collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
 fn oversized_suite_output_keeps_failure_context_without_comparing() {
     let project = tempfile::tempdir().unwrap();
     let marker_file = tempfile::NamedTempFile::new().unwrap();
@@ -703,6 +861,10 @@ fn oversized_suite_output_keeps_failure_context_without_comparing() {
             run.failure_excerpt
         );
     }
+    assert!(
+        run.stdout
+            .contains(&format!("{} bytes omitidos", 990 + marker.len() + 7168 + 1))
+    );
     assert!(!run.failure_excerpt.contains("xxxxxxxx"));
     assert!(!run.failure_excerpt.contains("yyyyyyyy"));
     assert!(run.failures.is_none());
@@ -794,10 +956,15 @@ fn run_suite(
             run.exit_code = output.code;
             let hide =
                 |bytes: &[u8]| redact::multiline(&String::from_utf8_lossy(bytes), Some(token));
-            let capture = |bytes: &[u8], cut: Option<usize>| {
-                if let Some(at) = cut {
-                    let (head, tail) = bytes.split_at(at);
-                    format!("{}[… saída cortada …]\n{}", hide(head), hide(tail))
+            let capture = |bytes: &[u8], cut: Option<process::Cut>| {
+                if let Some(cut) = cut {
+                    let (head, tail) = bytes.split_at(cut.at);
+                    format!(
+                        "{}[… saída cortada: {} bytes omitidos …]\n{}",
+                        hide(head),
+                        cut.omitted,
+                        hide(tail)
+                    )
                 } else {
                     hide(bytes)
                 }
@@ -807,6 +974,11 @@ fn run_suite(
             let cut = output.stdout_cut.is_some() || output.stderr_cut.is_some();
             if cut {
                 run.append_note(CAPTURE_CUT_NOTE);
+                for (label, cut) in [("stdout", output.stdout_cut), ("stderr", output.stderr_cut)] {
+                    if let Some(cut) = cut {
+                        run.append_note(&format!("{label}: {} bytes omitidos.", cut.omitted));
+                    }
+                }
             }
             let tail = |text: &str| {
                 let start = text.ceil_char_boundary(text.len().saturating_sub(KEEP_OUTPUT));
@@ -832,6 +1004,11 @@ fn run_suite(
                 let stdout = failures::clean(stdout);
                 let stderr = failures::clean(stderr);
                 (run.failures, run.failures_ambiguous) = failures::parse(args, &stdout, &stderr);
+                if let Some(names) = &mut run.failures {
+                    for name in names {
+                        *name = redact::multiline(name, Some(token));
+                    }
+                }
                 run.output_digest = Some(failures::digest(&stdout, &stderr));
             }
             if matches!(run.status, "failed" | "timeout") {

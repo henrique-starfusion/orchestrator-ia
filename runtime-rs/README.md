@@ -261,10 +261,27 @@ não são mostrados; o relato fica em `task result`.
 ## O fluxo de `run`
 
 1. **Planejar**: um agente que só lê escreve o plano, entregue a quem desenvolve.
+   Mencionar que o projeto já não compila ou que os testes já falhavam não
+   seleciona por si só o roteiro de correção nem exige que a suíte passe.
+   Uma instrução de correção ou outro sintoma na mesma frase ainda conta para o
+   roteiro de correção; só a descrição da falha antiga é ignorada.
 2. **Desenvolver**: o executor altera os arquivos.
 3. **Testar**: rodam as suítes da raiz e as das subpastas que a tarefa tocou. As suítes
    de base começam enquanto o planejador trabalha. O runtime compara os nomes dos testes
    que falharam nos formatos reconhecidos, incluindo arquivo e suíte quando disponíveis.
+   Em .NET e em Angular/TypeScript executados por `npm` ou `npx`, compara também
+   erros de compilação por arquivo, código e mensagem, sem usar linha ou coluna
+   como identidade. Repetições do mesmo diagnóstico na mesma posição não contam
+   duas vezes; diagnósticos iguais em posições diferentes contam separadamente.
+   Um total incompatível com a lista ou uma interrupção dos testes .NET sem
+   diagnóstico correspondente torna a comparação inconclusiva. O total do .NET
+   também é conferido quando o resumo inclui avisos ou duração. Diagnósticos
+   do webpack no Angular também entram na lista, mesmo sem código. Se a base
+   já não compilava, diagnósticos iguais não bloqueiam por si só, mas a compilação
+   pode esconder falhas de etapas posteriores. Testes que falham só depois de a
+   compilação avançar não são presumidos preexistentes. No .NET, a comparação
+   pela saída normalizada ignora o progresso de restauração e variações de tempo,
+   inclusive com vírgula decimal.
    Uma lista inconsistente do Jest ou Vitest, uma falha do `node:test` sem origem
    identificável ou um nome ambíguo do pytest torna inconclusiva a comparação que
    não encontrou falhas novas. Quando a saída não lista os testes individuais, como
@@ -284,7 +301,8 @@ não são mostrados; o relato fica em `task result`.
    validador e o corretor recebem o aviso e o final da saída disponível.
    A leitura é limitada a 32 MiB por fluxo (stdout e stderr). Acima desse teto,
    o runtime lê apenas o começo e o fim, descarta as linhas parciais nas bordas
-   do corte, registra o corte e não usa a saída para comparar falhas com a base.
+   do corte, registra quantos bytes foram omitidos por fluxo e não usa a saída
+   para comparar falhas com a base.
    Os segredos são ocultados antes de montar o trecho persistido.
 4. **Validar**: um modelo de outro provedor lê o resultado, o diff e a saída dos testes.
 5. **Corrigir**: suíte quebrada ou reprovação volta ao executor e repete 3 e 4, até

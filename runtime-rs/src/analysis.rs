@@ -296,7 +296,7 @@ fn criteria(prompt: &str, task_type: &str, script: Option<&Loop>) -> Vec<Accepta
         json!({}),
     );
     let (tests, docs) = (
-        MENTIONS_TESTS.is_match(&lowered),
+        MENTIONS_TESTS.is_match(&loops::without_known_failures(&lowered)),
         MENTIONS_DOCS.is_match(&lowered),
     );
     if tests {
@@ -445,7 +445,27 @@ fn project_path(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod requirement_tests {
-    use super::requirements;
+    use super::{criteria, requirements};
+
+    #[test]
+    fn known_failure_context_does_not_require_a_green_suite() {
+        let requires_green_suite = |prompt| {
+            criteria(prompt, "code", None)
+                .iter()
+                .any(|criterion| criterion.description.contains("exit code 0"))
+        };
+        for prompt in [
+            "Os testes já falhavam. Crie cores.txt",
+            "Os testes já estavam falhando. Crie cores.txt",
+            "Os testes já estão quebrados. Crie cores.txt",
+            "Os testes já tinham falhas. Crie cores.txt",
+            "Os testes já têm falhas. Crie cores.txt",
+        ] {
+            assert!(!requires_green_suite(prompt), "{prompt}");
+        }
+        assert!(requires_green_suite("Os testes já falham e rode os testes"));
+        assert!(requires_green_suite("Crie cores.txt e rode os testes"));
+    }
 
     #[test]
     fn filenames_and_versions_stay_inside_requirements() {

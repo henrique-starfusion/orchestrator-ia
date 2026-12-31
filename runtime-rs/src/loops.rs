@@ -131,6 +131,25 @@ fn drop_clauses(clause: &Regex, text: &str) -> String {
     out
 }
 
+static KNOWN_FAILURE: LazyLock<Regex> = LazyLock::new(|| {
+    regex(
+        r"(?i)\b(?:su[ií]tes?|testes?|projeto|build|compila[çc][aã]o|suite|tests?|project)\s+(?:j[aá]|already)\s+(?:falh\w*|fails?|failed|n[aã]o\s+(?:compil|pass)\w*|(?:est[aá]|est[aã]o|estavam?)\s+(?:quebrad\w*|falhando)|(?:t[eê]m|tinham?)\s+(?:erros?|falhas?))\b",
+    )
+});
+static FIX_KNOWN_FAILURE: LazyLock<Regex> = LazyLock::new(|| {
+    regex(
+        r"(?i)\b(?:corrig\w*|corrij\w*|consert\w*|resolv\w*|repar\w*|fix)(?:-[ao]s?|\s+(?:(?:a|o|as|os|the)\s+)?(?:su[ií]tes?|testes?|falhas?|erros?|bugs?|defeitos?|isso|suite|tests?))\b",
+    )
+});
+
+pub(crate) fn without_known_failures(text: &str) -> String {
+    if FIX_KNOWN_FAILURE.is_match(&drop_clauses(&NEGATED, text)) {
+        text.to_owned()
+    } else {
+        drop_clauses(&KNOWN_FAILURE, text)
+    }
+}
+
 pub fn get(id: &str) -> Option<&'static Loop> {
     LOOPS.iter().map(|(l, _)| l).find(|l| l.id == id)
 }
@@ -141,10 +160,19 @@ pub fn detect(prompt: &str) -> Option<&'static Loop> {
     if let Some(found) = EXPLICIT.captures(&text).and_then(|c| get(&c[1])) {
         return Some(found);
     }
-    let scan = drop_clauses(&NEGATED, &drop_clauses(&CONDITIONAL, &text));
+    let scan = without_known_failures(&drop_clauses(&CONDITIONAL, &text));
+    // Um sintoma afirmativo não é uma instrução negada.
+    let scan = scan
+        .replace("não funciona", "defeito")
+        .replace("nao funciona", "defeito");
+    let scan = drop_clauses(&NEGATED, &scan);
+    let fix = FIX_KNOWN_FAILURE.is_match(&scan);
     let mut scores: Vec<(&'static Loop, usize)> = LOOPS
         .iter()
-        .map(|(l, keywords)| (l, keywords.iter().filter(|k| k.is_match(&scan)).count()))
+        .map(|(l, keywords)| {
+            let hits = keywords.iter().filter(|k| k.is_match(&scan)).count();
+            (l, hits + usize::from(l.id == "bug" && fix))
+        })
         .filter(|(_, hits)| *hits > 0)
         .collect();
     let best = scores.iter().map(|(_, hits)| *hits).max()?;
@@ -157,7 +185,7 @@ pub fn detect(prompt: &str) -> Option<&'static Loop> {
     }
     let has = |scores: &[(&Loop, usize)], id: &str| scores.iter().any(|(l, _)| l.id == id);
     if has(&scores, "bug") && has(&scores, "review") {
-        if FIXES_DEFECT.is_match(&scan) {
+        if fix || FIXES_DEFECT.is_match(&scan) {
             return get("bug");
         }
         // Uma revisão cita os defeitos que procura; isso não a torna correção.
@@ -169,4 +197,51 @@ pub fn detect(prompt: &str) -> Option<&'static Loop> {
         return get("bug");
     }
     scores.into_iter().map(|(l, _)| l).min_by_key(|l| &l.id)
+}
+
+#[cfg(test)]
+mod known_failure_tests {
+    use super::detect;
+
+    #[test]
+    fn descriptions_of_known_failures_do_not_request_a_bug_fix() {
+        for prompt in [
+            "A suíte já falha hoje. Crie cores.txt",
+            "Os testes já falhavam. Crie cores.txt",
+            "Os testes já estavam falhando. Crie cores.txt",
+            "Os testes já estão quebrados. Crie cores.txt",
+            "Os testes já tinham falhas. Crie cores.txt",
+            "Os testes já têm falhas. Crie cores.txt",
+            "O projeto já não compila. Crie cores.txt",
+        ] {
+            assert_ne!(
+                detect(prompt).map(|script| script.id.as_str()),
+                Some("bug"),
+                "{prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn known_failure_context_preserves_repair_requests_and_other_symptoms() {
+        for prompt in [
+            "Corrija a falha da suíte",
+            "A suíte falha ao salvar",
+            "O botão não funciona",
+            "Corrija os testes que já falham",
+            "A suíte já falha hoje. Corrija os testes",
+            "Os testes já falham e conserte o bug do login",
+            "A suíte já falha hoje e o botão não funciona",
+            "Os testes já falham, mas o botão não funciona",
+            "A suíte já falha hoje. Corrija-a",
+            "O projeto já não compila. Corrija-o",
+            "A suíte já falha hoje e corrija o defeito do login",
+        ] {
+            assert_eq!(
+                detect(prompt).map(|script| script.id.as_str()),
+                Some("bug"),
+                "{prompt}"
+            );
+        }
+    }
 }

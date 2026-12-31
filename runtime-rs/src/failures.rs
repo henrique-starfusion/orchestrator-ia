@@ -28,6 +28,7 @@ fn signal(line: &str) -> Option<usize> {
         || re!(r"(?i)^(?:Passed|Aprovado)\s+.+\s+\[[^\]]+\]$").is_match(trimmed)
         || re!(r"(?i)(?:::| > ).*\sPASSED(?:\s+\[\s*\d+%\])?$").is_match(trimmed)
         || trimmed.starts_with('✓')
+        || re!(r"(?i)^PASSED\s+\S+::").is_match(trimmed)
         || trimmed.starts_with("PASS ")
         || trimmed.starts_with("test result: ok")
         || trimmed.ends_with(" ... ok")
@@ -35,9 +36,18 @@ fn signal(line: &str) -> Option<usize> {
     {
         return None;
     }
-    // Contadores positivos prevalecem sobre outros contadores zerados na mesma linha.
-    let count = re!(r"(?i)\b[1-9]\d*\s+(?:failed|failing|errors?|erros?)\b|\b(?:failed|com falha|fail):\s*[1-9]\d*\b").find(trimmed);
     let offset = line.len() - line.trim_start().len();
+    if re!(r"^(?:[✖✘✗✕×](?:\s|$)|--- FAIL:|not ok \d+\b)").is_match(trimmed) {
+        return Some(offset);
+    }
+    // Um número seguido pelo rótulo do próximo contador não é um total de falhas.
+    let count = re!(r"(?i)\b(?:failed|com falha|fail):\s*[1-9]\d*\b")
+        .find(trimmed)
+        .or_else(|| {
+            re!(r"(?i)\b[1-9]\d*\s+(?:failed|failing|errors?|erros?)\b")
+                .find_iter(trimmed)
+                .find(|found| !re!(r"^\s*:\s*\d").is_match(&trimmed[found.end()..]))
+        });
     if let Some(found) = count {
         return Some(offset + found.start());
     }
@@ -47,12 +57,12 @@ fn signal(line: &str) -> Option<usize> {
     {
         return None;
     }
-    let diagnostic = re!(r"(?i)\berror\]?\s+[a-z]+\d+:|^(?:error:|npm (?:err!(?:\s|$)|error\b)|traceback \(most recent call last\):|(?:failed|com falha)\s+.+\s+\[[^\]]+\]$)|^[✖✘✗✕×](?:\s|$)|\bFAILED\.?$").find(trimmed)
+    let diagnostic = re!(r"(?i)\berror\]?\s+(?:[a-z]+\d+)?\s*:|^(?:error:|npm (?:err!(?:\s|$)|error\b)|traceback \(most recent call last\):|(?:failed|com falha)\s+.+\s+\[[^\]]+\]$)|\bFAILED\.?$").find(trimmed)
         .or_else(|| re!(r"^(?:[\w.]+)?(?:Error|Exception):").find(trimmed));
     if let Some(found) = diagnostic {
         return Some(offset + found.start());
     }
-    re!(r"\b[1-9]\d* (?:failed|failing|errors?)\b|\bFailed:\s*[1-9]\d*\b|^(?:#|ℹ) fail [1-9]\d*\b|^(?:--- FAIL:|FAIL(?:\s|:|$)|FAILED\s|ERROR\s|E\s{2,}|not ok\b|✖(?:\s|$)|failing tests:|error: (?:test failed|could not compile)|error\[E\d+\]|_{2,}\s+.+\s+_{2,}$|---- .* stdout ----$)|^Failed .+ \[.+\]$|^\d+\) \S|process didn't exit successfully|^(?:failures:|Summary of all failing tests)$|^error: [1-9]\d* targets? failed\b|\b(?:panicked|AssertionError)\b|\[ERRO\]|\.\.\. FAILED$|^●\s+|^[^\p{L}\p{N}]*Unhandled Errors\b")
+    re!(r"^(?:#|ℹ) fail [1-9]\d*\b|^(?:--- FAIL:|FAIL(?:\s|:|$)|FAILED\s|ERROR\s|E\s{2,}|not ok\b|✖(?:\s|$)|failing tests:|error: (?:test failed|could not compile)|error\[E\d+\]|_{2,}\s+.+\s+_{2,}$|---- .* stdout ----$)|^Failed .+ \[.+\]$|^\d+\) \S|process didn't exit successfully|^(?:failures:|Summary of all failing tests)$|^error: [1-9]\d* targets? failed\b|\b(?:panicked|AssertionError)\b|\[ERRO\]|\.\.\. FAILED$|^●\s+|^[^\p{L}\p{N}]*Unhandled Errors\b")
         .find(trimmed)
         .filter(|_| trimmed != "● Console")
         .map(|found| line.len() - line.trim_start().len() + found.start())
@@ -177,6 +187,9 @@ fn excerpt_recognizes_failure_formats_without_treating_zero_totals_as_failures()
         "1 failing",
         "  1) Example:",
         "✖ Example",
+        "✖ mostra total: 0 failed",
+        "Passed: 10 Failed: 2",
+        "P.targets(12,5): error : mensagem",
         "not ok 1 - Example",
         "# fail 1",
         "ℹ fail 1",
@@ -230,6 +243,8 @@ fn excerpt_recognizes_failure_formats_without_treating_zero_totals_as_failures()
         "0 FAILED",
         "TOTAL: 0 FAILED",
         "Tests: 0 failed",
+        "Passed: 10 Failed: 0",
+        "PASSED caminho::teste[1 error]",
         "5 passed 0 failed",
         "# Subtest: mostra BUILD FAILED",
         "▶ quando o build FAILED",
@@ -310,12 +325,16 @@ fn excerpt_merges_neighboring_windows_and_preserves_utf8_with_a_shared_budget() 
 pub(crate) fn digest(stdout: &str, stderr: &str) -> String {
     let mut hash = Sha256::new();
     for stream in [stdout, stderr] {
-        let mut lines: Vec<_> = stream.lines().map(|line| {
+        let mut lines: Vec<_> = stream.lines().filter(|line| {
+            let line = line.trim();
+            re!(r"(?i)\b(?:error|warning|erro|aviso)\b").is_match(line)
+                || !re!(r"(?i)^(?:determining projects to restore\.{3}|determinando (?:os )?projetos para restaurar\.{3}|(?:restored .+ \(in |restaurado .+ \(em )\d+(?:[.,]\d+)?\s*\w+\)\.?|(?:all projects are|\d+ of \d+ projects are) up-to-date for restore\.?|(?:todos os projetos|\d+ de \d+ projetos) est[aã]o atualizados(?: para restaura[çc][aã]o)?\.?)$").is_match(line)
+        }).map(|line| {
             let line = re!(r#"(?i)(?:[a-z]:\\[^\s]*?\\temp\\|/(?:tmp|var/tmp)/)[^\s'"]+"#).replace_all(line.trim(), "<temp>");
-            let line = re!(r"(\bin \d+(?:\.\d+)?s) \((?:\d+ days?, )?\d+:\d{2}:\d{2}\)").replace_all(&line, "${1}");
-            let line = re!(r"\b(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?|\d{2}:\d{2}:\d{2}(?:\.\d+)?)\b").replace_all(&line, "<time>");
-            let line = re!(r"\b\d+(?:\.\d+)?\s*(?:ns|µs|ms|s|sec|secs|seconds|m|min)\b").replace_all(&line, "<duration>");
-            let line = re!(r"^((?:# |ℹ )?duration_ms:?) [\d.]+$").replace_all(&line, "${1} <duration>");
+            let line = re!(r"(\bin \d+(?:[.,]\d+)?s) \((?:\d+ days?, )?\d+:\d{2}:\d{2}\)").replace_all(&line, "${1}");
+            let line = re!(r"\b(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?Z?|\d{2}:\d{2}:\d{2}(?:[.,]\d+)?)\b").replace_all(&line, "<time>");
+            let line = re!(r"\b\d+(?:[.,]\d+)?\s*(?:ns|µs|ms|s|sec|secs|seconds?|seg|segundos?|m|min|h)\b").replace_all(&line, "<duration>");
+            let line = re!(r"^((?:# |ℹ )?duration_ms:?) [\d.,]+$").replace_all(&line, "${1} <duration>");
             let line = re!(r"^(Time:.*), estimated <duration>$").replace_all(&line, "${1}");
             let line = re!(r"^((?:PASS |FAIL |[✓✕√×] ).*) \(<duration>\)$").replace_all(&line, "${1}");
             let line = re!(r"(Makefile:)\d+:").replace_all(&line, "${1}<line>:");
@@ -361,8 +380,8 @@ pub(crate) fn parse(args: &[String], stdout: &str, stderr: &str) -> (Option<Vec<
         Some("cargo") => (cargo(stdout, stderr), false),
         Some("pytest") => pytest_report(stdout),
         Some("python") if args.get(2).is_some_and(|arg| arg == "pytest") => pytest_report(stdout),
-        Some("dotnet") => (dotnet(stdout), false),
-        Some("npm") => npm_report(&format!("{stdout}\n{stderr}")),
+        Some("dotnet") => dotnet(&format!("{stdout}\n{stderr}")),
+        Some("npm" | "npx") => javascript(&format!("{stdout}\n{stderr}")),
         _ => (None, false),
     };
     if let Some(names) = &mut names {
@@ -527,16 +546,193 @@ fn pytest_name<'a>(line: &'a str, headings: &std::collections::BTreeSet<&str>) -
     Some(&line[..end])
 }
 
-fn dotnet(text: &str) -> Option<Vec<String>> {
+pub(crate) const BUILD_PREFIX: &str = "compilação :: ";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Diagnostic<'a> {
+    file: &'a str,
+    position: &'a str,
+    code: &'a str,
+    message: &'a str,
+    project: &'a str,
+}
+
+fn field<'a>(row: &regex::Captures<'a>, name: &str) -> &'a str {
+    row.name(name).map_or("", |value| value.as_str().trim())
+}
+
+fn build_errors(text: &str, dotnet: bool) -> (Vec<String>, bool, String) {
+    let msbuild = re!(
+        r"(?i)^(?:(?P<file>[^\r\n]+?)(?:\((?P<pos>\d+(?:,\d+){0,3})\))?\s*:\s*)?error\s+(?:(?P<code>[a-z]+\d+)\s*)?:\s*(?P<msg>.+)$"
+    );
+    let typescript = re!(
+        r"(?i)^(?:Error:\s*)?(?:(?P<file>.+?)(?:\((?P<pos>\d+,\d+)\):|:(?P<loc>\d+:\d+)\s*-|\s*:)\s*)?error\s+(?P<code>(?:TS|NG)\d+)\s*:\s*(?P<msg>.+)$"
+    );
+    let angular = re!(
+        r"(?i)^[✘✖×]\s+\[ERROR\]\s+(?:(?P<code>(?:TS|NG)\d+)\s*:\s*)?(?P<msg>.+?)(?:\s+\[plugin [^\]]+\])?$"
+    );
+    let webpack = re!(
+        r"(?i)^(?P<file>.+?\.[\w-]+)(?::(?P<pos>\d+(?::\d+)?(?:-\d+(?::\d+)?)?))?\s+-\s+Error:\s*(?P<msg>.+)$"
+    );
+    let total = if dotnet {
+        re!(
+            r"(?i)^(?:build failed with\s+)?(\d+)\s+(?:error|erro)(?:\(s\)|s)?(?:\s+and\s+\d+\s+warning(?:\(s\)|s)?)?(?:\s+in\s+\d+(?:[.,]\d+)?\s*s)?\.?$"
+        )
+    } else {
+        re!(
+            r"(?i)^found\s+(\d+)\s+errors?(?:\s+in\s+(?:\d+\s+files?|(?:the same file,\s+starting at:\s+)?\S.*?:\d+(?::\d+)?))?\.?$"
+        )
+    };
+    let mut expected = None;
+    let mut diagnostics = Vec::new();
+    let mut remainder = String::new();
+    let mut ambiguous = false;
+    let mut pending_location = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let parsed = if dotnet {
+            msbuild.captures(trimmed)
+        } else {
+            typescript
+                .captures(trimmed)
+                .or_else(|| angular.captures(trimmed))
+                .or_else(|| webpack.captures(trimmed))
+        };
+        if let Some(row) = parsed
+            .filter(|row| !re!(r"(?i)\bwarning(?:\s+[a-z]+\d+)?\s*:").is_match(field(row, "file")))
+        {
+            let mut message = field(&row, "msg");
+            let mut project = "";
+            if dotnet
+                && let Some(suffix) =
+                    re!(r"(?i)\s+\[(?P<project>[^\[\]]+\.(?:[a-z]+proj|sln)(?:::[^\[\]]+)?)\]$")
+                        .captures(message)
+            {
+                project = field(&suffix, "project");
+                message = &message[..suffix.get(0).unwrap().start()];
+            }
+            pending_location = angular.is_match(trimmed).then_some(diagnostics.len());
+            diagnostics.push(Diagnostic {
+                file: field(&row, "file"),
+                position: row
+                    .name("pos")
+                    .or_else(|| row.name("loc"))
+                    .map_or("", |m| m.as_str()),
+                code: field(&row, "code"),
+                message,
+                project,
+            });
+        } else if let Some(row) = total.captures(trimmed) {
+            pending_location = None;
+            expected = row[1].parse::<usize>().ok();
+            ambiguous |= expected.is_none();
+        } else if let Some(index) = pending_location
+            && let Some(row) = re!(r"^(?P<file>.+):(?P<pos>\d+:\d+):$").captures(trimmed)
+        {
+            diagnostics[index].file = field(&row, "file");
+            diagnostics[index].position = field(&row, "pos");
+            pending_location = None;
+        } else {
+            ambiguous |= dotnet
+                && !re!(r"(?i)\bwarning(?:\s+[a-z]+\d+)?\s*:").is_match(trimmed)
+                && re!(r"(?i)\berror\s+[a-z]+\d+\s*:").is_match(trimmed);
+            remainder.push_str(line);
+            remainder.push('\n');
+        }
+    }
+    let identities = |rows: &[Diagnostic<'_>]| {
+        let mut seen = std::collections::BTreeSet::new();
+        rows.iter()
+            .filter_map(|row| {
+                let identity = format!(
+                    "{BUILD_PREFIX}{} :: {} :: {}",
+                    row.file.replace('\\', "/"),
+                    row.code.to_ascii_uppercase(),
+                    row.message
+                );
+                seen.insert((
+                    identity.clone(),
+                    row.position,
+                    row.project.replace('\\', "/"),
+                ))
+                .then_some(identity)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut names = identities(&diagnostics);
+    if dotnet && expected.is_some_and(|n| n != names.len()) {
+        // MSB4018 imprime a exceção em linhas consecutivas com o mesmo prefixo.
+        diagnostics.dedup_by(|next, prev| {
+            next.code.eq_ignore_ascii_case("MSB4018")
+                && next.code == prev.code
+                && next.file == prev.file
+                && next.position == prev.position
+                && next.project == prev.project
+        });
+        let grouped = identities(&diagnostics);
+        if expected == Some(grouped.len()) {
+            names = grouped;
+        }
+    }
+    if expected.is_some_and(|n| n != names.len()) {
+        ambiguous = true;
+        names.clear();
+    }
+    (names, ambiguous, remainder)
+}
+
+fn dotnet(text: &str) -> (Option<Vec<String>>, bool) {
+    let (mut names, mut ambiguous, remainder) = build_errors(text, true);
+    // Um erro de compilação não explica uma interrupção em outro projeto de testes.
+    if !names.is_empty() {
+        ambiguous |= remainder.lines().map(str::trim).any(|line| {
+            re!(r"(?i)^(?:the active test run was aborted\b|test run aborted\b|(?:the )?test\s*host(?: process)? (?:has )?(?:crashed|exited unexpectedly)\b|unhandled exception\b|a execução (?:ativa )?(?:de|do) teste foi abortada\b|exceção não tratada\b)")
+                .is_match(line)
+        });
+    }
     let expected = sum_matches(
-        re!(r"(?m)^\s*(?:Failed!|Passed!)\s+- Failed:\s*(\d+)\b"),
-        text,
-    )?;
-    let names = re!(r"(?m)^\s*Failed (.+?) \[<?\s*[\d.,]+\s*(?:ms|s|m|h)[^\]\n]*\]\s*$")
-        .captures_iter(text)
-        .map(|row| row[1].to_owned())
-        .collect();
-    checked(names, expected)
+        re!(
+            r"(?im)^[ \t]*(?:Failed!|Passed!|Com falha!|Aprovado!)\s*[-–—]\s*(?:Failed|Com falha):\s*(\d+)\b"
+        ),
+        &remainder,
+    );
+    let tests: Vec<_> = re!(
+        r"(?im)^[ \t]*(?:Failed|Com falha) (.+?) \[<?\s*[\d.,]+\s*(?:ms|s|m|h)[^\]\n]*\][ \t]*$"
+    )
+    .captures_iter(&remainder)
+    .map(|row| row[1].to_owned())
+    .collect();
+    if expected == Some(tests.len()) {
+        names.extend(tests);
+    } else {
+        ambiguous = true;
+    }
+    ((!names.is_empty()).then_some(names), ambiguous)
+}
+
+fn javascript(text: &str) -> (Option<Vec<String>>, bool) {
+    let (mut names, mut ambiguous, remainder) = build_errors(text, false);
+    let (tests, test_ambiguity) = npm_report(&remainder);
+    ambiguous |= test_ambiguity;
+    if !names.is_empty() {
+        // A lista de compilação não explica, por exemplo, um erro do linter.
+        let listed_tests = tests.is_some();
+        for line in remainder.lines().map(str::trim) {
+            if signal(line).is_none()
+                || re!(r"(?i)^(?:npm (?:err!|error)\b|npm err!|application bundle generation failed\b|(?:build|compilation) failed\.?$|failed to compile\.?$)").is_match(line)
+            {
+                continue;
+            }
+            if listed_tests && re!(r"^(?:FAIL\s|●\s|Tests?:|Test Suites:|Test Files\s|Tests\s|Summary of all failing tests$|not ok \d+\b|✖\s|(?:#|ℹ) fail\b|\d+ failing$|\d+\) )").is_match(line)
+                && !re!(r"^✖\s+\d+\s+problems?\b").is_match(line)
+            {
+                continue;
+            }
+            ambiguous = true;
+        }
+    }
+    names.extend(tests.into_iter().flatten());
+    ((!names.is_empty()).then_some(names), ambiguous)
 }
 
 fn jest(text: &str) -> Option<Vec<String>> {
@@ -1066,6 +1262,109 @@ mod tests {
             );
         }
         assert_ne!(digest("√ alpha", ""), digest("× alpha", ""));
+    }
+
+    #[test]
+    fn dotnet_digest_ignores_restore_progress_and_decimal_comma() {
+        let before = "  Restaurado P.csproj (em 1,25 seg)\nBuild FAILED. (0,4s)\nTempo Decorrido 00:00:00,40\n";
+        let after = "  Todos os projetos estão atualizados para restauração.\nBuild FAILED. (0,7s)\nTempo Decorrido 00:00:00,70\n";
+        assert_eq!(digest(before, ""), digest(after, ""));
+        assert_eq!(
+            digest(
+                "Determining projects to restore...\nRestored P.csproj (in 1.25 sec).\n",
+                ""
+            ),
+            digest("All projects are up-to-date for restore.\n", "")
+        );
+        assert_ne!(
+            digest(after, ""),
+            digest(after, "error NU1101: pacote ausente")
+        );
+    }
+
+    #[test]
+    fn dotnet_compilation_counts_positions_but_compares_without_them() {
+        let args = ["dotnet".into(), "test".into()];
+        let first = "src\\P.cs(2,3): error CS1002: ; expected [P.csproj]";
+        let second = "src\\P.cs(5,3): error CS1002: ; expected [P.csproj]";
+        let before = format!("{first}\n{second}\nBuild FAILED.\n{second}\n{first}\n2 Error(s)\n");
+        let current = format!(
+            "{}\n{}\n2 Erro(s)\n",
+            second.replace("(5,3)", "(10,4)"),
+            first.replace("(2,3)", "(7,4)")
+        );
+        let (names, ambiguous) = super::parse(&args, &before, "");
+        assert!(!ambiguous);
+        let names = names.unwrap();
+        assert_eq!(names, ["compilação :: src/P.cs :: CS1002 :: ; expected"; 2]);
+        assert_eq!(
+            super::parse(&args, &current, ""),
+            (Some(names.clone()), false)
+        );
+        let extra = "src/P.cs(22,1): error CS1002: ; expected [P.csproj]";
+        let with_extra = format!("{first}\n{extra}\n{second}\n3 Error(s)\n");
+        assert_eq!(
+            difference(&names, &parse(&args, &with_extra, "").unwrap()),
+            names[..1]
+        );
+        assert!(super::parse(&args, &current.replace("2 Erro", "3 Erro"), "").1);
+    }
+
+    #[test]
+    fn dotnet_combines_build_errors_and_localized_test_failures() {
+        let args = ["dotnet".into(), "test".into()];
+        let build = "P.csproj : error NU1101: pacote ausente\nerror MSB4018: tarefa falhou\nerror MSB4018: detalhe da exceção\nerror : sem código\n3 Erro(s)\n";
+        for dash in ['-', '–', '—'] {
+            let tests = format!(
+                "  Com falha Amostra.Teste [5 ms]\nCom falha! {dash} Com falha: 1, Aprovado: 2\n"
+            );
+            let (names, ambiguous) = super::parse(&args, &tests, build);
+            assert!(!ambiguous);
+            let names = names.unwrap();
+            assert_eq!(names.len(), 4);
+            for expected in ["Amostra.Teste", "NU1101", "MSB4018", "sem código"] {
+                assert!(
+                    names.iter().any(|name| name.contains(expected)),
+                    "{names:?}"
+                );
+            }
+            assert!(super::parse(&args, &tests.replace("falha: 1", "falha: 2"), build).1);
+        }
+        let targets = "P.cs(2,3): error CS1002: ; expected [P.csproj::TargetFramework=net8.0]\nP.cs(2,3): error CS1002: ; expected [P.csproj::TargetFramework=net9.0]\n2 Error(s)";
+        assert_eq!(parse(&args, targets, "").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn npm_and_npx_compare_angular_and_typescript_build_errors() {
+        for (tool, command) in [
+            ("npm", "test"),
+            ("npm", "run"),
+            ("npx", "ng"),
+            ("npx", "tsc"),
+        ] {
+            let args = [tool.into(), command.into()];
+            let before = "a.ts(3,1): error TS2304: missing name\nError: b.ts:4:1 - error NG8001: unknown element\n✘ [ERROR] Unexpected input [plugin angular-compiler]\n    c.ts:5:1:\nFound 3 errors.\n";
+            let (names, ambiguous) = super::parse(&args, before, "");
+            assert!(!ambiguous);
+            let names = names.unwrap();
+            assert_eq!(names.len(), 3);
+            assert!(
+                names
+                    .iter()
+                    .any(|name| name.contains("c.ts") && name.ends_with("Unexpected input"))
+            );
+            let current = before.replace("(3,1)", "(13,1)").replace(
+                "Found 3",
+                "d.ts:20:1 - error TS1005: new diagnostic\nFound 4",
+            );
+            assert_eq!(
+                difference(&names, &parse(&args, &current, "").unwrap()),
+                ["compilação :: d.ts :: TS1005 :: new diagnostic"]
+            );
+            assert!(super::parse(&args, &before.replace("Found 3", "Found 4"), "").1);
+            assert!(super::parse(&args, before, "✖ 1 problem (1 error, 0 warnings)").1);
+            assert!(super::parse(&args, before, "Executed 3 of 5 (1 FAILED)").1);
+        }
     }
 
     #[test]
