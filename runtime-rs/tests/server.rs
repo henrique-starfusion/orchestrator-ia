@@ -1594,15 +1594,21 @@ fn http_create_queues_and_workers_survive_server_exit() {
     use serde_json::json;
 
     let dir = TestProject(project());
-    let replies = || {
+    let replies = |path: &str| {
         [
         text("1. Gravar o resultado"),
-        calls(&[("write_file", json!({"path":"resultado.txt","content":"certo"}))]),
+        calls(&[("write_file", json!({"path":path,"content":"certo"}))]),
         text(&json!({"status":"done","summary":"gravei","remaining":[],"question":"","options":[]}).to_string()),
         text(&json!({"approved":true,"score":1.0,"blocking_issues":[],"non_blocking_issues":[],"summary":"conferi"}).to_string()),
     ]
     };
-    let ai = Server::holding(replies().into_iter().chain(replies()).collect(), 0);
+    let ai = Server::holding(
+        replies("resultado.txt")
+            .into_iter()
+            .chain(replies("docs/resultado.txt"))
+            .collect(),
+        0,
+    );
     let mut engine = start_with_ai(dir.path(), &ai);
     let credential = wait_credential(&mut engine, &token_file(dir.path()));
     let control = wait_credential(
@@ -1678,6 +1684,14 @@ fn http_create_queues_and_workers_survive_server_exit() {
     let received = ai.finish();
     assert!(received[0]["input"].to_string().contains(first_objective));
     assert!(received[4]["input"].to_string().contains(&second_objective));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("resultado.txt")).unwrap(),
+        "certo"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("docs/resultado.txt")).unwrap(),
+        "certo"
+    );
 }
 
 fn start_with_ai(root: &std::path::Path, ai: &common::Server) -> Engine {

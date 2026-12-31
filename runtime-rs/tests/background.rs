@@ -1247,7 +1247,11 @@ fn scope_question_survives_process_exit_and_can_be_answered_or_cancelled() {
         });
         let mut script = vec![text("plano original"), text(&question.to_string())];
         if !cancel {
-            script.extend(replies().into_iter().skip(1));
+            script.push(calls(&[(
+                "write_file",
+                json!({"path": "INDICE.md", "content": "índice"}),
+            )]));
+            script.extend(replies().into_iter().skip(2));
         }
         let host = Server::start(script);
         let output = command(path, &host.url)
@@ -1276,6 +1280,14 @@ fn scope_question_survives_process_exit_and_can_be_answered_or_cancelled() {
             json!({"task_id": id, "wait_seconds": 50}),
         );
         let result = client.ok("orchestrator_result", json!({"task_id": id}));
+        for shown in [&compact, &result] {
+            let message = shown["message"].as_str().unwrap();
+            assert!(
+                message.contains("A decisão é do usuário")
+                    && message.contains("não responda por ele"),
+                "{message}"
+            );
+        }
         for shown in [
             run.clone(),
             compact,
@@ -1330,6 +1342,80 @@ fn scope_question_survives_process_exit_and_can_be_answered_or_cancelled() {
             );
         }
     }
+}
+
+#[test]
+fn expanding_scope_resolves_the_warning_in_status_events_and_watch() {
+    let dir = project();
+    let path = dir.path();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let question = json!({
+        "status": "scope_needed", "summary": "O índice precisa ficar na raiz",
+        "scope_paths": ["valor.txt"],
+    });
+    let mut script = vec![
+        text("plano"),
+        calls(&[("run_command", json!({"command": "echo indice > valor.txt"}))]),
+        text(&question.to_string()),
+    ];
+    script.extend(replies().into_iter().skip(1));
+    let host = Server::start(script);
+    let output = command(path, &host.url)
+        .args([
+            "run",
+            "--json",
+            "--scope",
+            "src",
+            "--prompt",
+            "Prepare valor.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let waiting = json_of(&output);
+    let id = waiting["task"]["id"].as_str().unwrap();
+    let status = command(path, &host.url)
+        .args(["task", "status", id, "--text"])
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let shown = String::from_utf8(status.stdout).unwrap();
+    assert!(
+        shown
+            .lines()
+            .any(|line| line.contains("aviso:") && line.contains("valor.txt")),
+        "{shown}"
+    );
+    let mut client = Client::open(command(path, &host.url));
+    client.ok(
+        "orchestrator_message",
+        json!({"task_id": id, "message": "Ampliar o escopo"}),
+    );
+    let status = wait_for_the_end(path, id);
+    assert_eq!(status["status"], "COMPLETED", "{status}");
+    assert_eq!(status["warnings"], json!([]));
+    let repo = orchestrator_runtime::repository::Repository::open(
+        &orchestrator_runtime::workspace::database_path(path),
+    )
+    .unwrap();
+    let events = orchestrator_runtime::view::events(&repo, id, 0, 500).unwrap();
+    assert!(
+        events.to_string().contains("Desvio de escopo resolvido"),
+        "{events}"
+    );
+    let output = watch(path, &host.url, id, &["--all"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let shown = String::from_utf8(output.stdout).unwrap();
+    assert!(shown.contains("Desvio de escopo resolvido"), "{shown}");
+    assert!(!shown.contains("fora do escopo declarado (0)"), "{shown}");
+    assert_eq!(host.finish().len(), 6);
 }
 
 #[test]

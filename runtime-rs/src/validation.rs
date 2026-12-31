@@ -92,6 +92,7 @@ pub fn check(
     changed: &BTreeSet<String>,
     tests: &[TestRun],
     project: &Path,
+    refused: &[String],
 ) -> Verdict {
     let mut verdict = Verdict {
         approved: true,
@@ -103,6 +104,9 @@ pub fn check(
     let mut problems = vec![];
     for criterion in criteria {
         criterion.satisfied = satisfied(criterion, changed, tests, project);
+        if criterion.satisfied == Some(false) && checks_refused_file(criterion, refused) {
+            criterion.satisfied = None;
+        }
         if criterion.required && criterion.satisfied == Some(false) {
             problems.push((
                 format!("Critério não atendido: {}", criterion.description),
@@ -141,6 +145,26 @@ pub fn check(
         );
     }
     verdict
+}
+
+fn checks_refused_file(criterion: &AcceptanceCriterion, refused: &[String]) -> bool {
+    if refused.is_empty() {
+        return false;
+    }
+    let default = match criterion.check.kind {
+        CriterionKind::SomaModule => "soma/core.py",
+        CriterionKind::DocsExample => "README.md",
+        _ => return false,
+    };
+    let path = criterion
+        .check
+        .params
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or(default);
+    // Só dispense verificações cujo arquivo foi explicitamente deixado de fora.
+    let path = crate::scope::normalize(&[path.to_owned()]);
+    !path.is_empty() && crate::scope::missing(&path, refused).is_empty()
 }
 
 fn issue_id(number: usize) -> String {

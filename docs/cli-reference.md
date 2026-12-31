@@ -109,13 +109,13 @@ orchestrator run --background --scope src/auth --scope docs --prompt "Documente 
 
 Cada caminho deve ser relativo à raiz do projeto. Caminhos absolutos, letras de unidade, segmentos `..` e valores vazios são recusados antes de criar a tarefa. O caminho não precisa existir. A fila continua executando uma tarefa por projeto, mesmo com escopos disjuntos.
 
-`task status` e `task result` mostram `scope` e `scope_origin` em JSON (padrão) ou uma linha de escopo com `--text`. A origem é `declared`, `inferred` ou `unknown`. Só o escopo declarado orienta os agentes a não alterar arquivos de fora. Se ocorrer um desvio, o status, o resultado e o pedido ao validador incluem um aviso, sem reprovação automática.
+`task status` e `task result` mostram `scope` e `scope_origin` em JSON (padrão) ou uma linha de escopo com `--text`. A origem é `declared`, `inferred` ou `unknown`. As ferramentas de edição recusam escritas cujo caminho resolvido esteja fora do escopo declarado; o escopo inferido não limita escritas. O shell não é bloqueado nem revertido. Desvios detectados pelo Git são avisados na saída do comando para o agente, no status, no resultado e ao validador, sem reprovação automática. Essa detecção não cobre arquivos ignorados pelo Git.
 
 ### Decidir sobre o escopo
 
 Se o executor ou corretor informar `scope_needed` com caminhos válidos fora do escopo, a tarefa espera uma decisão sem gastar a volta. `run`, `task status` e `task result` mostram a pergunta, as opções e os caminhos (`scope_paths` em JSON). A resposta retoma o plano e os arquivos já alterados, sem renovar o prazo. Também é possível cancelar a tarefa durante a espera.
 
-Exemplo em PowerShell, em um projeto onde `src/` é a pasta de trabalho. O caminho do índice não é autorizado no pedido: cabe ao usuário aprová-lo quando a tarefa perguntar.
+Exigir ou citar um caminho no pedido não amplia o escopo. Declare-o com `--scope` ou aprove a ampliação quando a tarefa perguntar. O exemplo em PowerShell exige um índice na raiz, mas inicialmente só declara `src/`.
 
 ```powershell
 orchestrator run --scope src --prompt "Crie src/a.txt e gere também um índice na raiz do projeto."
@@ -125,7 +125,7 @@ $resposta = Read-Host 'Ampliar o escopo ou Manter o escopo'
 orchestrator task resume $taskId --message $resposta
 ```
 
-Só `Ampliar o escopo` acrescenta os caminhos, sem distinguir maiúsculas de minúsculas nem espaços nas pontas. `Manter o escopo` ou outro texto segue para o executor sem mudar o escopo. Insistir em caminhos já recusados encerra a tarefa como `INCOMPLETE`; caminhos diferentes podem motivar outra pergunta, até o limite de duas perguntas de escopo por tarefa.
+Só `Ampliar o escopo` acrescenta os caminhos, sem distinguir maiúsculas de minúsculas nem espaços nas pontas. `Manter o escopo` ou outro texto não muda o escopo. A resposta chega ao executor e ao validador. O validador não exige a parte recusada, que é listada no relatório final. Insistir em caminhos já recusados encerra a tarefa como `INCOMPLETE`; caminhos diferentes podem motivar outra pergunta, até o limite de duas perguntas de escopo por tarefa.
 
 Use `task status <id> --text` para ver a cadeia de estágios em texto, com uma
 linha por estágio e a tentativa atual. A saída padrão de `task status` é JSON;

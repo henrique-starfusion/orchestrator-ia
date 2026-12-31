@@ -30,6 +30,81 @@ impl Project {
 }
 
 #[test]
+fn declared_scope_checks_resolved_targets_before_writing() {
+    let mut p = Project::new("fora.txt", b"original");
+    p.tools = p.tools.with_scope(&["src/auth".into()]);
+    for (tool, args) in [
+        ("write_file", json!({"path": "fora.txt", "content": "novo"})),
+        (
+            "replace_in_file",
+            json!({"path": "fora.txt", "old_text": "original", "new_text": "novo"}),
+        ),
+        (
+            "write_file",
+            json!({"path": "src/authz/a.txt", "content": "novo"}),
+        ),
+        (
+            "write_file",
+            json!({"path": "src/../fora.txt", "content": "novo"}),
+        ),
+    ] {
+        let error = p.call(tool, args.clone()).unwrap_err();
+        assert!(
+            error.contains(args["path"].as_str().unwrap()) && error.contains("scope_needed"),
+            "{error}"
+        );
+        assert_eq!(p.bytes("fora.txt"), b"original");
+        assert!(!p.dir.path().join("src/authz").exists());
+    }
+    p.call(
+        "write_file",
+        json!({"path": "./src/auth/a.txt", "content": "dentro"}),
+    )
+    .unwrap();
+    let uppercase = p.call(
+        "write_file",
+        json!({"path": "SRC/AUTH/a.txt", "content": "maiúsculas"}),
+    );
+    if cfg!(windows) {
+        uppercase.unwrap();
+        assert_eq!(p.bytes("src/auth/a.txt"), "maiúsculas".as_bytes());
+    } else {
+        assert!(uppercase.unwrap_err().contains("scope_needed"));
+    }
+}
+
+#[test]
+fn declared_scope_checks_the_target_of_a_symlink() {
+    let mut p = Project::new("fora.txt", b"original");
+    fs::create_dir(p.dir.path().join("src")).unwrap();
+    let target = p.dir.path().join("fora.txt");
+    let link = p.dir.path().join("src/link.txt");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_file(&target, &link) {
+        if matches!(error.raw_os_error(), Some(5 | 1314)) {
+            return;
+        }
+        panic!("falha ao criar link: {error}");
+    }
+    p.tools = p.tools.with_scope(&["src".into()]);
+    let error = p
+        .call(
+            "write_file",
+            json!({"path": "src/link.txt", "content": "novo"}),
+        )
+        .unwrap_err();
+    assert!(
+        error.contains("src/link.txt")
+            && error.contains("fora.txt")
+            && error.contains("scope_needed"),
+        "{error}"
+    );
+    assert_eq!(p.bytes("fora.txt"), b"original");
+}
+
+#[test]
 fn rewriting_keeps_line_endings_and_bom() {
     let mut p = Project::new("a.cs", b"\xef\xbb\xbfum\r\ndois\r\n");
     p.call(

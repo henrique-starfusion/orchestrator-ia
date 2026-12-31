@@ -4,7 +4,7 @@
 //! alcança o que o usuário alcança, como já acontecia com as CLIs. Por isso ele só
 //! é oferecido aos papéis que escrevem.
 
-use crate::{ai_host, process};
+use crate::{ai_host, process, scope};
 use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -34,6 +34,7 @@ pub enum Access {
 pub struct Toolbox {
     root: PathBuf,
     access: Access,
+    scope: Vec<String>,
     written: BTreeSet<String>,
     effect: Option<Effect>,
 }
@@ -86,9 +87,15 @@ impl Toolbox {
         Ok(Self {
             root: dunce::canonicalize(project)?,
             access,
+            scope: Vec::new(),
             written: BTreeSet::new(),
             effect: None,
         })
+    }
+
+    pub fn with_scope(mut self, declared: &[String]) -> Self {
+        self.scope = scope::normalize(declared);
+        self
     }
 
     /// Efeito da última chamada. `None` se ela só leu ou não chegou a executar.
@@ -233,6 +240,24 @@ impl Toolbox {
             || relative.starts_with(".orchestrator/data/")
         {
             return Err(format!("escrita não permitida em {raw}"));
+        }
+        if !self.scope.is_empty() {
+            let relative = path
+                .strip_prefix(&self.root)
+                .expect("caminho dentro do projeto");
+            let relative = relative
+                .to_str()
+                .ok_or_else(|| format!("caminho resolvido sem representação UTF-8: {raw}"))?;
+            let relative = if cfg!(windows) {
+                relative.replace('\\', "/")
+            } else {
+                relative.to_owned()
+            };
+            if !scope::outside(std::iter::once(&relative), &self.scope).is_empty() {
+                return Err(format!(
+                    "escrita recusada fora do escopo declarado: {raw:?} (caminho resolvido: {relative:?}). Termine o que cabe no escopo e devolva scope_needed com o caminho resolvido em scope_paths."
+                ));
+            }
         }
         Ok(path)
     }

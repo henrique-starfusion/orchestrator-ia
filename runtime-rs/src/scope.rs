@@ -106,6 +106,19 @@ pub(crate) fn missing(requested: &[String], scope: &[String]) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn refused(task: &TaskRecord) -> Vec<String> {
+    let paths = task
+        .analysis
+        .as_ref()
+        .and_then(|analysis| analysis["user_scope_refused"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    missing(&paths, &task.constraints.scope)
+}
+
 pub(crate) fn comparison_key(path: &str) -> String {
     if cfg!(windows) {
         path.to_lowercase()

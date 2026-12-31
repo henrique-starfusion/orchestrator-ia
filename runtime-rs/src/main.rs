@@ -957,6 +957,7 @@ fn run_agent(command: AgentCommand) -> Result<()> {
         prompt: &prompt,
         guidance: Some(&guidance.text),
         project: &project,
+        scope: &[],
         timeout,
         max_rounds,
         format: None,

@@ -810,6 +810,7 @@ impl Delegation {
             model: &self.model,
             prompt: &self.prompt,
             project: &self.project,
+            scope: &[],
             guidance: Some(&guidance.text),
             timeout: self.timeout,
             max_rounds: 120,

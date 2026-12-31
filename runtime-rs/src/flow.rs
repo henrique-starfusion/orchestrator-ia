@@ -296,6 +296,17 @@ impl Flow<'_> {
             Checkpoint::remove(self.project, &id);
         }
         run.done.warnings.append(run.chain_warnings.get_mut());
+        if run.task.status.is_terminal() {
+            let omitted = crate::scope::refused(&run.task);
+            if !omitted.is_empty() {
+                let paths = omitted
+                    .iter()
+                    .map(|p| crate::redact::hide(p, Some(self.host.token())))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                run.done.report += &format!("\n\nFicou de fora por decisão do usuário: {paths}");
+            }
+        }
         let mut summary = Summary {
             task: run.task,
             changed_files: run.done.changed,
@@ -1030,7 +1041,11 @@ impl Flow<'_> {
         }
         let files = self.scope_names(&outside);
         let total = outside.len();
-        let summary = format!("{PREFIX} ({total}): {}", files.join(", "));
+        let summary = if total == 0 {
+            "Desvio de escopo resolvido".to_owned()
+        } else {
+            format!("{PREFIX} ({total}): {}", files.join(", "))
+        };
         let scope: Vec<_> = run
             .task
             .constraints
@@ -1060,11 +1075,13 @@ impl Flow<'_> {
     /// trabalho que ninguém conferiu não pode sair como aprovado (bug-089).
     fn validate(&mut self, run: &mut Run) -> Result<bool> {
         self.event(run, "validation_started", None, json!({}))?;
+        let refused = crate::scope::refused(&run.task);
         let mut verdict = validation::check(
             &mut run.task.acceptance_criteria,
             &run.done.changed,
             &run.done.tests,
             self.project,
+            &refused,
         );
         if let Some(error) = &run.done.unfinished {
             let text = format!(
@@ -1312,7 +1329,7 @@ impl Flow<'_> {
             let paths = report
                 .scope_paths
                 .iter()
-                .map(|p| run.tracker.safe(p))
+                .map(|p| crate::redact::hide(p, Some(self.host.token())))
                 .collect::<Vec<_>>()
                 .join(", ");
             let reason = if refused.is_empty()
@@ -1333,10 +1350,12 @@ impl Flow<'_> {
         }
         let shown = paths
             .iter()
-            .map(|p| run.tracker.safe(p))
+            .map(|p| crate::redact::hide(p, Some(self.host.token())))
             .collect::<Vec<_>>()
             .join(", ");
-        let reason = run.tracker.safe(&report.summary);
+        const MAX_SCOPE_REASON: usize = 2_000;
+        let reason =
+            crate::redact::line(&report.summary, Some(self.host.token()), MAX_SCOPE_REASON);
         let question = format!("Ampliar o escopo declarado para incluir {shown}? Motivo: {reason}");
         let spent = run.spent();
         let analysis = run.task.analysis.get_or_insert_with(|| json!({}));
@@ -1479,6 +1498,7 @@ impl Flow<'_> {
             model,
             prompt: &prompt,
             project: self.project,
+            scope: &run.task.constraints.scope,
             timeout,
             max_rounds: MAX_ROUNDS,
             format,

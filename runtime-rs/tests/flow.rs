@@ -445,6 +445,21 @@ fn write(path: &str, content: &str) -> Reply {
     calls(&[("write_file", json!({"path": path, "content": content}))])
 }
 
+fn shell(command: &str) -> Reply {
+    calls(&[("run_command", json!({"command": command}))])
+}
+
+fn init_git(path: &Path) {
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
 fn report(status: &str, summary: &str, extra: Value) -> Reply {
     let mut body = json!({
         "status": status, "summary": summary, "remaining": [], "unverified": [], "question": "", "options": [],
@@ -3038,6 +3053,7 @@ fn inferred_scope_is_not_a_restriction() {
         orchestrator_runtime::scope::effective(&summary.task),
         (vec!["src/readme.txt".into()], "inferred")
     );
+    assert!(path.join("valor.txt").is_file());
     for body in &bodies {
         assert!(!prompt(body).contains("Escopo declarado"));
         assert!(!prompt(body).contains("fora do escopo declarado"));
@@ -3119,6 +3135,7 @@ fn prompts_preserve_request_code_diff_and_issue_locations() {
 fn correction_reports_new_scope_violations_and_hides_sensitive_paths() {
     let dir = project();
     let path = dir.path();
+    init_git(path);
     fs::create_dir_all(path.join(".orchestrator/logs")).unwrap();
     let mut request = task(path, "Implemente o valor");
     request.constraints.scope = vec!["valor.txt".into()];
@@ -3131,13 +3148,7 @@ fn correction_reports_new_scope_violations_and_hides_sensitive_paths() {
             write("valor.txt", "1"),
             done(),
             verdict(false, &["O valor precisa de correção"]),
-            calls(&[
-                ("write_file", json!({"path": "segredo.txt", "content": "2"})),
-                (
-                    "write_file",
-                    json!({"path": ".orchestrator/logs/trace.txt", "content": "log"}),
-                ),
-            ]),
+            shell("echo 2 > segredo.txt; echo log > .orchestrator/logs/trace.txt"),
             report("done", "corrigi", json!({})),
             verdict(true, &[]),
         ],
@@ -3150,6 +3161,26 @@ fn correction_reports_new_scope_violations_and_hides_sensitive_paths() {
     let correction = prompt(&bodies[4]);
     assert!(correction.contains("Escopo declarado") && correction.contains("valor.txt"));
     assert!(correction.contains("Não altere nada fora dele"));
+    for (role, seen) in [("executor", prompt(&bodies[1])), ("corretor", correction)] {
+        assert!(
+            seen.contains(
+                "Exigir ou citar um caminho no pedido não amplia o escopo; só --scope \
+                 ou a resposta do usuário à pergunta de ampliação libera outro caminho."
+            ),
+            "{role}: falta a regra de escopo para quem escreve"
+        );
+        assert!(
+            seen.contains(
+                "Exigir ou citar um caminho no pedido não amplia o escopo; use --scope \
+                 ou aguarde a resposta do usuário à pergunta de ampliação."
+            ),
+            "{role}: falta a regra de escopo do relatório"
+        );
+        assert!(
+            !seen.contains("autorizar expressamente"),
+            "{role}: o prompt ainda inclui a exceção de autorização pelo pedido"
+        );
+    }
     let validator = prompt(&bodies[6]);
     assert!(validator.contains("fora do escopo declarado") && validator.contains("***.txt"));
     assert!(!validator.contains("segredo.txt") && !validator.contains("trace.txt"));
@@ -3186,6 +3217,7 @@ fn scope_question_pauses_the_first_iteration_and_preserves_work() {
         if changed {
             replies.push(write("src/a.txt", "feito"));
         }
+        replies.push(write("GUIA.md", "# Guia fora do escopo\n"));
         replies.push(report(
             "scope_needed",
             "O guia precisa ficar na raiz",
@@ -3195,7 +3227,26 @@ fn scope_question_pauses_the_first_iteration_and_preserves_work() {
         let waiting = waiting.unwrap();
         assert_eq!(waiting.task.status, TaskState::WaitingForUser);
         assert_eq!(waiting.task.iteration, 0);
-        assert_eq!(bodies.len(), if changed { 3 } else { 2 });
+        assert_eq!(bodies.len(), if changed { 4 } else { 3 });
+        assert!(
+            !path.join("GUIA.md").exists(),
+            "a escrita fora do escopo chegou ao disco"
+        );
+        let output = bodies.last().unwrap()["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|item| item["type"] == "function_call_output")
+            .unwrap()["output"]
+            .as_str()
+            .unwrap();
+        assert!(
+            output.starts_with("ERRO")
+                && output.contains("GUIA.md")
+                && output.contains("scope_needed"),
+            "{output}"
+        );
         assert!(!prompt(&bodies[0]).contains("scope_needed"));
         assert!(prompt(&bodies[1]).contains("scope_needed"));
         let id = &waiting.task.id;
@@ -3249,6 +3300,34 @@ fn scope_question_pauses_the_first_iteration_and_preserves_work() {
     }
 }
 
+#[test]
+fn scope_question_preserves_a_long_reason_and_all_paths() {
+    let dir = project();
+    let path = dir.path();
+    let mut request = task(path, "Prepare a entrega e seus anexos");
+    request.constraints.scope = vec!["src".into()];
+    let reason = format!("{}Justificativa final.", "Contexto necessário. ".repeat(70));
+    let paths: Vec<_> = (0..30).map(|i| format!("anexos/anexo-{i:02}.md")).collect();
+    let (waiting, _) = start(
+        path,
+        request,
+        models(),
+        vec![
+            text("plano"),
+            report("scope_needed", &reason, json!({"scope_paths": paths})),
+        ],
+        &mut |_| {},
+    );
+    let waiting = waiting.unwrap().task;
+    assert_eq!(waiting.status, TaskState::WaitingForUser);
+    let repo = Repository::open(&database_path(path)).unwrap();
+    let status = orchestrator_runtime::view::status(&repo, path, &waiting.id).unwrap();
+    let question = status["question"].as_str().unwrap();
+    assert!(question.contains(&reason), "{question}");
+    assert_eq!(status["scope_paths"], json!(paths));
+    assert!(paths.iter().all(|p| question.contains(p)));
+}
+
 fn scope_request(paths: &[&str]) -> Reply {
     report(
         "scope_needed",
@@ -3295,6 +3374,99 @@ fn keeping_scope_is_forwarded_and_a_repeated_request_ends_the_same_iteration() {
     );
     assert_eq!(bodies.len(), 1);
     assert!(prompt(&bodies[0]).contains("Resposta: Manter o escopo"));
+}
+
+#[test]
+fn keeping_scope_reaches_the_validator_and_is_recorded_in_the_report() {
+    let dir = project();
+    let path = dir.path();
+    let mut request = task(
+        path,
+        "Crie src/a.txt e também o índice obrigatório INDICE.md",
+    );
+    request.constraints.scope = vec!["src".into()];
+    let (waiting, _) = start(
+        path,
+        request,
+        models(),
+        vec![text("plano"), scope_request(&["INDICE.md"])],
+        &mut |_| {},
+    );
+    let waiting = waiting.unwrap().task;
+    assert_eq!(waiting.status, TaskState::WaitingForUser);
+    let mut repo = Repository::open(&database_path(path)).unwrap();
+    let answered =
+        orchestrator_runtime::request::answer(&mut repo, &waiting.id, "Manter o escopo").unwrap();
+    let (result, bodies) = start(
+        path,
+        answered,
+        models(),
+        vec![write("src/a.txt", "feito"), done(), verdict(true, &[])],
+        &mut |_| {},
+    );
+    let result = result.unwrap();
+    let seen = prompt(bodies.last().unwrap());
+    assert!(
+        seen.contains("Pergunta: Ampliar o escopo declarado para incluir INDICE.md?"),
+        "{seen}"
+    );
+    assert!(
+        seen.contains("Resposta: Manter o escopo") && seen.contains("não reprove pela falta"),
+        "{seen}"
+    );
+    assert_eq!(result.task.status, TaskState::Completed);
+    assert!(
+        result
+            .report
+            .contains("Ficou de fora por decisão do usuário: INDICE.md"),
+        "{}",
+        result.report
+    );
+    assert!(!path.join("INDICE.md").exists());
+}
+
+#[test]
+fn keeping_scope_does_not_fail_a_deterministic_check_for_a_refused_file() {
+    let dir = project();
+    let path = dir.path();
+    let mut request = task(path, "Crie src/a.txt e a função soma em soma/core.py");
+    request.constraints.scope = vec!["src".into()];
+    request.constraints.maximum_iterations = 1;
+    let (waiting, _) = start(
+        path,
+        request,
+        models(),
+        vec![text("plano"), scope_request(&["soma/core.py"])],
+        &mut |_| {},
+    );
+    let waiting = waiting.unwrap().task;
+    assert_eq!(waiting.status, TaskState::WaitingForUser);
+    assert!(
+        waiting
+            .acceptance_criteria
+            .iter()
+            .any(|criterion| criterion.check.kind
+                == orchestrator_runtime::models::CriterionKind::SomaModule)
+    );
+    let mut repo = Repository::open(&database_path(path)).unwrap();
+    let answered =
+        orchestrator_runtime::request::answer(&mut repo, &waiting.id, "Manter o escopo").unwrap();
+    let (result, bodies) = start(
+        path,
+        answered,
+        models(),
+        vec![write("src/a.txt", "feito"), done(), verdict(true, &[])],
+        &mut |_| {},
+    );
+    let result = result.unwrap();
+    assert_eq!(
+        result.task.status,
+        TaskState::Completed,
+        "{:?}",
+        result.validation
+    );
+    assert!(!prompt(bodies.last().unwrap()).contains("Critério não atendido: Existe função soma"));
+    assert!(!path.join("soma/core.py").exists());
 }
 
 #[test]
@@ -3414,12 +3586,27 @@ fn declared_scope_warns_without_blocking_and_survives_resume() {
     let dir = project();
     let path = dir.path();
     let mut request = task(path, "Implemente o valor em valor.txt");
+    init_git(path);
     request.constraints.scope = vec!["src/auth".into()];
-    let mut replies = vec![text("plano"), write("valor.txt", "1"), done()];
+    let mut replies = vec![text("plano"), shell("echo 1 > valor.txt; exit 1"), done()];
     replies.extend(outage(4));
     let (stopped, bodies) = start(path, request, models(), replies, &mut |_| {});
     let stopped = stopped.unwrap();
     assert_eq!(stopped.task.status, TaskState::Validating);
+    let output = bodies[2]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap()["output"]
+        .as_str()
+        .unwrap();
+    let warning = output.lines().next().unwrap();
+    assert!(
+        warning.contains("valor.txt") && warning.contains("scope_needed"),
+        "{output}"
+    );
+    assert!(output.contains("código de saída 1"), "{output}");
     for index in [0, 1, 3] {
         let seen = prompt(&bodies[index]);
         assert!(
@@ -3436,6 +3623,10 @@ fn declared_scope_warns_without_blocking_and_survives_resume() {
         "{seen}"
     );
     assert!(seen.contains("não reprova por si só"));
+    assert!(
+        seen.contains("a exigência do pedido, sozinha, não a justifica"),
+        "{seen}"
+    );
     let warnings: Vec<_> = summary
         .warnings
         .iter()
@@ -3829,19 +4020,13 @@ fn recovery_reports_scope_deviation_even_when_there_is_no_time_or_iteration_left
         request.constraints.scope = vec!["src".into()];
         request.constraints.maximum_iterations = 1;
         let id = request.id.clone();
-        crash(
-            path,
-            request,
-            vec![text("plano"), write("indice.txt", "índice")],
-            "  write_file indice.txt",
-            &mut |line| {
-                // O aviso da ferramenta precede a escrita. Simula a queda depois
-                // de gravar o arquivo, mas antes de o executor registrar o diff.
-                if line == "  write_file indice.txt" {
-                    fs::write(path.join("indice.txt"), "índice").unwrap();
-                }
-            },
-        );
+        let at = "executor: codex/default";
+        crash(path, request, vec![text("plano")], at, &mut |line| {
+            // Simula uma escrita de shell que chegou ao disco antes do registro do diff.
+            if line == at {
+                fs::write(path.join("indice.txt"), "índice").unwrap();
+            }
+        });
         assert!(path.join("indice.txt").is_file());
         let mut saved = Checkpoint::load(path, &id).unwrap().unwrap();
         assert!(saved.outside_scope.is_empty());

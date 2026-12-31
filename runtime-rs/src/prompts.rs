@@ -76,8 +76,8 @@ rodar.
 escreva question e options.
 - scope_needed: quando houver escopo declarado e um critério exigir alteração fora dele, \
 faça o que couber no escopo, liste os caminhos relativos que faltam em scope_paths e explique \
-o motivo em summary. Se o próprio pedido autorizar expressamente a alteração naquele caminho, \
-você pode fazê-la e explicar no resumo.
+o motivo em summary. Exigir ou citar um caminho no pedido não amplia o escopo; use --scope \
+ou aguarde a resposta do usuário à pergunta de ampliação.
 - premise_wrong: o pedido parte de algo falso, como um defeito que não existe ou uma entrega \
 que já está pronta. Não altere arquivos; explique em summary com arquivo e linha.
 Use texto e listas vazios nos campos que não se aplicam.";
@@ -198,6 +198,10 @@ fn extras(text: &mut String, task: &TaskRecord, analysis: &Analysis, memories: &
         }
         text.push('\n');
     }
+    decisions(text, task);
+}
+
+fn decisions(text: &mut String, task: &TaskRecord) {
     if let Some(history) = task
         .analysis
         .as_ref()
@@ -255,7 +259,14 @@ pub fn executor(
     extras(&mut text, task, analysis, memories);
     declared_scope(&mut text, task, host_token);
     if !task.constraints.scope.is_empty() {
-        text.push_str("Não altere nada fora dele. Faça o que cabe no escopo e devolva scope_needed se um critério exigir caminho de fora. Só altere um caminho de fora se o próprio pedido o autorizar expressamente; explique no resumo.\n\n");
+        text.push_str("Não altere nada fora dele. Faça o que cabe no escopo e devolva scope_needed se um critério exigir caminho de fora. Exigir ou citar um caminho no pedido não amplia o escopo; só --scope ou a resposta do usuário à pergunta de ampliação libera outro caminho.\n\n");
+    }
+    let omitted = crate::scope::refused(task);
+    if !omitted.is_empty() {
+        text.push_str(&format!(
+            "Conclua o restante sem pedir novamente os caminhos recusados pelo usuário:\n{}\n",
+            path_bullets(&omitted, host_token)
+        ));
     }
     if !e.changed.is_empty() {
         text.push_str(&format!(
@@ -414,10 +425,15 @@ pub fn validator(task: &TaskRecord, e: &Evidence<'_>, host_token: &str) -> Strin
             suite_output(&mut text, run);
         }
     }
+    decisions(&mut text, task);
     declared_scope(&mut text, task, host_token);
+    let omitted = crate::scope::refused(task);
+    if !omitted.is_empty() {
+        text.push_str(&format!("Caminhos deixados de fora por decisão do usuário; não reprove pela falta dessa parte da entrega:\n{}\n", path_bullets(&omitted, host_token)));
+    }
     if e.outside_total != 0 {
         text.push_str(&format!(
-            "Aviso: arquivos alterados fora do escopo declarado ({} no total):\n{}O desvio não reprova por si só. Julgue se o pedido exigia a alteração e se o executor explicou o motivo.\n\n",
+            "Aviso: arquivos alterados fora do escopo declarado ({} no total):\n{}O desvio não reprova por si só. Avalie a alteração como um problema de escopo: sem resposta do usuário que libere o caminho, a exigência do pedido, sozinha, não a justifica.\n\n",
             e.outside_total, bullets(e.outside)
         ));
     }

@@ -125,20 +125,26 @@ Caminhos ainda inexistentes são aceitos. A fila continua com uma tarefa por pro
 `task status`, `task result` e as consultas equivalentes no MCP mostram `scope` e
 `scope_origin`: `declared` prevalece sobre `inferred`, e a ausência de ambos é
 `unknown`. Uma tarefa na fila sem declaração aparece como `unknown` até ser
-analisada. Use `--text` nas consultas da CLI para ler o escopo em texto. Apenas o
-escopo declarado orienta os agentes e gera avisos. O runtime detecta, mas não impede,
-alterações fora dele: registra `scope_violation` e inclui os avisos em `task status`,
-`task result` e no pedido ao validador, que julga o desvio sem reprovação automática.
+analisada. Use `--text` para ler o escopo em texto. As ferramentas `write_file` e
+`replace_in_file` recusam escritas cujo caminho resolvido esteja fora do escopo
+**declarado**. O escopo inferido não restringe escritas. Comandos de shell não são
+bloqueados nem revertidos: quando o Git detecta um desvio, o runtime avisa o
+agente na saída do comando, registra `scope_violation` e informa o desvio em
+`task status`, `task result` e ao validador. A detecção não cobre arquivos ignorados
+pelo Git. O validador avalia o desvio sem reprovar automaticamente.
 
-Se um critério exigir um caminho fora do escopo sem autorização expressa no pedido,
-o executor ou corretor devolve `scope_needed`. Com caminhos válidos ainda não
+Exigir ou citar um caminho no pedido não amplia o escopo, nem justifica um desvio.
+Declare o caminho com `--scope` ou aprove a ampliação quando a tarefa perguntar.
+Se um critério exigir um caminho fora do escopo, o executor ou corretor devolve
+`scope_needed`. Com caminhos válidos ainda não
 cobertos, a tarefa entra em `WAITING_FOR_USER` na mesma volta. O plano, os testes
 de base, os arquivos já alterados e o tempo gasto são preservados, mesmo se o
 processo encerrar durante a espera. A resposta não renova o prazo.
 
 `Ampliar o escopo` acrescenta os caminhos solicitados, ignorando maiúsculas e
 espaços nas pontas da resposta. `Manter o escopo` ou qualquer outra resposta
-mantém o escopo e encaminha o texto ao executor. Se ele insistir nos mesmos
+mantém o escopo. A resposta chega ao executor e ao validador; a parte recusada
+não é exigida na validação e é indicada no relatório final. Se o executor insistir nos mesmos
 caminhos recusados, a tarefa termina `INCOMPLETE`. São permitidas até duas
 perguntas de escopo por tarefa, separadas das demais perguntas. A tarefa continua
 cancelável durante a espera. Veja o [exemplo na referência da CLI](../docs/cli-reference.md#decidir-sobre-o-escopo).

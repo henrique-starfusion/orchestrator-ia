@@ -81,6 +81,7 @@ pub struct Job<'a> {
     pub model: &'a str,
     pub prompt: &'a str,
     pub project: &'a Path,
+    pub scope: &'a [String],
     pub guidance: Option<&'a str>,
     pub timeout: Duration,
     pub max_rounds: usize,
@@ -150,7 +151,7 @@ pub fn run(host: &AiHost, job: &Job<'_>, observe: &mut Observer<'_>) -> Result<O
 /// Só falha se nem deu para começar. O erro do agente vem em `Attempt::result`,
 /// junto do que ele já tinha alterado.
 pub fn attempt(host: &AiHost, job: &Job<'_>, observe: &mut Watcher<'_>) -> Result<Attempt> {
-    let mut toolbox = Toolbox::new(job.project, job.role.access())?;
+    let mut toolbox = Toolbox::new(job.project, job.role.access())?.with_scope(job.scope);
     // Quem só lê não tem o que comparar: o que mudasse no intervalo seria de outra pessoa.
     let baseline = (job.role.access() == Access::Write).then(|| Baseline::capture(job.project));
     let mut attempt = Attempt {
@@ -236,6 +237,7 @@ fn converse(
     const MAX_CONTEXT_RETRIES: usize = 3;
     let mut conversation = Conversation::new(job.prompt);
     let mut reported = BTreeSet::new();
+    let mut warned_outside = BTreeSet::new();
     for round in 1..=job.max_rounds {
         attempt.rounds = round;
         conversation.compact();
@@ -300,15 +302,35 @@ fn converse(
             let took = started.elapsed();
             let effect = toolbox.effect();
             let mut files = Vec::new();
+            let mut scope_warning = None;
             if matches!(effect, Some(Effect::Command { .. }))
                 && let Some(baseline) = baseline
             {
                 let mut changed = baseline.changes().files;
-                changed.retain(|path| {
-                    !is_runtime_state(path)
-                        && !toolbox.written().contains(path)
-                        && !reported.contains(path)
-                });
+                changed.retain(|path| !is_runtime_state(path));
+                let outside = crate::scope::outside(&changed, job.scope);
+                let new: Vec<_> = outside.difference(&warned_outside).collect();
+                if !new.is_empty() {
+                    const MAX_PATHS: usize = 200;
+                    let paths = new
+                        .iter()
+                        .take(MAX_PATHS)
+                        .map(|path| crate::redact::hide(path, Some(host.token())))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let extra = new.len().saturating_sub(MAX_PATHS);
+                    let suffix = if extra == 0 {
+                        String::new()
+                    } else {
+                        format!(" (e mais {extra})")
+                    };
+                    scope_warning = Some(format!(
+                        "Aviso: mudanças detectadas fora do escopo declarado: {paths}{suffix}. Desfaça apenas mudanças suas e desnecessárias; se precisar desses caminhos, termine o que cabe no escopo e devolva scope_needed.\n"
+                    ));
+                }
+                warned_outside = outside;
+                changed
+                    .retain(|path| !toolbox.written().contains(path) && !reported.contains(path));
                 let created = baseline.created(&changed);
                 reported.extend(changed.iter().cloned());
                 files.extend(changed.into_iter().map(|path| {
@@ -324,7 +346,14 @@ fn converse(
                 effect,
                 files,
             })?;
-            conversation.push_output(&call, result.unwrap_or_else(|e| format!("ERRO: {e}")));
+            let output = result.unwrap_or_else(|e| format!("ERRO: {e}"));
+            conversation.push_output(
+                &call,
+                match scope_warning {
+                    Some(warning) => warning + &output,
+                    None => output,
+                },
+            );
         }
     }
     Err(Error::TooManyRounds(job.max_rounds))
