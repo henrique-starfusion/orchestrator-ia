@@ -55,6 +55,9 @@ pub struct TestRun {
     pub failures: Option<Vec<String>>,
     #[serde(default)]
     pub failures_ambiguous: bool,
+    /// A lista de testes não explica um total emitido por outra ferramenta.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unexplained_total: bool,
     #[serde(default)]
     pub new_failures: Vec<String>,
     #[serde(default)]
@@ -92,6 +95,7 @@ impl TestRun {
             failure_kind: Some(kind),
             failures: None,
             failures_ambiguous: false,
+            unexplained_total: false,
             new_failures: Vec::new(),
             output_digest: None,
             note: String::new(),
@@ -549,7 +553,11 @@ fn classify(run: &mut TestRun, baseline: &[TestRun]) {
                 }
                 return;
             }
-            if !old.failures_ambiguous && !run.failures_ambiguous {
+            if !old.failures_ambiguous
+                && !run.failures_ambiguous
+                && !old.unexplained_total
+                && !run.unexplained_total
+            {
                 run.failure_kind = Some("preexisting");
                 if old_build_failed {
                     run.append_note("A base já não compilava. Os diagnósticos observados não são novos, mas a compilação pode esconder falhas de etapas posteriores.");
@@ -584,7 +592,8 @@ fn classify(run: &mut TestRun, baseline: &[TestRun]) {
 fn identical_pytest_collection_errors_are_preexisting() {
     let stdout = "E   ModuleNotFoundError: No module named 'missing_pytest_fixture_module'\n=========================== short test summary info ===========================\nERROR test_collect.py\n!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!\n1 error in 0.23s\n";
     let args = ["pytest".to_owned()];
-    let (failures, failures_ambiguous) = failures::parse(&args, stdout, "");
+    let (failures, failures_ambiguous, unexplained_total) =
+        failures::parse_for_comparison(&args, stdout, "");
     let mut run = TestRun {
         command: "pytest".into(),
         exit_code: Some(2),
@@ -598,6 +607,7 @@ fn identical_pytest_collection_errors_are_preexisting() {
         failure_kind: Some("introduced"),
         failures,
         failures_ambiguous,
+        unexplained_total,
         new_failures: Vec::new(),
         output_digest: Some(failures::digest(stdout, "")),
         note: String::new(),
@@ -636,7 +646,8 @@ fn npm_non_test_errors_are_compared_by_output_and_exit_code() {
     ];
     let run = |stdout: &str, stderr: &str, exit_code| {
         let args = ["npm".to_owned(), "test".to_owned()];
-        let (failures, failures_ambiguous) = failures::parse(&args, stdout, stderr);
+        let (failures, failures_ambiguous, unexplained_total) =
+            failures::parse_for_comparison(&args, stdout, stderr);
         TestRun {
             command: args.join(" "),
             exit_code: Some(exit_code),
@@ -650,6 +661,7 @@ fn npm_non_test_errors_are_compared_by_output_and_exit_code() {
             failure_kind: Some("introduced"),
             failures,
             failures_ambiguous,
+            unexplained_total,
             new_failures: Vec::new(),
             output_digest: Some(failures::digest(stdout, stderr)),
             note: String::new(),
@@ -664,6 +676,46 @@ fn npm_non_test_errors_are_compared_by_output_and_exit_code() {
         Some("preexisting"),
         "node spec + ESLint"
     );
+
+    let unknown = "Found 2 errors\n";
+    for (before, after, code, expected) in [
+        (unknown, unknown, 1, "preexisting"),
+        (unknown, "Found 3 errors\n", 1, "not_compared"),
+        (unknown, unknown, 2, "not_compared"),
+    ] {
+        let mut current = run(after, "", code);
+        classify(&mut current, &[run(before, "", 1)]);
+        assert_eq!(
+            current.failure_kind,
+            Some(expected),
+            "{before:?} -> {after:?}, exit {code}"
+        );
+    }
+
+    let inconsistent = "a.ts(3,1): error TS2304: missing name\nFound 2 errors\n";
+    let mut current = run(inconsistent, "", 1);
+    classify(&mut current, &[run(inconsistent, "", 1)]);
+    assert_eq!(current.failure_kind, Some("not_compared"));
+
+    let failed_test = "FAIL sample.test.js\n  ● sample\nTest Suites: 1 failed, 1 total\nTests: 1 failed, 1 total\n";
+    let mut current = run(failed_test, "Found 2 errors\n", 1);
+    classify(&mut current, &[run(failed_test, "Found 2 errors\n", 1)]);
+    assert_eq!(current.failure_kind, Some("preexisting"));
+    assert!(!current.is_blocking());
+
+    let mut current = run(failed_test, "Found 2 errors\n", 2);
+    classify(&mut current, &[run(failed_test, "Found 2 errors\n", 1)]);
+    assert_eq!(current.failure_kind, Some("not_compared"));
+
+    let mut current = run(failed_test, "Found 5 errors\n", 1);
+    classify(&mut current, &[run(failed_test, "Found 1 error\n", 1)]);
+    assert_eq!(current.failure_kind, Some("not_compared"));
+
+    let with_new_test = "FAIL sample.test.js\n  ● sample\n  ● outro\nTest Suites: 1 failed, 1 total\nTests: 2 failed, 2 total\n";
+    let mut current = run(with_new_test, "Found 2 errors\n", 1);
+    classify(&mut current, &[run(failed_test, "Found 2 errors\n", 1)]);
+    assert_eq!(current.failure_kind, Some("introduced"));
+    assert_eq!(current.new_failures, ["sample.test.js :: outro"]);
 
     for (tool, before, after) in reports {
         let baseline = [run(before, "coverage: 72%", 1)];
@@ -688,7 +740,8 @@ fn dotnet_tests_revealed_after_a_build_failure_are_new() {
     let test = "  Com falha Amostra.Teste [5 ms]\nCom falha! – Com falha: 1\n";
     let make_run = |output: &str| {
         let args = ["dotnet".to_owned(), "test".to_owned()];
-        let (failures, failures_ambiguous) = failures::parse(&args, output, "");
+        let (failures, failures_ambiguous, unexplained_total) =
+            failures::parse_for_comparison(&args, output, "");
         TestRun {
             command: args.join(" "),
             exit_code: Some(1),
@@ -702,6 +755,7 @@ fn dotnet_tests_revealed_after_a_build_failure_are_new() {
             failure_kind: Some("introduced"),
             failures,
             failures_ambiguous,
+            unexplained_total,
             new_failures: Vec::new(),
             output_digest: Some(failures::digest(output, "")),
             note: String::new(),
@@ -739,7 +793,8 @@ fn dotnet_tests_revealed_after_a_build_failure_are_new() {
 fn compilation_comparison_rejects_unexplained_failures_and_inconsistent_totals() {
     let make_run = |command: &str, stdout: &str, stderr: &str| {
         let args: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
-        let (failures, failures_ambiguous) = failures::parse(&args, stdout, stderr);
+        let (failures, failures_ambiguous, unexplained_total) =
+            failures::parse_for_comparison(&args, stdout, stderr);
         TestRun {
             command: command.into(),
             exit_code: Some(1),
@@ -753,6 +808,7 @@ fn compilation_comparison_rejects_unexplained_failures_and_inconsistent_totals()
             failure_kind: Some("introduced"),
             failures,
             failures_ambiguous,
+            unexplained_total,
             new_failures: Vec::new(),
             output_digest: Some(failures::digest(stdout, stderr)),
             note: String::new(),
@@ -943,6 +999,7 @@ fn run_suite(
         failure_kind: Some("introduced"),
         failures: None,
         failures_ambiguous: false,
+        unexplained_total: false,
         new_failures: Vec::new(),
         output_digest: None,
         note: String::new(),
@@ -1003,7 +1060,8 @@ fn run_suite(
             {
                 let stdout = failures::clean(stdout);
                 let stderr = failures::clean(stderr);
-                (run.failures, run.failures_ambiguous) = failures::parse(args, &stdout, &stderr);
+                (run.failures, run.failures_ambiguous, run.unexplained_total) =
+                    failures::parse_for_comparison(args, &stdout, &stderr);
                 if let Some(names) = &mut run.failures {
                     for name in names {
                         *name = redact::multiline(name, Some(token));

@@ -1899,6 +1899,7 @@ fn suite_events_are_stored_without_secrets() {
         failure_kind: None,
         failures: None,
         failures_ambiguous: false,
+        unexplained_total: false,
         new_failures: Vec::new(),
         output_digest: None,
         note: String::new(),

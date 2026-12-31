@@ -460,11 +460,21 @@ mod requirement_tests {
             "Os testes já estão quebrados. Crie cores.txt",
             "Os testes já tinham falhas. Crie cores.txt",
             "Os testes já têm falhas. Crie cores.txt",
+            "Os testes do Angular já falhavam. Crie cores.txt",
+            "Os testes de e-mail já falhavam. Crie cores.txt",
+            "Os testes do .NET já falhavam. Crie cores.txt",
+            "Os testes Angular já falhavam. Crie cores.txt",
+            "A suíte de testes do backend já falha hoje. Crie cores.txt",
+            "Há testes falhando antes desta tarefa. Crie cores.txt",
+            "Crie cores.txt, mesmo que os testes apontem erros",
         ] {
             assert!(!requires_green_suite(prompt), "{prompt}");
         }
         assert!(requires_green_suite("Os testes já falham e rode os testes"));
         assert!(requires_green_suite("Crie cores.txt e rode os testes"));
+        assert!(requires_green_suite(
+            "Os testes do Angular já falhavam. Crie cores.txt e rode os testes"
+        ));
     }
 
     #[test]

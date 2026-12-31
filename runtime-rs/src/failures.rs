@@ -37,7 +37,8 @@ fn signal(line: &str) -> Option<usize> {
         return None;
     }
     let offset = line.len() - line.trim_start().len();
-    if re!(r"^(?:[✖✘✗✕×](?:\s|$)|--- FAIL:|not ok \d+\b)").is_match(trimmed) {
+    if re!(r"^(?:[✖✘✗✕×](?:\s|$)|X\s+\[ERROR\]|--- FAIL:|not ok \d+\b)").is_match(trimmed)
+    {
         return Some(offset);
     }
     // Um número seguido pelo rótulo do próximo contador não é um total de falhas.
@@ -328,7 +329,7 @@ pub(crate) fn digest(stdout: &str, stderr: &str) -> String {
         let mut lines: Vec<_> = stream.lines().filter(|line| {
             let line = line.trim();
             re!(r"(?i)\b(?:error|warning|erro|aviso)\b").is_match(line)
-                || !re!(r"(?i)^(?:determining projects to restore\.{3}|determinando (?:os )?projetos para restaurar\.{3}|(?:restored .+ \(in |restaurado .+ \(em )\d+(?:[.,]\d+)?\s*\w+\)\.?|(?:all projects are|\d+ of \d+ projects are) up-to-date for restore\.?|(?:todos os projetos|\d+ de \d+ projetos) est[aã]o atualizados(?: para restaura[çc][aã]o)?\.?)$").is_match(line)
+                || !re!(r"(?i)^(?:determining projects to restore\.{3}|determinando (?:os )?projetos (?:para restaurar|a serem restaurados)\.{3}|(?:restored .+ \(in |restaurado .+ \(em )\d+(?:[.,]\d+)?\s*\w+\)\.?|(?:all projects are|\d+ of \d+ projects are) up-to-date for restore\.?|(?:todos os projetos|\d+ de \d+ projetos) est[aã]o atualizados(?: para restaura[çc][aã]o)?\.?)$").is_match(line)
         }).map(|line| {
             let line = re!(r#"(?i)(?:[a-z]:\\[^\s]*?\\temp\\|/(?:tmp|var/tmp)/)[^\s'"]+"#).replace_all(line.trim(), "<temp>");
             let line = re!(r"(\bin \d+(?:[.,]\d+)?s) \((?:\d+ days?, )?\d+:\d{2}:\d{2}\)").replace_all(&line, "${1}");
@@ -375,19 +376,36 @@ pub(crate) fn difference(before: &[String], after: &[String]) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn parse(args: &[String], stdout: &str, stderr: &str) -> (Option<Vec<String>>, bool) {
-    let (mut names, ambiguous) = match args.first().map(String::as_str) {
-        Some("cargo") => (cargo(stdout, stderr), false),
-        Some("pytest") => pytest_report(stdout),
-        Some("python") if args.get(2).is_some_and(|arg| arg == "pytest") => pytest_report(stdout),
-        Some("dotnet") => dotnet(&format!("{stdout}\n{stderr}")),
+#[cfg(test)]
+fn parse(args: &[String], stdout: &str, stderr: &str) -> (Option<Vec<String>>, bool) {
+    let (names, ambiguous, _) = parse_for_comparison(args, stdout, stderr);
+    (names, ambiguous)
+}
+
+pub(crate) fn parse_for_comparison(
+    args: &[String],
+    stdout: &str,
+    stderr: &str,
+) -> (Option<Vec<String>>, bool, bool) {
+    let (mut names, ambiguous, unexplained_total) = match args.first().map(String::as_str) {
         Some("npm" | "npx") => javascript(&format!("{stdout}\n{stderr}")),
-        _ => (None, false),
+        tool => {
+            let (names, ambiguous) = match tool {
+                Some("cargo") => (cargo(stdout, stderr), false),
+                Some("pytest") => pytest_report(stdout),
+                Some("python") if args.get(2).is_some_and(|arg| arg == "pytest") => {
+                    pytest_report(stdout)
+                }
+                Some("dotnet") => dotnet(&format!("{stdout}\n{stderr}")),
+                _ => (None, false),
+            };
+            (names, ambiguous, false)
+        }
     };
     if let Some(names) = &mut names {
         names.sort_unstable();
     }
-    (names, ambiguous)
+    (names, ambiguous, unexplained_total)
 }
 
 fn pytest_report(stdout: &str) -> (Option<Vec<String>>, bool) {
@@ -561,7 +579,14 @@ fn field<'a>(row: &regex::Captures<'a>, name: &str) -> &'a str {
     row.name(name).map_or("", |value| value.as_str().trim())
 }
 
-fn build_errors(text: &str, dotnet: bool) -> (Vec<String>, bool, String) {
+struct BuildReport {
+    names: Vec<String>,
+    ambiguous: bool,
+    remainder: String,
+    unexplained_total: bool,
+}
+
+fn build_errors(text: &str, dotnet: bool) -> BuildReport {
     let msbuild = re!(
         r"(?i)^(?:(?P<file>[^\r\n]+?)(?:\((?P<pos>\d+(?:,\d+){0,3})\))?\s*:\s*)?error\s+(?:(?P<code>[a-z]+\d+)\s*)?:\s*(?P<msg>.+)$"
     );
@@ -569,7 +594,7 @@ fn build_errors(text: &str, dotnet: bool) -> (Vec<String>, bool, String) {
         r"(?i)^(?:Error:\s*)?(?:(?P<file>.+?)(?:\((?P<pos>\d+,\d+)\):|:(?P<loc>\d+:\d+)\s*-|\s*:)\s*)?error\s+(?P<code>(?:TS|NG)\d+)\s*:\s*(?P<msg>.+)$"
     );
     let angular = re!(
-        r"(?i)^[✘✖×]\s+\[ERROR\]\s+(?:(?P<code>(?:TS|NG)\d+)\s*:\s*)?(?P<msg>.+?)(?:\s+\[plugin [^\]]+\])?$"
+        r"(?i)^(?:[✘✖×]|(?-i:X))\s+\[ERROR\]\s+(?:(?P<code>(?:TS|NG)\d+)\s*:\s*)?(?P<msg>.+?)(?:\s+\[plugin [^\]]+\])?$"
     );
     let webpack = re!(
         r"(?i)^(?P<file>.+?\.[\w-]+)(?::(?P<pos>\d+(?::\d+)?(?:-\d+(?::\d+)?)?))?\s+-\s+Error:\s*(?P<msg>.+)$"
@@ -674,15 +699,28 @@ fn build_errors(text: &str, dotnet: bool) -> (Vec<String>, bool, String) {
             names = grouped;
         }
     }
-    if expected.is_some_and(|n| n != names.len()) {
+    let count_mismatch = expected.is_some_and(|n| n != names.len());
+    // Sem diagnósticos, um total do npm pode pertencer a outra ferramenta.
+    let unexplained_total = !dotnet && names.is_empty() && count_mismatch;
+    if count_mismatch && !unexplained_total {
         ambiguous = true;
         names.clear();
     }
-    (names, ambiguous, remainder)
+    BuildReport {
+        names,
+        ambiguous,
+        remainder,
+        unexplained_total,
+    }
 }
 
 fn dotnet(text: &str) -> (Option<Vec<String>>, bool) {
-    let (mut names, mut ambiguous, remainder) = build_errors(text, true);
+    let BuildReport {
+        mut names,
+        mut ambiguous,
+        remainder,
+        ..
+    } = build_errors(text, true);
     // Um erro de compilação não explica uma interrupção em outro projeto de testes.
     if !names.is_empty() {
         ambiguous |= remainder.lines().map(str::trim).any(|line| {
@@ -710,8 +748,13 @@ fn dotnet(text: &str) -> (Option<Vec<String>>, bool) {
     ((!names.is_empty()).then_some(names), ambiguous)
 }
 
-fn javascript(text: &str) -> (Option<Vec<String>>, bool) {
-    let (mut names, mut ambiguous, remainder) = build_errors(text, false);
+fn javascript(text: &str) -> (Option<Vec<String>>, bool, bool) {
+    let BuildReport {
+        mut names,
+        mut ambiguous,
+        remainder,
+        unexplained_total,
+    } = build_errors(text, false);
     let (tests, test_ambiguity) = npm_report(&remainder);
     ambiguous |= test_ambiguity;
     if !names.is_empty() {
@@ -731,8 +774,13 @@ fn javascript(text: &str) -> (Option<Vec<String>>, bool) {
             ambiguous = true;
         }
     }
+    // Preserve os nomes: uma falha nova tem precedência sobre a comparação da saída.
     names.extend(tests.into_iter().flatten());
-    ((!names.is_empty()).then_some(names), ambiguous)
+    (
+        (!names.is_empty()).then_some(names),
+        ambiguous,
+        unexplained_total,
+    )
 }
 
 fn jest(text: &str) -> Option<Vec<String>> {
@@ -1365,6 +1413,44 @@ mod tests {
             assert!(super::parse(&args, before, "✖ 1 problem (1 error, 0 warnings)").1);
             assert!(super::parse(&args, before, "Executed 3 of 5 (1 FAILED)").1);
         }
+    }
+
+    #[test]
+    fn windows_angular_marker_requires_error_tag() {
+        let args = ["npm".into(), "test".into()];
+        let stderr = super::clean(
+            "\x1b[31mX [ERROR]\x1b[0m TS2322: incompatible type [plugin angular-compiler]\r\n\r\n    src/app/app.ts:11:21:\r\n",
+        );
+        assert_eq!(
+            super::parse(&args, "", &stderr),
+            (
+                Some(vec![
+                    "compilação :: src/app/app.ts :: TS2322 :: incompatible type".into()
+                ]),
+                false
+            )
+        );
+        for marker in ["X", "x [ERROR]"] {
+            let invalid = stderr.replacen("X [ERROR]", marker, 1);
+            assert_eq!(super::parse(&args, "", &invalid), (None, false));
+        }
+        assert!(
+            super::excerpt("", "X [ERROR] Unexpected input", 256)
+                .contains("X [ERROR] Unexpected input")
+        );
+        assert!(super::excerpt("", "X Unexpected input", 256).is_empty());
+    }
+
+    #[test]
+    fn ignores_portuguese_sdk_restore_progress() {
+        let error = "Falha de coleta";
+        assert_eq!(
+            digest(
+                "",
+                &format!("Determinando os projetos a serem restaurados...\n{error}")
+            ),
+            digest("", error)
+        );
     }
 
     #[test]

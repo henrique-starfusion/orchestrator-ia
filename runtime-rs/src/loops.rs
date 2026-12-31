@@ -131,10 +131,44 @@ fn drop_clauses(clause: &Regex, text: &str) -> String {
     out
 }
 
-static KNOWN_FAILURE: LazyLock<Regex> = LazyLock::new(|| {
+// Conjunções entre orações são limites, mas locuções de concessão ou causa não.
+static CLAUSE_BOUNDARY: LazyLock<Regex> = LazyLock::new(|| {
     regex(
-        r"(?i)\b(?:su[ií]tes?|testes?|projeto|build|compila[çc][aã]o|suite|tests?|project)\s+(?:j[aá]|already)\s+(?:falh\w*|fails?|failed|n[aã]o\s+(?:compil|pass)\w*|(?:est[aá]|est[aã]o|estavam?)\s+(?:quebrad\w*|falhando)|(?:t[eê]m|tinham?)\s+(?:erros?|falhas?))\b",
+        r"(?i)\b(?P<keep>(?:mesmo|ainda)[ \t]+que|because[ \t]+of)\b|[,;:!?\r\n—–]|\.(?:[ \t]|$)|\b(?:e|mas|por[eé]m|porque|que|and|but|because)\b",
     )
+});
+static FAILURE_SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"(?i)\b(?:su[ií]tes?|testes?|projeto|build|compila[çc][aã]o|suite|tests?|project)\b")
+});
+// Qualificadores nominais: um nome simples ou uma cadeia curta ligada por
+// preposições. Pontos pertencem ao nome somente se forem seguidos de texto.
+static QUALIFIER_WORD: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)^\.?[\w-]+(?:\.[\w-]+)*"));
+static QUALIFIER_LINK: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)^(?:d[oa]s?|de|of|for)$"));
+static QUALIFIER_STOP: LazyLock<Regex> = LazyLock::new(|| {
+    regex(
+        r"(?i)^(?:j[aá]|already|n[aã]o|not|o|a|os|as|the|mostr\w*|apont\w*|indic\w*|revel\w*|relat\w*|diz\w*|detect\w*|reports?|shows?)$",
+    )
+});
+
+static FAILURE_STATE: LazyLock<Regex> = LazyLock::new(|| {
+    regex(
+        r"(?i)^(?:(?P<already>j[aá]|already)[ \t]+)?(?:falh\w*|fails?|failed|failing|n[aã]o[ \t]+(?:compil|pass)\w*|(?:est[aá]|est[aã]o|estavam?)[ \t]+(?:quebrad\w*|falhando)|(?:t[eê]m|tinham?)[ \t]+(?:erros?|falhas?))\b",
+    )
+});
+static FAILURE_HISTORY: LazyLock<Regex> = LazyLock::new(|| {
+    regex(
+        r"(?i)^[ \t]+(?:desde[ \t]+(?:ontem|anteontem|a semana passada|o m[eê]s passado|segunda(?:-feira)?|ter[çc]a(?:-feira)?|quarta(?:-feira)?|quinta(?:-feira)?|sexta(?:-feira)?|s[aá]bado|domingo|\d{1,4}(?:[-/]\d{1,4}){1,2})\b|antes[ \t]+dest[ae][ \t]+(?:tarefa|mudan[çc]a|pedido)\b)",
+    )
+});
+static FAILURE_CONCESSION: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"(?i)\b(?:mesmo[ \t]+que|ainda[ \t]+que|embora)(?:[ \t]+(?:o|a|os|as))?[ \t]+$")
+});
+static CONCESSIVE_STATE: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"(?i)^(?:apont[ea]m?|mostr[ea]m?|tenha[m]?)[ \t]+(?:erros?|falhas?)\b")
+});
+static FAILURE_TODAY: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)^[ \t]+(?:hoje|today)\b"));
+static FAILURE_CAUSE: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"(?i)^[ \t]+(?:por|devido[ \t]+[aà]|com|due[ \t]+to|because[ \t]+of)\b")
 });
 static FIX_KNOWN_FAILURE: LazyLock<Regex> = LazyLock::new(|| {
     regex(
@@ -142,12 +176,98 @@ static FIX_KNOWN_FAILURE: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
+fn qualified_failure_state(
+    clause: &str,
+    mut offset: usize,
+    concessive: bool,
+) -> Option<(usize, bool)> {
+    let mut needs_name = false;
+    for words in 0..=4 {
+        let rest = &clause[offset..];
+        let state = rest.trim_start_matches([' ', '\t']);
+        if state.len() == rest.len() {
+            return None;
+        }
+        offset += rest.len() - state.len();
+        if !needs_name {
+            if let Some(found) = FAILURE_STATE.captures(state) {
+                return Some((
+                    offset + found.get(0).unwrap().end(),
+                    found.name("already").is_some(),
+                ));
+            }
+            if concessive && let Some(found) = CONCESSIVE_STATE.find(state) {
+                return Some((offset + found.end(), false));
+            }
+        }
+        if words == 4 {
+            break;
+        }
+        let word = QUALIFIER_WORD.find(state)?;
+        if QUALIFIER_STOP.is_match(word.as_str()) {
+            return None;
+        }
+        let link = QUALIFIER_LINK.is_match(word.as_str());
+        if (needs_name && link) || (words > 0 && !needs_name && !link) {
+            return None;
+        }
+        needs_name = link;
+        offset += word.end();
+    }
+    None
+}
+
+fn drop_known_failure(clause: &str, out: &mut String) {
+    let mut copied = 0;
+    for subject in FAILURE_SUBJECT.find_iter(clause) {
+        if subject.start() < copied {
+            continue;
+        }
+        let concession = FAILURE_CONCESSION.find(&clause[copied..subject.start()]);
+        let Some((mut end, already)) =
+            qualified_failure_state(clause, subject.end(), concession.is_some())
+        else {
+            continue;
+        };
+        if let Some(history) = FAILURE_HISTORY.find(&clause[end..]) {
+            end += history.end();
+        } else if !already && concession.is_none() {
+            continue;
+        }
+        if let Some(today) = FAILURE_TODAY.find(&clause[end..]) {
+            end += today.end();
+        }
+        if FAILURE_CAUSE.is_match(&clause[end..]) {
+            end = clause.len();
+        }
+        let start = concession.map_or(subject.start(), |found| copied + found.start());
+        out.push_str(&clause[copied..start]);
+        out.push(' ');
+        copied = end;
+    }
+    out.push_str(&clause[copied..]);
+}
+
 pub(crate) fn without_known_failures(text: &str) -> String {
     if FIX_KNOWN_FAILURE.is_match(&drop_clauses(&NEGATED, text)) {
-        text.to_owned()
-    } else {
-        drop_clauses(&KNOWN_FAILURE, text)
+        return text.to_owned();
     }
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for boundary in CLAUSE_BOUNDARY.captures_iter(text) {
+        if boundary.name("keep").is_some() {
+            continue;
+        }
+        let boundary = boundary.get(0).unwrap();
+        if boundary.as_str().eq_ignore_ascii_case("e") && text[boundary.end()..].starts_with('-') {
+            continue;
+        }
+        drop_known_failure(&text[start..boundary.start()], &mut out);
+        out.push_str(boundary.as_str());
+        start = boundary.end();
+    }
+    drop_known_failure(&text[start..], &mut out);
+    out
 }
 
 pub fn get(id: &str) -> Option<&'static Loop> {
@@ -213,6 +333,18 @@ mod known_failure_tests {
             "Os testes já tinham falhas. Crie cores.txt",
             "Os testes já têm falhas. Crie cores.txt",
             "O projeto já não compila. Crie cores.txt",
+            "Os testes do Angular já falhavam. Crie cores.txt",
+            "Os testes de e-mail já falhavam. Crie cores.txt",
+            "Os testes do .NET já falhavam. Crie cores.txt",
+            "A suíte do .NET já falha hoje. Crie cores.txt",
+            "Os testes Angular já falhavam. Crie cores.txt",
+            "A suíte de testes do backend já falha hoje. Crie cores.txt",
+            "A suíte .NET já falha hoje. Crie cores.txt",
+            "A suíte do backend já falha hoje. Crie cores.txt",
+            "A suíte já falha hoje por um erro de compilação. Crie cores.txt",
+            "A compilação está quebrada desde ontem. Crie cores.txt",
+            "Há testes falhando antes desta tarefa. Crie cores.txt",
+            "Renomeie Taxa para Aliquota, mesmo que a compilação aponte erros",
         ] {
             assert_ne!(
                 detect(prompt).map(|script| script.id.as_str()),
@@ -226,6 +358,11 @@ mod known_failure_tests {
     fn known_failure_context_preserves_repair_requests_and_other_symptoms() {
         for prompt in [
             "Corrija a falha da suíte",
+            "Os testes do login falham ao salvar",
+            "Os testes do Angular já falhavam. Corrija-os",
+            "A suíte .NET já falha hoje e o botão não funciona",
+            "Os testes mostram que o login já falha",
+            "A suíte já falha hoje porque o botão não funciona",
             "A suíte falha ao salvar",
             "O botão não funciona",
             "Corrija os testes que já falham",

@@ -1819,6 +1819,60 @@ fn angular_baseline_build_errors_do_not_block_unrelated_changes() {
     compiler_baseline_flow(false);
 }
 
+#[test]
+fn angular_windows_stderr_compares_baseline_diagnostics() {
+    for introduce in [false, true] {
+        let dir = project();
+        let path = dir.path();
+        let report = |line, elapsed, extra| {
+            let mut output = format!(
+                "Application bundle generation failed. [{elapsed} seconds]\n\n\x1b[31mX [ERROR]\x1b[0m TS2322: Type 'string' is not assignable to type 'number'. [plugin angular-compiler]\n\n    src/app/app.ts:{line}:21:\n      {line} │ const count: number = 'a';\n"
+            );
+            if extra {
+                output.push_str("\n\x1b[31mX [ERROR]\x1b[0m TS2304: Cannot find name 'missing'. [plugin angular-compiler]\n\n    src/app/app.ts:22:5:\n      22 │ missing();\n");
+            }
+            output
+        };
+        node_suite(
+            path,
+            &format!(
+                "process.stderr.write(require('node:fs').existsSync('cores.txt') ? {} : {}); process.exitCode = 1;",
+                json!(report(17, "2.781", introduce)),
+                json!(report(11, "1.267", false)),
+            ),
+        );
+        let mut request = task(path, "Os testes do Angular já falhavam. Crie cores.txt");
+        request.constraints.maximum_iterations = 1;
+        let (result, _) = start(
+            path,
+            request,
+            models(),
+            vec![
+                text("Criar cores.txt"),
+                write("cores.txt", "azul"),
+                done(),
+                verdict(true, &[]),
+            ],
+            &mut |_| {},
+        );
+        let summary = result.unwrap();
+        assert!(path.join("cores.txt").is_file());
+        let suite = &summary.tests[0];
+        if introduce {
+            assert_eq!(summary.task.status, TaskState::Incomplete, "{suite:?}");
+            assert_eq!(suite.failure_kind, Some("introduced"), "{suite:?}");
+            assert_eq!(
+                suite.new_failures,
+                ["compilação :: src/app/app.ts :: TS2304 :: Cannot find name 'missing'."]
+            );
+        } else {
+            assert_eq!(summary.task.status, TaskState::Completed, "{suite:?}");
+            assert_eq!(suite.failure_kind, Some("preexisting"), "{suite:?}");
+            assert!(suite.new_failures.is_empty());
+        }
+    }
+}
+
 fn compiler_baseline_flow(dotnet: bool) {
     for introduce in [false, true] {
         let dir = project();

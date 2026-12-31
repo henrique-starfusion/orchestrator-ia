@@ -262,9 +262,12 @@ não são mostrados; o relato fica em `task result`.
 
 1. **Planejar**: um agente que só lê escreve o plano, entregue a quem desenvolve.
    Mencionar que o projeto já não compila ou que os testes já falhavam não
-   seleciona por si só o roteiro de correção nem exige que a suíte passe.
-   Uma instrução de correção ou outro sintoma na mesma frase ainda conta para o
-   roteiro de correção; só a descrição da falha antiga é ignorada.
+   seleciona por si só o roteiro de correção nem exige que a suíte passe. A
+   descrição pode incluir um qualificador curto (`testes Angular`, `testes do
+   .NET`, `suíte de testes do backend`, `testes de e-mail`)
+   e uma causa na mesma oração. O runtime reconhece marcas de estado anterior
+   (`já`, `desde ontem`, `antes desta tarefa`) e concessões como `mesmo que a
+   compilação aponte erros`. Um pedido de correção ou outro sintoma ainda conta.
 2. **Desenvolver**: o executor altera os arquivos.
 3. **Testar**: rodam as suítes da raiz e as das subpastas que a tarefa tocou. As suítes
    de base começam enquanto o planejador trabalha. O runtime compara os nomes dos testes
@@ -276,12 +279,20 @@ não são mostrados; o relato fica em `task result`.
    Um total incompatível com a lista ou uma interrupção dos testes .NET sem
    diagnóstico correspondente torna a comparação inconclusiva. O total do .NET
    também é conferido quando o resumo inclui avisos ou duração. Diagnósticos
-   do webpack no Angular também entram na lista, mesmo sem código. Se a base
+   do webpack no Angular também entram na lista, mesmo sem código. No Windows,
+   o marcador `X [ERROR]` do Angular CLI é reconhecido também em stderr com cores
+   ANSI. Um `X` sem `[ERROR]` não é marcador de diagnóstico. Se a base
    já não compilava, diagnósticos iguais não bloqueiam por si só, mas a compilação
    pode esconder falhas de etapas posteriores. Testes que falham só depois de a
    compilação avançar não são presumidos preexistentes. No .NET, a comparação
    pela saída normalizada ignora o progresso de restauração e variações de tempo,
-   inclusive com vírgula decimal.
+   inclusive com vírgula decimal e com a mensagem do SDK em português
+   `Determinando os projetos a serem restaurados...`.
+   Sob `npm` ou `npx`, um total `Found N errors` sem diagnóstico reconhecido não
+   impede que o runtime identifique e informe testes novos com falha. Se não
+   identificar nenhum, compara a saída normalizada e o código de saída, pois a
+   lista de testes sozinha não explica esse total. Um total incompatível com
+   diagnósticos reconhecidos continua tornando a comparação inconclusiva.
    Uma lista inconsistente do Jest ou Vitest, uma falha do `node:test` sem origem
    identificável ou um nome ambíguo do pytest torna inconclusiva a comparação que
    não encontrou falhas novas. Quando a saída não lista os testes individuais, como
