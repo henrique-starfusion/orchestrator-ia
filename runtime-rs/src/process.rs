@@ -125,7 +125,19 @@ pub fn run_watched(
     stop: &AtomicBool,
     watch: Option<&mut Watch<'_>>,
 ) -> io::Result<Output> {
-    run_with_capture(command, limit, Capture::Tail(keep_last), stop, watch)
+    run_with_capture(command, limit, Capture::Tail(keep_last), stop, watch, false)
+}
+
+/// Consultas Git de leitura também são necessárias depois de encerrar os filhos no Ctrl+C.
+pub(crate) fn run_git_query(command: &mut Command, limit: Duration) -> io::Result<Output> {
+    run_with_capture(
+        command,
+        limit,
+        Capture::Tail(None),
+        &AtomicBool::new(false),
+        None,
+        true,
+    )
 }
 
 pub(crate) fn run_bounded(
@@ -135,7 +147,7 @@ pub(crate) fn run_bounded(
     stop: &AtomicBool,
     watch: &mut Watch<'_>,
 ) -> io::Result<Output> {
-    run_with_capture(command, limit, Capture::Ends(cap), stop, Some(watch))
+    run_with_capture(command, limit, Capture::Ends(cap), stop, Some(watch), false)
 }
 
 #[derive(Clone, Copy)]
@@ -150,6 +162,7 @@ fn run_with_capture(
     capture: Capture,
     stop: &AtomicBool,
     mut watch: Option<&mut Watch<'_>>,
+    read_only: bool,
 ) -> io::Result<Output> {
     let (mut out, out_tail) = output_file(watch.is_some())?;
     let (mut err, err_tail) = output_file(watch.is_some())?;
@@ -161,7 +174,7 @@ fn run_with_capture(
         .stderr(err.try_clone()?);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(command, 0);
-    let (mut child, _running) = Running::spawn(command)?;
+    let (mut child, _running) = Running::spawn(command, read_only)?;
     let started = Instant::now();
     let (code, timed_out) = loop {
         if let Some(status) = child.try_wait()? {
@@ -296,17 +309,25 @@ fn read_range(file: &mut File, start: u64, len: u64) -> io::Result<Vec<u8>> {
 
 /// Filhos em execução, para que um Ctrl+C não deixe nenhum para trás.
 static RUNNING: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 struct Running(u32);
 
 impl Running {
     /// Cria e registra sob a mesma trava: `kill_running` vê o filho ou o impede de nascer.
-    fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
+    fn spawn(command: &mut Command, read_only: bool) -> io::Result<(Child, Option<Self>)> {
         let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        if SHUTTING_DOWN.load(Ordering::Relaxed) {
+            return if read_only {
+                command.spawn().map(|child| (child, None))
+            } else {
+                Err(io::Error::other("processo em encerramento"))
+            };
+        }
         let child = command.spawn()?;
         running.insert(child.id());
         let guard = Self(child.id());
-        Ok((child, guard))
+        Ok((child, Some(guard)))
     }
 }
 
@@ -322,11 +343,10 @@ impl Drop for Running {
 /// Encerra todos os filhos deste processo e impede novos. Só para quando ele vai sair.
 pub fn kill_running() {
     let running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+    SHUTTING_DOWN.store(true, Ordering::Relaxed);
     for pid in running.iter() {
         kill_group(*pid);
     }
-    // A trava não é devolvida: outra thread ainda poderia abrir o próximo comando.
-    std::mem::forget(running);
 }
 
 fn kill_tree(child: &mut Child) {

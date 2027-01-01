@@ -3401,7 +3401,11 @@ fn keeping_scope_reaches_the_validator_and_is_recorded_in_the_report() {
         path,
         answered,
         models(),
-        vec![write("src/a.txt", "feito"), done(), verdict(true, &[])],
+        vec![
+            write("src/a.txt", "feito"),
+            scope_request(&["./INDICE.md"]),
+            verdict(true, &[]),
+        ],
         &mut |_| {},
     );
     let result = result.unwrap();
@@ -3642,6 +3646,57 @@ fn declared_scope_warns_without_blocking_and_survives_resume() {
         .collect();
     assert_eq!(violations.len(), 1);
     assert_eq!(violations[0].data["files"], json!(["valor.txt"]));
+}
+
+#[test]
+fn repeated_shell_edit_warns_again_but_a_neutral_command_does_not() {
+    let dir = project();
+    let path = dir.path();
+    init_git(path);
+    let mut request = task(path, "Grave valor.txt");
+    request.constraints.scope = vec!["valor.txt".into()];
+    let (summary, bodies) = start(
+        path,
+        request,
+        models(),
+        vec![
+            text("plano"),
+            write("valor.txt", "certo"),
+            shell("echo primeira > indice.txt"),
+            shell("echo segunda > indice.txt"),
+            shell("echo neutro"),
+            shell(if cfg!(windows) {
+                "Remove-Item indice.txt"
+            } else {
+                "rm indice.txt"
+            }),
+            done(),
+            verdict(true, &[]),
+        ],
+        &mut |_| {},
+    );
+    assert_eq!(summary.unwrap().task.status, TaskState::Completed);
+    assert!(!path.join("indice.txt").exists());
+    for (index, expected) in [(3, true), (4, true), (5, false), (6, false)] {
+        let output = bodies[index]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|item| item["type"] == "function_call_output")
+            .unwrap()["output"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            output
+                .lines()
+                .next()
+                .unwrap()
+                .contains("fora do escopo declarado: indice.txt"),
+            expected,
+            "{output}"
+        );
+    }
 }
 
 #[test]

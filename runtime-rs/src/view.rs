@@ -120,7 +120,7 @@ fn steps(task: &TaskRecord, events: &[StoredEvent], interrupted: bool) -> (Value
             .map_or(Value::Null, |e| step(e, Value::Null))
     };
 
-    let suite = last(&["test_started", "test_completed"])
+    let suite = last(&["test_started", "test_completed", "test_waiting"])
         .filter(|e| e.kind == "test_started" && e.data["command"].is_string())
         .map_or(Value::Null, |e| {
             let advance = signal
@@ -354,9 +354,33 @@ fn status_inner(repo: &Repository, project: &Path, id: &str, details: bool) -> R
     let progress = &progress[progress.len().saturating_sub(12)..];
     let interrupted = is_interrupted(project, &task);
     let last_transition = events.iter().rfind(|e| e.kind == "state_changed");
-    let active_suite = events
+    let last_suite_event = events
         .iter()
-        .rfind(|e| matches!(e.kind.as_str(), "test_started" | "test_completed"))
+        .rfind(|e| {
+            matches!(
+                e.kind.as_str(),
+                "test_started" | "test_completed" | "test_waiting"
+            )
+        })
+        .filter(|e| {
+            last_transition.is_none_or(|transition| e.sequence > transition.sequence)
+                && !terminal
+                && !waiting
+                && !interrupted
+                && !task.cancel_requested
+        });
+    let suite_wait = last_suite_event.filter(|e| e.kind == "test_waiting");
+    let show_suite_wait = |out: &mut Value| -> Result<()> {
+        if let Some(event) = suite_wait {
+            out["wait_reason"] = event.data["wait_reason"].clone();
+            out["blocked_by"] = event.data["blocked_by"].clone();
+            if let Some(owner) = event.data["blocked_by"].as_str() {
+                out["blocked_by_status"] = json!(repo.get(owner)?.map(|task| task.status));
+            }
+        }
+        Ok(())
+    };
+    let active_suite = last_suite_event
         .filter(|e| {
             e.kind == "test_started"
                 && e.data["command"]
@@ -397,6 +421,7 @@ fn status_inner(repo: &Repository, project: &Path, id: &str, details: bool) -> R
         }),
         (true, _) => "Terminou. Leia o resultado com orchestrator_result.".to_owned(),
         (_, true) => "A decisão é do usuário. Mostre a pergunta e as opções; não responda por ele. Envie a resposta do usuário com orchestrator_message.".to_owned(),
+        _ if suite_wait.is_some() => suite_wait.map(summary).unwrap_or_default(),
         _ => match signal_age {
             Some(age) if age > 120 => format!(
                 "Sem sinal de vida há {age} s; o normal são 30 s. O processo pode ter caído."
@@ -424,6 +449,7 @@ fn status_inner(repo: &Repository, project: &Path, id: &str, details: bool) -> R
         add_question(&mut out, &task);
         out["warnings"] = json!(warnings);
         add_scope(&mut out, &task);
+        show_suite_wait(&mut out)?;
         return Ok(out);
     }
     let chain = repo.list_chain(id)?;
@@ -464,6 +490,7 @@ fn status_inner(repo: &Repository, project: &Path, id: &str, details: bool) -> R
     add_question(&mut out, &task);
     out["warnings"] = json!(warnings);
     add_scope(&mut out, &task);
+    show_suite_wait(&mut out)?;
     Ok(out)
 }
 
@@ -557,6 +584,21 @@ pub fn result(repo: &Repository, id: &str) -> Result<Value> {
                 out[key] = value.clone();
             }
         }
+    }
+    if task.status == TaskState::Cancelled && out.get("changed_files").is_none() {
+        out["changed_files"] = repo
+            .list_artifacts(id)?
+            .into_iter()
+            .rev()
+            .filter(|artifact| artifact.kind == RESULT_ARTIFACT)
+            .find_map(|artifact| {
+                artifact
+                    .meta
+                    .get("changed_files")
+                    .filter(|files| files.is_array())
+                    .cloned()
+            })
+            .unwrap_or_else(|| json!([]));
     }
     if let Some(digest) = task
         .analysis

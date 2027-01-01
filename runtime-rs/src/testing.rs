@@ -64,6 +64,8 @@ pub struct TestRun {
     pub output_digest: Option<String>,
     #[serde(default)]
     pub note: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) neighbor_writes: Vec<String>,
 }
 
 impl TestRun {
@@ -74,7 +76,7 @@ impl TestRun {
                 && self.failure_kind != Some("preexisting"))
     }
 
-    fn append_note(&mut self, note: &str) {
+    pub(crate) fn append_note(&mut self, note: &str) {
         if !self.note.is_empty() {
             self.note.push(' ');
         }
@@ -99,6 +101,7 @@ impl TestRun {
             new_failures: Vec::new(),
             output_digest: None,
             note: String::new(),
+            neighbor_writes: Vec::new(),
         }
     }
 
@@ -334,12 +337,11 @@ fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
-#[derive(Clone, Copy)]
 pub enum Progress<'a> {
     Started(&'a Suite),
     /// No máximo uma vez por segundo e por saída. O erro devolvido aqui é ignorado.
     Advanced(&'a Advance),
-    Finished(&'a TestRun),
+    Finished(&'a mut TestRun),
 }
 
 /// Quanto uma suíte em execução já andou. Só para mostrar: o resultado vem da saída completa.
@@ -510,16 +512,13 @@ pub fn run(
         } else {
             classify(&mut run, baseline);
         }
-        observe(Progress::Finished(&run))?;
+        observe(Progress::Finished(&mut run))?;
         runs.push(run);
     }
     Ok(runs)
 }
 
 fn classify(run: &mut TestRun, baseline: &[TestRun]) {
-    if run.status != "failed" || run.failure_kind != Some("introduced") {
-        return;
-    }
     let Some(old) = baseline.iter().find(|old| {
         let old_command = old
             .command
@@ -533,7 +532,13 @@ fn classify(run: &mut TestRun, baseline: &[TestRun]) {
     }) else {
         return;
     };
-    if old.status == "passed" {
+    if !old.neighbor_writes.is_empty() {
+        run.append_note(&format!(
+            "A suíte de base rodou durante a escrita da(s) tarefa(s) vizinha(s): {}.",
+            old.neighbor_writes.join(", "),
+        ));
+    }
+    if run.status != "failed" || run.failure_kind != Some("introduced") || old.status == "passed" {
         return;
     }
     if old.status == "failed" {
@@ -575,7 +580,7 @@ fn classify(run: &mut TestRun, baseline: &[TestRun]) {
             && run.output_digest == old.output_digest
         {
             run.failure_kind = Some("preexisting");
-            run.note = "Não foi possível identificar os testes individuais. A saída normalizada coincide com a execução de base.".into();
+            run.append_note("Não foi possível identificar os testes individuais. A saída normalizada coincide com a execução de base.");
             return;
         }
     }
@@ -611,6 +616,7 @@ fn identical_pytest_collection_errors_are_preexisting() {
         new_failures: Vec::new(),
         output_digest: Some(failures::digest(stdout, "")),
         note: String::new(),
+        neighbor_writes: Vec::new(),
     };
     let baseline = run.clone();
     classify(&mut run, &[baseline]);
@@ -665,6 +671,7 @@ fn npm_non_test_errors_are_compared_by_output_and_exit_code() {
             new_failures: Vec::new(),
             output_digest: Some(failures::digest(stdout, stderr)),
             note: String::new(),
+            neighbor_writes: Vec::new(),
         }
     };
     let lint_output = "✔ sample (12.4ms)\nℹ pass 1\nℹ fail 0\nℹ duration_ms 45.12\n\n✖ 1 problem (1 error, 0 warnings)\n";
@@ -759,6 +766,7 @@ fn dotnet_tests_revealed_after_a_build_failure_are_new() {
             new_failures: Vec::new(),
             output_digest: Some(failures::digest(output, "")),
             note: String::new(),
+            neighbor_writes: Vec::new(),
         }
     };
     let mut revealed = make_run(test);
@@ -812,6 +820,7 @@ fn compilation_comparison_rejects_unexplained_failures_and_inconsistent_totals()
             new_failures: Vec::new(),
             output_digest: Some(failures::digest(stdout, stderr)),
             note: String::new(),
+            neighbor_writes: Vec::new(),
         }
     };
     let net_build = "A.cs(3,1): error CS1002: ; expected [A.csproj]\n1 Error(s)\n";
@@ -1003,6 +1012,7 @@ fn run_suite(
         new_failures: Vec::new(),
         output_digest: None,
         note: String::new(),
+        neighbor_writes: Vec::new(),
     };
     match result {
         Err(error) => {

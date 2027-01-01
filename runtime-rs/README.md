@@ -144,8 +144,9 @@ processo encerrar durante a espera. A resposta não renova o prazo.
 `Ampliar o escopo` acrescenta os caminhos solicitados, ignorando maiúsculas e
 espaços nas pontas da resposta. `Manter o escopo` ou qualquer outra resposta
 mantém o escopo. A resposta chega ao executor e ao validador; a parte recusada
-não é exigida na validação e é indicada no relatório final. Se o executor insistir nos mesmos
-caminhos recusados, a tarefa termina `INCOMPLETE`. São permitidas até duas
+não é exigida na validação e é indicada no relatório final. Se o executor voltar a
+pedir apenas caminhos recusados, a tarefa segue para testes e validação quando já
+há alterações; sem alterações, termina `INCOMPLETE`. São permitidas até duas
 perguntas de escopo por tarefa, separadas das demais perguntas. A tarefa continua
 cancelável durante a espera. Veja o [exemplo na referência da CLI](../docs/cli-reference.md#decidir-sobre-o-escopo).
 
@@ -415,12 +416,14 @@ na mesma volta e na mesma etapa. Enquanto a tarefa está parada, ela mantém o l
 `run` e `resume` em primeiro plano saem com 0 ao concluir, 3 se a tarefa espera
 resposta, 4 se ela parou por falta do ai-host, 130 em Ctrl+C e 1 nos demais casos.
 Em primeiro plano, Ctrl+C cancela a própria tarefa, mesmo se ainda estiver na fila.
+Após o cancelamento, `task result <id>` lista em `changed_files` as alterações
+identificadas, inclusive quando o executor caiu ou recebeu Ctrl+C antes de responder.
 Com `--background`, o código indica se a tarefa foi admitida ou enfileirada, não
 se ela terminou com sucesso.
 
 Por padrão, cada projeto executa uma tarefa por vez, em ordem de chegada. Com
 `max_parallel_tasks` maior que `1`, uma tarefa só passa à frente se seu escopo
- declarado não cruzar com o de nenhuma tarefa anterior na fila. Uma tarefa sem
+declarado não cruzar com o de nenhuma tarefa anterior na fila. Uma tarefa sem
 escopo declarado roda sozinha, mesmo que tenha escopo inferido. Use `run --no-queue`
 ou `queue: false` no MCP para recusar quando a admissão não for possível no registro.
 Se um `run --no-queue` perder a vez entre o registro e a admissão, ele vai para a
@@ -446,8 +449,24 @@ o cancelamento continua valendo.
 O resultado e o diff do validador não incluem mudanças fora do escopo da tarefa
 atribuídas a uma vizinha, mesmo se ela já terminou. O resultado avisa quais
 arquivos foram excluídos, pois um comando da própria tarefa também pode tê-los
-alterado. As suítes ainda usam a árvore compartilhada e podem observar trabalho
-em andamento de outra tarefa.
+alterado. As suítes de base e de cada volta usam uma trava exclusiva por projeto,
+mas continuam lendo a árvore compartilhada. Se aparecer uma falha nova durante
+uma escrita de outra tarefa, o runtime pode repetir a suíte uma vez. Ele solta a
+trava antes de esperar pela vizinha. Uma falha que persiste continua bloqueante.
+A comparação indica quando a base foi coletada durante a escrita de uma vizinha.
+
+Com `max_parallel_tasks` igual a `2` em `.orchestrator/config/policies.json`,
+execute em um projeto com `src/` e `docs/`:
+
+```powershell
+orchestrator run --background --scope src --prompt "Revise as mensagens de erro em src"
+orchestrator run --background --scope docs --prompt "Atualize o guia de contribuição em docs"
+$taskId = Read-Host 'ID de uma das tarefas exibidas acima'
+orchestrator task status $taskId --text
+```
+
+O status mostra o motivo da espera e o ID da tarefa vizinha. Esperar pela trava
+não consome o prazo da suíte, mas conta no prazo total da tarefa.
 `task list`, `task status` e `task watch` só leem.
 
 Ao avançar a fila, o runtime adota também tarefas em `RECEIVED` há pelo menos

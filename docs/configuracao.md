@@ -102,7 +102,7 @@ Ponto único de decisão: `execution/timeouts.resolve_agent_timeout_policy`.
 | `allow_parallel_read_only_analysis` | bool | true | **Declarada e carregada, nunca consultada.** Nenhum módulo lê | só `config.py:256` |
 | `allow_parallel_workspace_writes` | bool | false | Liga o fan-out: subtarefas em worktrees separados e fusão por patch, só na primeira passada de execução | `config.py:259`; `_fanout_enabled` em `tasks/service.py:2484` |
 | `max_parallel_subtasks` | int | 4 | Teto de subtarefas simultâneas do fan-out | `config.py:262`; `tasks/service.py:2484` em diante |
-| `max_parallel_tasks` | int | 3 (Python), 1 (Rust) | Teto de tarefas em execução por projeto. No Rust, só escopos declarados disjuntos permitem execução simultânea; `1` mantém a fila serial. | Python: `config.py`, `tasks/service.py`; Rust: `runtime-rs/src/policies.rs`, `runtime-rs/src/repository.rs` |
+| `max_parallel_tasks` | int | 3 (Python), 1 (Rust) | Teto de tarefas em execução por projeto. No Python, escopo desconhecido serializa a execução. No Rust, só escopos declarados disjuntos permitem execução simultânea; `1` mantém a fila serial. | Python: `config.py`, `tasks/service.py`; Rust: `runtime-rs/src/policies.rs`, `runtime-rs/src/repository.rs` |
 | `engine_server_global_max_parallel_tasks` | int | 4 | Teto de jobs simultâneos somando todos os workspaces hospedados pelo mesmo daemon; nunca substitui o teto por projeto | `server/host.py:EngineHost` |
 | `engine_server_idle_timeout_seconds` | int | 1800 | Encerra o daemon apenas sem job pendente/em execução; valor negativo desliga o auto-shutdown | `server/host.py:idle_shutdown_due`; `server/runner.py` |
 

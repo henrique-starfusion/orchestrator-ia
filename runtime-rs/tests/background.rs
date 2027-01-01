@@ -411,10 +411,14 @@ fn kill_worker(project: &Path, id: &str) {
     assert!(output.status.success(), "{pid}: {output:?}");
 }
 
-fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+fn wait_for(what: &str, ready: impl FnMut() -> bool) {
+    wait_for_with_timeout(what, Duration::from_secs(30), ready);
+}
+
+fn wait_for_with_timeout(what: &str, timeout: Duration, mut ready: impl FnMut() -> bool) {
     let started = Instant::now();
     while !ready() {
-        assert!(started.elapsed() < Duration::from_secs(30), "{what}");
+        assert!(started.elapsed() < timeout, "{what}");
         sleep(Duration::from_millis(20));
     }
 }
@@ -1305,6 +1309,350 @@ fn start_scoped_background(path: &Path, host: &Server, scope: &str, prompt: &str
     task["task_id"].as_str().unwrap().to_owned()
 }
 
+fn held_suite_project(path: &Path) {
+    scoped_parallel_project(path);
+    fs::write(
+        path.join("package.json"),
+        r#"{"scripts":{"test":"node suite.cjs"}}"#,
+    )
+    .unwrap();
+    fs::write(path.join("suite.cjs"), r#"
+const fs = require('node:fs');
+const root = '.orchestrator/data/';
+const log = root + 'suite-order';
+const n = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(s => s.startsWith('start ')).length + 1 : 1;
+fs.appendFileSync(log, `start ${n}\n`);
+const deadline = Date.now() + 45000;
+const timer = setInterval(() => {
+    if (n !== 1 || fs.existsSync(root + 'suite-release')) {
+        fs.appendFileSync(log, `end ${n}\n`);
+        clearInterval(timer);
+    } else if (Date.now() >= deadline) {
+        process.exit(1);
+    }
+}, 25);
+"#).unwrap();
+}
+
+#[test]
+fn parallel_tasks_serialize_baseline_and_iteration_suites() {
+    let dir = project();
+    let path = dir.path();
+    held_suite_project(path);
+    let first_host = Server::start(replies());
+    let first = start_scoped_background(path, &first_host, "valor.txt", "Grave valor.txt");
+    let log = path.join(".orchestrator/data/suite-order");
+    wait_for("primeira suíte começou", || {
+        fs::read_to_string(&log).is_ok_and(|text| text == "start 1\n")
+    });
+    let mut script = replies();
+    script[1] = calls(&[(
+        "write_file",
+        json!({"path": "second.txt", "content": "certo"}),
+    )]);
+    let second_host = Server::start(script);
+    let second = start_scoped_background(path, &second_host, "second.txt", "Grave second.txt");
+    wait_for("segunda tarefa aguarda a primeira", || {
+        let status = query(path, "status", &second);
+        status["wait_reason"] == "test_suites" && status["blocked_by"] == first
+    });
+    assert_eq!(fs::read_to_string(&log).unwrap(), "start 1\n");
+    let text = Command::new(env!("CARGO_BIN_EXE_orchestrator-runtime-rs"))
+        .current_dir(path)
+        .args(["task", "status", &second, "--text"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains("test_suites") && text.contains(&first),
+        "{text}"
+    );
+    let mut client = Client::open(command(path, &second_host.url));
+    let status = client.ok("orchestrator_status", json!({"task_id": second}));
+    assert_eq!(status["blocked_by"], first);
+    assert_eq!(status["wait_reason"], "test_suites");
+    fs::write(path.join(".orchestrator/data/suite-release"), "").unwrap();
+    assert_eq!(wait_for_the_end(path, &first)["status"], "COMPLETED");
+    assert_eq!(wait_for_the_end(path, &second)["status"], "COMPLETED");
+    let watch = Command::new(env!("CARGO_BIN_EXE_orchestrator-runtime-rs"))
+        .current_dir(path)
+        .args(["task", "watch", &second, "--all"])
+        .output()
+        .unwrap();
+    let watch = String::from_utf8(watch.stdout).unwrap();
+    assert!(
+        watch
+            .lines()
+            .any(|line| line.contains("test_suites") && line.contains(&first)),
+        "{watch}"
+    );
+    assert_eq!(
+        fs::read_to_string(log).unwrap(),
+        "start 1\nend 1\nstart 2\nend 2\nstart 3\nend 3\nstart 4\nend 4\n"
+    );
+    for requests in [first_host.finish(), second_host.finish()] {
+        assert!(
+            requests.last().unwrap()["input"]
+                .to_string()
+                .contains("npm test")
+        );
+    }
+}
+
+#[test]
+fn suite_waiter_cancels_before_the_owner_finishes() {
+    exercise_suite_lock_interruption(false);
+}
+
+#[test]
+fn suite_waiter_proceeds_after_the_owner_worker_dies() {
+    exercise_suite_lock_interruption(true);
+}
+
+fn exercise_suite_lock_interruption(kill_owner: bool) {
+    let dir = project();
+    let path = dir.path();
+    held_suite_project(path);
+    let first_host = Server::start(replies());
+    let first = start_scoped_background(path, &first_host, "valor.txt", "Grave valor.txt");
+    let log = path.join(".orchestrator/data/suite-order");
+    wait_for("dona entrou na suíte", || log.is_file());
+    let mut script = replies();
+    script[1] = calls(&[(
+        "write_file",
+        json!({"path": "second.txt", "content": "certo"}),
+    )]);
+    let second_host = Server::start(script);
+    let second = start_scoped_background(path, &second_host, "second.txt", "Grave second.txt");
+    wait_for("vizinha aguarda a trava", || {
+        let status = query(path, "status", &second);
+        status["wait_reason"] == "test_suites" && status["blocked_by"] == first
+    });
+    let release = path.join(".orchestrator/data/suite-release");
+    if kill_owner {
+        kill_worker(path, &first);
+        // O filho da dona pode sobreviver ao worker. Ele não pode manter a trava.
+        wait_for("vizinha ganhou a trava sem liberar a suíte órfã", || {
+            fs::read_to_string(&log).is_ok_and(|text| text.contains("start 2\n"))
+        });
+        fs::write(release, "").unwrap();
+        assert_eq!(wait_for_the_end(path, &second)["status"], "COMPLETED");
+        let requests = second_host.finish();
+        assert!(
+            requests.last().unwrap()["input"]
+                .to_string()
+                .contains("npm test")
+        );
+    } else {
+        let mut client = Client::open(command(path, &second_host.url));
+        client.ok("orchestrator_cancel", json!({"task_id": second}));
+        assert_eq!(wait_for_the_end(path, &second)["status"], "CANCELLED");
+        assert_eq!(fs::read_to_string(&log).unwrap(), "start 1\n");
+        fs::write(release, "").unwrap();
+        assert_eq!(wait_for_the_end(path, &first)["status"], "COMPLETED");
+        let requests = first_host.finish();
+        assert!(
+            requests.last().unwrap()["input"]
+                .to_string()
+                .contains("npm test")
+        );
+    }
+}
+
+#[test]
+fn neighbor_retry_releases_the_lock_for_the_other_tasks_iteration() {
+    use orchestrator_runtime::{repository::Repository, workspace::database_path};
+
+    let dir = project();
+    let path = dir.path();
+    scoped_parallel_project(path);
+    fs::write(
+        path.join(".orchestrator/config/policies.json"),
+        r#"{"max_parallel_tasks":2,"maximum_iterations":1}"#,
+    )
+    .unwrap();
+    fs::write(
+        path.join("package.json"),
+        r#"{"scripts":{"test":"node suite.cjs"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        path.join("suite.cjs"),
+        "const fs = require('node:fs'); process.exitCode = Number(fs.existsSync('valor.txt') && fs.existsSync('second.txt'));",
+    )
+    .unwrap();
+
+    let first_host = Server::holding(replies(), 2);
+    let first = start_scoped_background(path, &first_host, "valor.txt", "Grave valor.txt");
+    wait_for("primeiro executor aguardando resposta", || {
+        first_host.is_holding()
+    });
+    let mut script = replies();
+    script[1] = calls(&[(
+        "write_file",
+        json!({"path": "second.txt", "content": "certo"}),
+    )]);
+    let second_host = Server::holding(script, 2);
+    let second = start_scoped_background(path, &second_host, "second.txt", "Grave second.txt");
+    wait_for("segundo executor aguardando resposta", || {
+        second_host.is_holding()
+    });
+
+    first_host.release();
+    wait_for("primeira tarefa aguarda a escrita da segunda", || {
+        let status = query(path, "status", &first);
+        status["wait_reason"] == "neighbor_writing" && status["blocked_by"] == second
+    });
+    second_host.release();
+    for id in [&first, &second] {
+        assert_eq!(wait_for_the_end(path, id)["status"], "INCOMPLETE");
+    }
+    let repo = Repository::open(&database_path(path)).unwrap();
+    let first_events = repo.list_events(&first).unwrap();
+    let second_events = repo.list_events(&second).unwrap();
+    let first_retry = first_events
+        .iter()
+        .filter(|event| event.kind == "test_started" && event.data["phase"] == "")
+        .nth(1)
+        .expect("primeira tarefa repetiu a suíte");
+    let second_suite = second_events
+        .iter()
+        .find(|event| event.kind == "test_started" && event.data["phase"] == "")
+        .expect("segunda tarefa entrou nos testes da volta");
+    assert!(second_suite.sequence < first_retry.sequence);
+    let first_requests = first_host.finish();
+    let second_requests = second_host.finish();
+    let input = first_requests.last().unwrap()["input"].to_string();
+    assert!(
+        input.contains("Suíte repetida") && input.contains(&second),
+        "{input}"
+    );
+    assert!(
+        second_requests.last().unwrap()["input"]
+            .to_string()
+            .contains("npm test")
+    );
+}
+
+#[test]
+fn interference_retry_waits_for_neighbor_and_sends_both_notes_to_validator() {
+    exercise_interference_retry(false, false);
+}
+
+#[test]
+fn interference_retry_keeps_real_failure_blocking() {
+    exercise_interference_retry(true, false);
+}
+
+#[test]
+fn interference_retry_preserves_preexisting_failure_classification() {
+    exercise_interference_retry(false, true);
+}
+
+fn exercise_interference_retry(real_failure: bool, preexisting_failure: bool) {
+    let dir = project();
+    let path = dir.path();
+    scoped_parallel_project(path);
+    fs::create_dir(path.join("vizinha")).unwrap();
+    let neighbor_file = "vizinha/alteracao.txt";
+    let neighbor = held_neighbor(neighbor_file);
+    let other = start_scoped_background(
+        path,
+        &neighbor,
+        "vizinha",
+        "Grave o arquivo da tarefa vizinha",
+    );
+    wait_for("vizinha está escrevendo", || {
+        neighbor.is_holding() && path.join(neighbor_file).is_file()
+    });
+    fs::write(
+        path.join("package.json"),
+        r#"{"scripts":{"test":"node suite.cjs"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        path.join("suite.cjs"),
+        r#"
+const fs = require('node:fs');
+const failures = [];
+if (fs.existsSync('.orchestrator/data/preexisting-failure')) failures.push('falha de base');
+if (fs.existsSync('valor.txt') && (fs.existsSync('vizinha/alteracao.txt') || fs.existsSync('.orchestrator/data/real-failure'))) failures.push('falha nova');
+console.log('TAP version 13');
+failures.forEach((name, i) => {
+    console.log('not ok ' + (i + 1) + ' - ' + name);
+    console.log('  ---');
+    console.log("  location: 'suite.cjs:" + (i + 1) + ":1'");
+    console.log('  ...');
+});
+console.log('1..' + failures.length);
+console.log('# fail ' + failures.length);
+fs.appendFileSync('.orchestrator/data/interference-runs', failures.length ? 'failed\n' : 'passed\n');
+process.exitCode = Number(failures.length > 0);
+"#,
+    )
+    .unwrap();
+    if preexisting_failure {
+        fs::write(path.join(".orchestrator/data/preexisting-failure"), "").unwrap();
+    }
+    if real_failure {
+        fs::write(path.join(".orchestrator/data/real-failure"), "").unwrap();
+        fs::write(
+            path.join(".orchestrator/config/policies.json"),
+            r#"{"max_parallel_tasks":2,"maximum_iterations":1}"#,
+        )
+        .unwrap();
+    }
+    let host = Server::start(replies());
+    let id = start_scoped_background(path, &host, "valor.txt", "Grave valor.txt");
+    wait_for_with_timeout(
+        "suíte aguarda a vizinha antes de repetir",
+        Duration::from_secs(120),
+        || {
+            let status = query(path, "status", &id);
+            status["wait_reason"] == "neighbor_writing" && status["blocked_by"] == other
+        },
+    );
+    fs::remove_file(path.join(neighbor_file)).unwrap();
+    if real_failure || preexisting_failure {
+        let mut client = Client::open(command(path, &host.url));
+        client.ok("orchestrator_cancel", json!({"task_id": other}));
+        assert_eq!(wait_for_the_end(path, &other)["status"], "CANCELLED");
+    }
+    neighbor.release();
+    if real_failure {
+        assert_eq!(wait_for_the_end(path, &id)["status"], "INCOMPLETE");
+        let result = query(path, "result", &id);
+        assert_eq!(result["validation"]["status"], "rejected", "{result}");
+    } else {
+        assert_delivered(path, &id);
+    }
+    let requests = host.finish();
+    assert_eq!(requests.len(), 4, "não deve chamar o corretor");
+    let input = requests.last().unwrap()["input"].to_string();
+    for expected in ["A suíte de base rodou", "Suíte repetida", other.as_str()] {
+        assert!(input.contains(expected), "{expected}: {input}");
+    }
+    if preexisting_failure {
+        assert!(input.contains("preexisting"), "{input}");
+    }
+    let log = fs::read_to_string(path.join(".orchestrator/data/interference-runs")).unwrap();
+    assert_eq!(
+        log.lines().filter(|line| *line == "failed").count(),
+        if preexisting_failure {
+            3
+        } else if real_failure {
+            2
+        } else {
+            1
+        },
+        "{log}"
+    );
+    if !real_failure && !preexisting_failure {
+        assert_eq!(wait_for_the_end(path, &other)["status"], "COMPLETED");
+        neighbor.finish();
+    }
+}
+
 fn held_neighbor(file: &str) -> Server {
     let mut script = replies();
     script[1] = calls(&[("write_file", json!({"path": file, "content": "vizinha"}))]);
@@ -1969,6 +2317,74 @@ fn scope_expansion_waits_for_a_running_neighbor_without_losing_the_answer() {
 }
 
 #[test]
+fn expanded_neighbor_scope_is_forwarded_to_the_running_executor() {
+    let dir = project();
+    let path = dir.path();
+    scoped_parallel_project(path);
+    let question = json!({
+        "status": "scope_needed", "summary": "Preciso editar o índice",
+        "scope_paths": ["INDICE.md"],
+    });
+    let neighbor = Server::holding(
+        vec![
+            text("plano"),
+            text(&question.to_string()),
+            text("resposta retida"),
+        ],
+        2,
+    );
+    let other = start_scoped_background(path, &neighbor, "src", "Atualize o índice");
+    wait_for("vizinha aguarda decisão de escopo", || {
+        query(path, "status", &other)["status"] == "WAITING_FOR_USER"
+    });
+
+    let mut script = replies();
+    script.insert(
+        2,
+        calls(&[("run_command", json!({"command": "echo conferencia"}))]),
+    );
+    let executor = Server::holding(script, 2);
+    let id = start_scoped_background(path, &executor, "valor.txt", "Grave valor.txt");
+    wait_for("executor recebeu o escopo inicial", || {
+        executor.is_holding()
+    });
+    let mut client = Client::open(command(path, &neighbor.url));
+    client.ok(
+        "orchestrator_message",
+        json!({"task_id": other, "message": "Ampliar o escopo"}),
+    );
+    wait_for("vizinha retomou com escopo ampliado", || {
+        let status = query(path, "status", &other);
+        neighbor.is_holding()
+            && status["scope"].as_array().is_some_and(|scope| {
+                scope.len() == 2
+                    && scope.contains(&json!("src"))
+                    && scope.contains(&json!("INDICE.md"))
+            })
+    });
+    executor.release();
+    assert_delivered(path, &id);
+    let requests = executor.finish();
+    assert!(
+        requests[1]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains(&other)
+    );
+    let input = requests[3]["input"].to_string();
+    assert!(
+        input.contains("Tarefas vizinhas no mesmo projeto")
+            && input.contains(&other)
+            && input.contains("INDICE.md"),
+        "{input}"
+    );
+    client.ok("orchestrator_cancel", json!({"task_id": other}));
+    neighbor.release();
+    assert_eq!(wait_for_the_end(path, &other)["status"], "CANCELLED");
+    neighbor.finish();
+}
+
+#[test]
 fn stage_chain_is_visible_in_mcp_and_both_cli_formats() {
     let dir = project();
     let path = dir.path();
@@ -2047,6 +2463,72 @@ fn a_task_can_be_cancelled_over_mcp() {
     assert_eq!(chain[0]["status"], "DONE");
     assert!(chain[1..].iter().all(|row| row["status"] == "CANCELLED"));
     host.release();
+}
+
+#[test]
+fn cancelled_scope_question_result_keeps_files_already_written() {
+    let dir = project();
+    let path = dir.path();
+    let question = json!({
+        "status": "scope_needed",
+        "summary": "O índice precisa ficar na raiz",
+        "scope_paths": ["INDICE.md"],
+    });
+    let host = Server::start(vec![
+        text("plano"),
+        calls(&[(
+            "write_file",
+            json!({"path": "valor.txt", "content": "certo"}),
+        )]),
+        text(&question.to_string()),
+    ]);
+    let id = start_scoped_background(
+        path,
+        &host,
+        "valor.txt",
+        "Grave valor.txt e prepare o índice",
+    );
+    wait_for("executor aguarda decisão de escopo", || {
+        query(path, "status", &id)["status"] == "WAITING_FOR_USER"
+    });
+    let mut client = Client::open(command(path, &host.url));
+    assert_eq!(
+        client.ok("orchestrator_cancel", json!({"task_id": id}))["status"],
+        "CANCELLED"
+    );
+    let result = query(path, "result", &id);
+    assert_eq!(result["status"], "CANCELLED", "{result}");
+    assert_eq!(result["changed_files"], json!(["valor.txt"]), "{result}");
+    let requests = host.finish();
+    let input = requests[2]["input"].to_string();
+    assert!(
+        input.contains("function_call_output") && input.contains("valor.txt"),
+        "{input}"
+    );
+}
+
+#[test]
+fn cancelled_executor_result_keeps_files_already_written() {
+    let dir = project();
+    let path = dir.path();
+    let host = Server::holding(replies().into_iter().take(3).collect(), 2);
+    let id = start_scoped_background(path, &host, "valor.txt", "Grave valor.txt");
+    wait_for("executor escreveu e aguarda o modelo", || {
+        host.is_holding() && path.join("valor.txt").is_file()
+    });
+    let mut client = Client::open(command(path, &host.url));
+    client.ok("orchestrator_cancel", json!({"task_id": id}));
+    host.release();
+    wait_for("resultado cancelado com arquivos", || {
+        let result = query(path, "result", &id);
+        result["status"] == "CANCELLED" && result["changed_files"] == json!(["valor.txt"])
+    });
+    let requests = host.finish();
+    assert!(
+        requests[2]["input"]
+            .to_string()
+            .contains("function_call_output")
+    );
 }
 
 #[test]
@@ -3556,6 +4038,36 @@ fn an_interrupted_task_can_be_cancelled() {
 }
 
 #[test]
+fn cancelling_a_crashed_executor_reports_files_written_before_the_crash() {
+    let dir = project();
+    let path = dir.path();
+    git(path, &["init", "-q"]);
+    let host = Server::holding(replies().into_iter().take(3).collect(), 2);
+    let id = start_scoped_background(path, &host, "valor.txt", "Grave valor.txt");
+    wait_for("executor escreveu antes da queda", || {
+        host.is_holding() && path.join("valor.txt").is_file()
+    });
+    kill_worker(path, &id);
+    wait_for("executor interrompido", || {
+        query(path, "status", &id)["interrupted"] == true
+    });
+    let mut client = Client::open(command(path, &host.url));
+    assert_eq!(
+        client.ok("orchestrator_cancel", json!({"task_id": id}))["status"],
+        "CANCELLED"
+    );
+    let result = query(path, "result", &id);
+    assert_eq!(result["changed_files"], json!(["valor.txt"]), "{result}");
+    host.release();
+    let requests = host.finish();
+    let input = requests[2]["input"].to_string();
+    assert!(
+        input.contains("function_call_output") && input.contains("valor.txt"),
+        "{input}"
+    );
+}
+
+#[test]
 fn mcp_cancel_hands_off_unmanaged_queue_before_replying() {
     use orchestrator_runtime::{repository::Repository, workspace::database_path};
 
@@ -3879,6 +4391,52 @@ fn a_killed_foreground_waiter_is_delivered_in_the_background() {
         host.finish()[4]["input"]
             .to_string()
             .contains("Grave o valor em espera")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_reports_files_written_by_the_foreground_executor() {
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+
+    let dir = project();
+    let path = dir.path();
+    git(path, &["init", "-q"]);
+    let host = Server::holding(replies().into_iter().take(3).collect(), 2);
+    let mut child = command(path, &host.url)
+        .args(["run", "--prompt", "Grave valor.txt em primeiro plano"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn_guarded()
+        .unwrap();
+    wait_for("executor escreveu antes do Ctrl+C", || {
+        host.is_holding() && path.join("valor.txt").is_file()
+    });
+    let tasks = command(path, &host.url)
+        .args(["task", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(tasks.status.success(), "{tasks:?}");
+    let tasks = json_of(&tasks);
+    let id = tasks[0]["id"].as_str().unwrap();
+    kill(Pid::from_raw(child.id() as i32), Signal::SIGINT).unwrap();
+    let child_ref = std::cell::RefCell::new(&mut child);
+    wait_for("saída do run após SIGINT", || {
+        child_ref.borrow_mut().try_wait().unwrap().is_some()
+    });
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    let result = query(path, "result", id);
+    assert_eq!(result["status"], "CANCELLED", "{result}");
+    assert_eq!(result["changed_files"], json!(["valor.txt"]), "{result}");
+    host.release();
+    let requests = host.finish();
+    let input = requests[2]["input"].to_string();
+    assert!(
+        input.contains("function_call_output") && input.contains("valor.txt"),
+        "{input}"
     );
 }
 

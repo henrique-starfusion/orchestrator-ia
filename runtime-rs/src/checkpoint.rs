@@ -335,6 +335,90 @@ pub(crate) fn pending_scope(task: &TaskRecord) -> Vec<String> {
         .collect()
 }
 
+/// Reconstitui o que foi escrito desde o último ponto salvo, inclusive quando o
+/// executor não chegou a devolver a resposta.
+fn cancelled_files(
+    repo: &Repository,
+    project: &Path,
+    task: &TaskRecord,
+) -> Option<BTreeSet<String>> {
+    // Melhor esforço: um ponto ilegível não pode impedir o cancelamento nem a limpeza.
+    let mut saved = match Checkpoint::load(project, &task.id) {
+        Ok(Some(saved)) => saved,
+        Ok(None) => return None,
+        Err(_) => {
+            eprintln!(
+                "[AVISO] o ponto de retomada da tarefa {} não pôde ser lido; os arquivos \
+                 alterados não serão listados",
+                task.id
+            );
+            return None;
+        }
+    };
+    saved.changed.extend(saved.written.iter().cloned());
+    if let Some(start) = &saved.start {
+        saved.changed.extend(start.changes().files);
+    }
+    saved
+        .changed
+        .retain(|path| !crate::agent::is_runtime_state(path));
+    if let Ok(fresh) = repo.neighbors(&task.project_path, &task.id) {
+        for neighbor in fresh {
+            if let Some(previous) = saved.neighbors.iter_mut().find(|n| n.id == neighbor.id) {
+                *previous = neighbor;
+            } else {
+                saved.neighbors.push(neighbor);
+            }
+        }
+    }
+    crate::scope::exclude_neighbors(
+        &mut saved.changed,
+        &task.constraints.scope,
+        &saved.written,
+        &saved.neighbors,
+        &mut saved.excluded,
+    );
+    Some(saved.changed)
+}
+
+fn publish_cancelled_files(
+    repo: &mut Repository,
+    task: &TaskRecord,
+    files: Option<BTreeSet<String>>,
+) -> Result<()> {
+    if task.status == TaskState::Cancelled
+        && let Some(files) = files
+    {
+        repo.add_artifact(
+            &task.id,
+            &crate::repository::Artifact {
+                kind: crate::flow::RESULT_ARTIFACT.into(),
+                path: String::new(),
+                meta: serde_json::json!({"task_status": "CANCELLED", "changed_files": files}),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Cancela a tarefa deste processo antes que o tratador de Ctrl+C limpe seu ponto de retomada.
+pub fn cancel_owned_run(
+    repo: &mut Repository,
+    project: &Path,
+    id: &str,
+    reason: &str,
+) -> Result<TaskRecord> {
+    let before = repo.require(id)?;
+    if before.status.is_terminal() {
+        return Ok(before);
+    }
+    // Leia antes de sinalizar o cancelamento: o fluxo pode apagar o ponto ao reagir.
+    let files = cancelled_files(repo, project, &before);
+    let task = repo.cancel(id, reason)?;
+    publish_cancelled_files(repo, &task, files)?;
+    Ok(task)
+}
+
 /// Cancela e apaga o que ficou no disco. Um dono vivo apaga o dele ao parar.
 pub fn cancel(repo: &mut Repository, project: &Path, id: &str, reason: &str) -> Result<TaskRecord> {
     let before = repo.require(id)?;
@@ -346,7 +430,10 @@ pub fn cancel(repo: &mut Repository, project: &Path, id: &str, reason: &str) -> 
         return Ok(task);
     }
     let _owner = Owner::claim(project, id)?;
+    let files = cancelled_files(repo, project, &before);
     let task = repo.end_abandoned(id, reason)?;
+    let published = publish_cancelled_files(repo, &task, files);
     Checkpoint::remove(project, id);
+    published?;
     Ok(task)
 }

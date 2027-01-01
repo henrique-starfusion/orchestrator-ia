@@ -555,9 +555,9 @@ fn cancel_on_interrupt(project: &Path, id: &str) -> Result<()> {
     on_interrupt(move || {
         eprintln!("\ncancelando...");
         process::kill_running();
-        match Repository::open(&database)
-            .and_then(|mut repo| repo.cancel(&id, "interrompida pelo usuário"))
-        {
+        match Repository::open(&database).and_then(|mut repo| {
+            checkpoint::cancel_owned_run(&mut repo, &project, &id, "interrompida pelo usuário")
+        }) {
             Ok(_) | Err(Error::TaskNotFound(_)) => {
                 let _owned = checkpoint::clean_owned_run_for_exit(&project, &id);
                 background::hand_over(&project);
@@ -863,6 +863,11 @@ fn query(command: TaskCommand) -> Result<ExitCode> {
             )?;
             print_scope(&mut out, &status)?;
             print_question(&mut out, &status)?;
+            if status["wait_reason"].is_string()
+                && let Some(message) = status["message"].as_str()
+            {
+                writeln!(out, "{message}")?;
+            }
             for warning in status["warnings"]
                 .as_array()
                 .into_iter()

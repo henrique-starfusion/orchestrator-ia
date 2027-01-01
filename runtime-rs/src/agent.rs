@@ -11,7 +11,7 @@ use crate::{
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
     time::{Duration, Instant},
@@ -236,11 +236,28 @@ fn refresh_neighbors(
     }
 }
 
-fn neighbor_notice(attempt: &Attempt, seen: &mut BTreeSet<String>, host: &AiHost) -> String {
+fn neighbor_notice(
+    attempt: &Attempt,
+    seen: &mut BTreeMap<String, BTreeSet<String>>,
+    host: &AiHost,
+) -> String {
     let lines = attempt
         .neighbors
         .iter()
-        .filter(|neighbor| !neighbor.status.is_terminal() && seen.insert(neighbor.id.clone()))
+        .filter(|neighbor| {
+            if neighbor.status.is_terminal() {
+                return false;
+            }
+            let scope: BTreeSet<_> = crate::scope::normalize(&neighbor.scope)
+                .iter()
+                .map(|path| crate::scope::comparison_key(path))
+                .collect();
+            if seen.get(&neighbor.id) == Some(&scope) {
+                return false;
+            }
+            seen.insert(neighbor.id.clone(), scope);
+            true
+        })
         .map(|neighbor| {
             crate::redact::hide(
                 &format!(
@@ -318,7 +335,7 @@ fn converse(
     let expired = || Error::AgentDeadline(job.timeout.as_secs());
     let tools = toolbox.definitions();
     let mut instructions = instructions(job);
-    let mut seen_neighbors = BTreeSet::new();
+    let mut seen_neighbors = BTreeMap::new();
     if baseline.is_some() {
         refresh_neighbors(attempt, lookup);
         instructions.push_str(&neighbor_notice(attempt, &mut seen_neighbors, host));
@@ -386,6 +403,19 @@ fn converse(
                 return Err(expired());
             }
             observe(Activity::ToolStarted(&call))?;
+            let prior_outside: BTreeMap<_, _> = if call.name == "run_command" {
+                warned_outside
+                    .iter()
+                    .map(|path: &String| {
+                        (
+                            path.clone(),
+                            crate::git_workspace::content_hash(job.project.join(path).as_path()),
+                        )
+                    })
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
             let started = Instant::now();
             let result = toolbox.call(&call.name, &call.arguments, left);
             let took = started.elapsed();
@@ -406,7 +436,14 @@ fn converse(
                     &mut attempt.excluded,
                 );
                 let outside = crate::scope::outside(&changed, job.scope);
-                let new: Vec<_> = outside.difference(&warned_outside).collect();
+                let mut new: BTreeSet<_> = outside.difference(&warned_outside).cloned().collect();
+                for (path, before) in &prior_outside {
+                    if outside.contains(path)
+                        && crate::git_workspace::content_hash(&job.project.join(path)) != *before
+                    {
+                        new.insert(path.clone());
+                    }
+                }
                 if !new.is_empty() {
                     const MAX_PATHS: usize = 200;
                     let paths = new

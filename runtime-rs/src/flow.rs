@@ -292,6 +292,22 @@ impl Flow<'_> {
                 None
             }
         };
+        if run.task.status == TaskState::Cancelled
+            && let Some(start) = &run.done.start
+        {
+            let mut changes = start.changes();
+            changes.files.retain(|file| !agent::is_runtime_state(file));
+            self.filter_recovered(
+                &run.task,
+                &mut changes.files,
+                &run.done.written,
+                &mut run.done.neighbors,
+                &mut run.done.excluded,
+                &mut run.done.warnings,
+            );
+            run.done.changed.extend(changes.files);
+            run.done.warnings.extend(changes.warnings);
+        }
         if paused.is_none() && checkpoint::pending_scope(&run.task).is_empty() {
             Checkpoint::remove(self.project, &id);
         }
@@ -668,6 +684,8 @@ impl Flow<'_> {
         let deadline = run.deadline;
         let suite_limit = self.policies.suite_timeout();
         let id = run.task.id.clone();
+        let project_path = run.task.project_path.clone();
+        let tracker = run.tracker.clone();
         let mut test_repo = Repository::open(self.database)?;
         let stop = AtomicBool::new(false);
         let token = self.host.token();
@@ -685,6 +703,22 @@ impl Flow<'_> {
         };
         let (attempt, tests) = std::thread::scope(|scope| {
             let tests = scope.spawn(|| {
+                if pending.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let Some(_guard) = wait_for_suite_lock(
+                    project,
+                    &mut test_repo,
+                    &id,
+                    "baseline:",
+                    &tracker,
+                    deadline,
+                    &stop,
+                )?
+                else {
+                    return Ok(Vec::new());
+                };
+                let mut window = None;
                 testing::run(
                     project,
                     &pending,
@@ -695,21 +729,30 @@ impl Flow<'_> {
                     },
                     &stop,
                     token,
-                    &mut |progress| {
-                        if let testing::Progress::Finished(result) = &progress {
-                            let mut saved = partial.lock().unwrap();
-                            saved.baseline_tests.push((*result).clone());
-                            saved.preparation.as_mut().unwrap().workspace =
-                                Some(Baseline::capture(project));
-                            save(&mut saved)?;
+                    &mut |mut progress| {
+                        match &mut progress {
+                            testing::Progress::Started(_) => {
+                                window = Some(SuiteWindow::start(
+                                    &test_repo,
+                                    project,
+                                    &project_path,
+                                    &id,
+                                )?);
+                            }
+                            testing::Progress::Finished(result) => {
+                                if let Some(window) = window.take() {
+                                    result.neighbor_writes =
+                                        window.finish(&test_repo, project, &project_path, &id)?;
+                                }
+                                let mut saved = partial.lock().unwrap();
+                                saved.baseline_tests.push((**result).clone());
+                                saved.preparation.as_mut().unwrap().workspace =
+                                    Some(Baseline::capture(project));
+                                save(&mut saved)?;
+                            }
+                            testing::Progress::Advanced(_) => {}
                         }
-                        record_test_progress(
-                            &mut test_repo,
-                            &id,
-                            progress,
-                            "baseline:",
-                            &run.tracker,
-                        )
+                        record_test_progress(&mut test_repo, &id, progress, "baseline:", &tracker)
                     },
                 )
             });
@@ -737,6 +780,8 @@ impl Flow<'_> {
         });
         let mut saved = partial.into_inner().unwrap();
         saved.warnings.append(&mut run.done.warnings);
+        saved.written.append(&mut run.done.written);
+        saved.changed.append(&mut run.done.changed);
         run.done = saved;
         let attempt = attempt?;
         tests?;
@@ -807,7 +852,11 @@ impl Flow<'_> {
                 ReportStatus::PremiseWrong if run.done.changed.is_empty() => {
                     return self.premise_wrong(run, &report.summary);
                 }
-                ReportStatus::ScopeNeeded => return self.scope_needed(run, report, role),
+                ReportStatus::ScopeNeeded => {
+                    if let Some(step) = self.scope_needed(run, report, role)? {
+                        return Ok(step);
+                    }
+                }
                 ReportStatus::NeedsDecision if run.done.changed.is_empty() => {
                     return self.needs_decision(run, report);
                 }
@@ -1062,7 +1111,29 @@ impl Flow<'_> {
 
     fn test(&mut self, run: &Run) -> Result<Vec<TestRun>> {
         let suites = testing::discover(self.project, &run.done.changed);
-        testing::run(
+        if suites.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stop = AtomicBool::new(false);
+        let Some(_guard) = wait_for_suite_lock(
+            self.project,
+            &mut self.repo,
+            &run.task.id,
+            "",
+            &run.tracker,
+            run.deadline,
+            &stop,
+        )?
+        else {
+            return Err(Error::Unanswered {
+                reason: "maximum_duration_seconds",
+                detail: "Prazo total esgotado enquanto aguardava a trava das suítes.".into(),
+            });
+        };
+        let workspace = &run.task.project_path;
+        let id = &run.task.id;
+        let mut window = None;
+        let mut results = testing::run(
             self.project,
             &suites,
             &run.done.baseline_tests,
@@ -1070,16 +1141,145 @@ impl Flow<'_> {
                 deadline: run.deadline,
                 per_suite: self.policies.suite_timeout(),
             },
-            &AtomicBool::new(false),
+            &stop,
             self.host.token(),
-            &mut |progress| {
-                record_test_progress(&mut self.repo, &run.task.id, progress, "", &run.tracker)?;
-                if let testing::Progress::Finished(result) = progress {
-                    self.report_test(result, "");
+            &mut |mut progress| {
+                match &mut progress {
+                    testing::Progress::Started(_) => {
+                        window = Some(SuiteWindow::start(&self.repo, self.project, workspace, id)?);
+                    }
+                    testing::Progress::Finished(result) => {
+                        if result.status == "failed"
+                            && result.is_blocking()
+                            && let Some(window) = window.take()
+                        {
+                            result.neighbor_writes =
+                                window.finish(&self.repo, self.project, workspace, id)?;
+                        }
+                        self.report_test(result, "");
+                    }
+                    testing::Progress::Advanced(_) => {}
                 }
-                Ok(())
+                record_test_progress(&mut self.repo, id, progress, "", &run.tracker)
             },
-        )
+        )?;
+        // As vizinhas precisam conseguir entrar em TESTING para sair da escrita.
+        drop(_guard);
+        let suspects: BTreeSet<_> = results
+            .iter()
+            .flat_map(|result| result.neighbor_writes.iter().cloned())
+            .collect();
+        if suspects.is_empty() {
+            return Ok(results);
+        }
+        let suite_limit = self.policies.suite_timeout();
+        let retry_deadline = run
+            .deadline
+            .checked_sub(MIN_AGENT_TIME)
+            .unwrap_or(run.deadline);
+        let wait = retry_deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(suite_limit)
+            .min(suite_limit);
+        let until = Instant::now() + wait;
+        let mut reported = None;
+        let wait_started = self.repo.workspace_sequence(workspace)?;
+        let mut left_writing = BTreeSet::new();
+        let mut cursor = wait_started;
+        let still_writing = loop {
+            check_cancelled(&self.repo, id)?;
+            for event in self.repo.suite_state_changes(workspace, cursor)? {
+                cursor = event.sequence;
+                if let Some(other) = event.task_id
+                    && suspects.contains(&other)
+                    && matches!(
+                        event.data["from"].as_str(),
+                        Some("EXECUTING" | "CORRECTING")
+                    )
+                    && !matches!(event.data["to"].as_str(), Some("EXECUTING" | "CORRECTING"))
+                {
+                    left_writing.insert(other);
+                }
+            }
+            let writer = self.repo.neighbors(workspace, id)?.into_iter().find(|n| {
+                suspects.contains(&n.id)
+                    && !left_writing.contains(&n.id)
+                    && neighbor_is_writing(self.project, n)
+            });
+            let Some(writer) = writer else { break false };
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break true;
+            }
+            if reported.as_ref() != Some(&writer.id) {
+                record_test_wait(
+                    &mut self.repo,
+                    id,
+                    "",
+                    &run.tracker,
+                    "neighbor_writing",
+                    Some(&writer.id),
+                )?;
+                reported = Some(writer.id);
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(200)));
+        };
+        run.tracker.finish(Lane::Suite);
+        let retry: Vec<_> = suites
+            .into_iter()
+            .filter(|suite| {
+                results.iter().any(|result| {
+                    !result.neighbor_writes.is_empty()
+                        && testing::matches_suite(self.project, suite, result)
+                })
+            })
+            .collect();
+        let repeated = if let Some(_retry_guard) = wait_for_suite_lock(
+            self.project,
+            &mut self.repo,
+            id,
+            "",
+            &run.tracker,
+            retry_deadline,
+            &stop,
+        )? {
+            testing::run(
+                self.project,
+                &retry,
+                &run.done.baseline_tests,
+                testing::SuiteLimits {
+                    deadline: retry_deadline,
+                    per_suite: suite_limit,
+                },
+                &stop,
+                self.host.token(),
+                &mut |progress| {
+                    record_test_progress(&mut self.repo, id, progress, "", &run.tracker)
+                },
+            )?
+        } else {
+            Vec::new()
+        };
+        for result in results.iter_mut().filter(|r| !r.neighbor_writes.is_empty()) {
+            let neighbors = result.neighbor_writes.join(", ");
+            let rerun = repeated.iter().find(|r| {
+                r.command == result.command
+                    && r.dir == result.dir
+                    && r.discovery_source == result.discovery_source
+            });
+            if let Some(rerun) = rerun.filter(|r| matches!(r.status, "passed" | "failed")) {
+                *result = rerun.clone();
+                let timing = if still_writing {
+                    " após esgotar a espera pela escrita"
+                } else {
+                    ""
+                };
+                result.append_note(&format!("Suíte repetida{timing} por possível interferência da(s) tarefa(s) vizinha(s): {neighbors}."));
+            } else {
+                result.append_note(&format!("Mantida a falha original: repetição sem resultado conclusivo após possível interferência da(s) tarefa(s) vizinha(s): {neighbors}."));
+            }
+        }
+        Ok(results)
     }
 
     /// `phase` distingue as suítes que rodaram antes da tarefa.
@@ -1388,7 +1588,7 @@ impl Flow<'_> {
         Ok(Step::Finished)
     }
 
-    fn scope_needed(&mut self, run: &mut Run, report: &Report, role: Role) -> Result<Step> {
+    fn scope_needed(&mut self, run: &mut Run, report: &Report, role: Role) -> Result<Option<Step>> {
         let analysis = run.task.analysis.as_ref().unwrap_or(&Value::Null);
         let refused = strings(&analysis["user_scope_refused"])
             .map(crate::scope::comparison_key)
@@ -1399,6 +1599,9 @@ impl Flow<'_> {
             .filter(|path| !refused.contains(&crate::scope::comparison_key(path)))
             .collect::<Vec<_>>();
         let asked = analysis["user_scope_questions"].as_u64().unwrap_or(0);
+        if paths.is_empty() && !report.scope_paths.is_empty() && !run.done.changed.is_empty() {
+            return Ok(None);
+        }
         if paths.is_empty() || asked >= 2 {
             let paths = report
                 .scope_paths
@@ -1420,7 +1623,7 @@ impl Flow<'_> {
                 )
             };
             self.finish(run, TaskState::Incomplete, &reason)?;
-            return Ok(Step::Finished);
+            return Ok(Some(Step::Finished));
         }
         let shown = paths
             .iter()
@@ -1442,7 +1645,7 @@ impl Flow<'_> {
         run.task.iteration -= 1;
         self.checkpoint(run)?;
         self.move_to(run, TaskState::WaitingForUser, "scope_needed", Some(role))?;
-        Ok(Step::Finished)
+        Ok(Some(Step::Finished))
     }
 
     fn needs_decision(&mut self, run: &mut Run, report: &Report) -> Result<Step> {
@@ -1499,7 +1702,7 @@ impl Flow<'_> {
 
     fn agent(
         &mut self,
-        run: &Run,
+        run: &mut Run,
         role: Role,
         model: &str,
         prompt: &str,
@@ -1749,10 +1952,21 @@ impl Flow<'_> {
             Err(Error::CancelRequested | Error::Database(_) | Error::TaskNotFound(_)) => true,
             _ => false,
         };
+        let cancelled = matches!(&attempt.result, Err(Error::CancelRequested));
+        let cancellation = check_cancelled(&self.repo, id);
+        if cancelled
+            || matches!(
+                &cancellation,
+                Err(Error::CancelRequested | Error::AlreadyTerminal { .. })
+            )
+        {
+            run.done.written.append(&mut attempt.written);
+            run.done.changed.append(&mut attempt.changed_files);
+        }
         if ends_task {
             std::mem::replace(&mut attempt.result, Ok(String::new()))?;
         }
-        check_cancelled(&self.repo, id)?;
+        cancellation?;
         Ok(attempt)
     }
 
@@ -2009,6 +2223,133 @@ fn apply_scope_answer(task: &mut TaskRecord) -> Result<()> {
     Ok(())
 }
 
+struct SuiteWindow {
+    start: i64,
+    writing: BTreeSet<String>,
+    files: Option<Baseline>,
+}
+
+fn neighbor_is_writing(project: &Path, neighbor: &crate::scope::Neighbor) -> bool {
+    matches!(
+        neighbor.status,
+        TaskState::Executing | TaskState::Correcting
+    ) && checkpoint::lock_state(project, &neighbor.id) == checkpoint::LockState::Held
+}
+
+impl SuiteWindow {
+    fn start(repo: &Repository, project: &Path, workspace: &str, id: &str) -> Result<Self> {
+        let start = repo.workspace_sequence(workspace)?;
+        let neighbors = repo.neighbors(workspace, id)?;
+        let files = neighbors
+            .iter()
+            .any(|n| !n.status.is_terminal())
+            .then(|| Baseline::capture(project));
+        let writing = neighbors
+            .into_iter()
+            .filter(|n| neighbor_is_writing(project, n))
+            .map(|n| n.id)
+            .collect();
+        Ok(Self {
+            start,
+            writing,
+            files,
+        })
+    }
+
+    fn finish(
+        mut self,
+        repo: &Repository,
+        project: &Path,
+        workspace: &str,
+        id: &str,
+    ) -> Result<Vec<String>> {
+        let transitions = repo.suite_state_changes(workspace, self.start)?;
+        let changes = self
+            .files
+            .map(|files| files.changes().files)
+            .unwrap_or_default();
+        for n in repo.neighbors(workspace, id)? {
+            let wrote_in_interval = transitions.iter().any(|event| {
+                event.task_id.as_deref() == Some(n.id.as_str())
+                    && ["from", "to"].iter().any(|key| {
+                        matches!(event.data[*key].as_str(), Some("EXECUTING" | "CORRECTING"))
+                    })
+            });
+            if neighbor_is_writing(project, &n)
+                || wrote_in_interval
+                || crate::scope::outside(&changes, &n.scope).len() < changes.len()
+            {
+                self.writing.insert(n.id);
+            }
+        }
+        Ok(self.writing.into_iter().collect())
+    }
+}
+
+fn wait_for_suite_lock(
+    project: &Path,
+    repo: &mut Repository,
+    id: &str,
+    phase: &str,
+    tracker: &Tracker,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> Result<Option<fs::File>> {
+    use crate::suite_lock::{Acquisition, try_acquire};
+
+    let mut reported = None;
+    loop {
+        check_cancelled(repo, id)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if stop.load(Ordering::Relaxed) || left.is_zero() {
+            tracker.finish(Lane::Suite);
+            return Ok(None);
+        }
+        match try_acquire(project, id)? {
+            Acquisition::Acquired(file) => return Ok(Some(file)),
+            Acquisition::Busy(owner) => {
+                let owner = owner.filter(|value| value != id);
+                if reported.as_ref() != Some(&owner) {
+                    record_test_wait(repo, id, phase, tracker, "test_suites", owner.as_deref())?;
+                    reported = Some(owner);
+                }
+            }
+        }
+        std::thread::sleep(left.min(Duration::from_millis(200)));
+    }
+}
+
+fn record_test_wait(
+    repo: &mut Repository,
+    id: &str,
+    phase: &str,
+    tracker: &Tracker,
+    reason: &str,
+    owner: Option<&str>,
+) -> Result<()> {
+    let owner = owner.map(|value| tracker.safe(value));
+    let what = if reason == "test_suites" {
+        "Aguardando a trava das suítes"
+    } else {
+        "Aguardando a tarefa vizinha sair da escrita"
+    };
+    let summary = owner.as_ref().map_or_else(
+        || what.to_owned(),
+        |owner| format!("{what}: tarefa {owner} ({reason})."),
+    );
+    tracker.start(Lane::Suite, &summary, None, None);
+    repo.add_event(
+        id,
+        &Event::new(
+            "test_waiting",
+            json!({
+                "wait_reason": reason, "blocked_by": owner, "phase": phase, "summary": summary,
+            }),
+        ),
+    )?;
+    Ok(())
+}
+
 fn record_test_progress(
     repo: &mut Repository,
     id: &str,
@@ -2183,7 +2524,7 @@ fn suite_events_are_stored_without_secrets() {
     );
     assert_eq!(status["active_suite"]["dir"], "api_key=***");
 
-    let result = testing::TestRun {
+    let mut result = testing::TestRun {
         command: suite.command.join(" "),
         exit_code: Some(0),
         duration_s: 1.0,
@@ -2200,8 +2541,9 @@ fn suite_events_are_stored_without_secrets() {
         new_failures: Vec::new(),
         output_digest: None,
         note: String::new(),
+        neighbor_writes: Vec::new(),
     };
-    let finished = testing::Progress::Finished(&result);
+    let finished = testing::Progress::Finished(&mut result);
     record_test_progress(&mut repo, &task.id, finished, "", &tracker).unwrap();
     let events = repo.list_events(&task.id).unwrap();
     assert_eq!(events.len(), 2);

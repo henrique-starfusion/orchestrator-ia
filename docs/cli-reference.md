@@ -116,7 +116,9 @@ orchestrator run --background --scope src --prompt "Revise as mensagens de erro 
 orchestrator run --background --scope docs --prompt "Atualize o guia de contribuição em docs"
 ```
 
-Se ambas ainda estiverem em execução, podem rodar juntas porque os escopos declarados são disjuntos. Uma tarefa sem escopo declarado roda sozinha. Sem a chave, ou com valor `1`, a fila continua serial. Consulte `orchestrator task status <id> --json` para ver o motivo da espera em `wait_reason`.
+Se ambas ainda estiverem em execução, podem rodar juntas porque os escopos declarados são disjuntos. Uma tarefa sem escopo declarado roda sozinha. Sem a chave, ou com valor `1`, a fila continua serial. No teto `1`, o motivo da espera na fila é `project_limit`, com ou sem escopo declarado.
+
+As suítes de base e de cada volta são executadas por uma tarefa de cada vez no projeto. Use `orchestrator task status <id> --text` ou `orchestrator task watch <id>` para ver a espera e a tarefa que bloqueia. Em JSON, `wait_reason` distingue `test_suites` (trava ocupada) de `neighbor_writing` (espera antes de repetir uma suíte). A espera pode ser cancelada e conta no prazo total da tarefa, mas não no prazo da suíte. Uma falha nova sob possível interferência de outra tarefa pode ser repetida uma vez; se persistir, continua bloqueante. A comparação registra se a base foi coletada durante a escrita de uma vizinha.
 
 `task status` e `task result` mostram `scope` e `scope_origin` em JSON (padrão) ou uma linha de escopo com `--text`. A origem é `declared`, `inferred` ou `unknown`. As ferramentas de edição recusam escritas cujo caminho resolvido esteja fora do escopo declarado; o escopo inferido não limita escritas. O shell não é bloqueado nem revertido. Desvios detectados pelo Git são avisados na saída do comando para o agente, no status, no resultado e ao validador, sem reprovação automática. Essa detecção não cobre arquivos ignorados pelo Git.
 
@@ -134,7 +136,9 @@ $resposta = Read-Host 'Ampliar o escopo ou Manter o escopo'
 orchestrator task resume $taskId --message $resposta
 ```
 
-Só `Ampliar o escopo` acrescenta os caminhos, sem distinguir maiúsculas de minúsculas nem espaços nas pontas. `Manter o escopo` ou outro texto não muda o escopo. A resposta chega ao executor e ao validador. O validador não exige a parte recusada, que é listada no relatório final. Insistir em caminhos já recusados encerra a tarefa como `INCOMPLETE`; caminhos diferentes podem motivar outra pergunta, até o limite de duas perguntas de escopo por tarefa.
+Só `Ampliar o escopo` acrescenta os caminhos, sem distinguir maiúsculas de minúsculas nem espaços nas pontas. `Manter o escopo` ou outro texto não muda o escopo. A resposta chega ao executor e ao validador. O validador não exige a parte recusada, que é listada no relatório final. Se o agente voltar a pedir apenas caminhos já recusados e tiver feito alterações, a tarefa segue para testes e validação. Sem alterações, termina como `INCOMPLETE`. Caminhos diferentes podem motivar outra pergunta, até o limite de duas perguntas de escopo por tarefa.
+
+No runtime Rust, `orchestrator task result <id>` inclui `changed_files` para tarefas canceladas, inclusive quando o executor caiu ou recebeu Ctrl+C em primeiro plano depois de escrever, mas antes de responder.
 
 Use `task status <id> --text` para ver a cadeia de estágios em texto, com uma
 linha por estágio e a tentativa atual. A saída padrão de `task status` é JSON;

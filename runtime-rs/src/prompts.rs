@@ -323,8 +323,8 @@ pub fn executor(
     }
     for run in e.tests.iter().filter(|t| t.is_blocking()) {
         let capture_note = crate::testing::CAPTURE_CUT_NOTE;
-        if run.note.starts_with(capture_note) {
-            text.push_str(&format!("Nota sobre `{}`: {capture_note}\n", run.label()));
+        if run.note.starts_with(capture_note) || run.note.contains("tarefa(s) vizinha(s):") {
+            text.push_str(&format!("Nota sobre `{}`: {}\n", run.label(), run.note));
         }
         failure_context(&mut text, run);
         suite_output(&mut text, run);

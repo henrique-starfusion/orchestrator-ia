@@ -34,8 +34,19 @@ fn next_after<'a, T>(
     items[split..].iter().chain(&items[..split])
 }
 
-fn handoff_first<T>(candidates: impl Iterator<Item = T>, launch: impl FnMut(T) -> bool) {
-    candidates.into_iter().any(launch);
+fn handoff<T>(
+    candidates: impl Iterator<Item = T>,
+    mut free: usize,
+    mut launch: impl FnMut(T) -> bool,
+) {
+    for candidate in candidates {
+        if free == 0 {
+            break;
+        }
+        if launch(candidate) {
+            free -= 1;
+        }
+    }
 }
 
 impl State {
@@ -100,7 +111,7 @@ impl Scheduler {
     }
 
     fn dispatch(&self, workspace: &Workspace, id: String, host: Option<&AiHost>) {
-        if let Err(error) = background::advance_queue(&workspace.root, "") {
+        if let Err(error) = background::advance_selected(&workspace.root, &id) {
             self.state
                 .lock()
                 .unwrap()
@@ -166,24 +177,24 @@ impl Scheduler {
         }
     }
 
-    // After the dispatcher and HTTP workers have stopped, leave the first
-    // viable head with an executor if there is nobody left to take the queue.
+    // Repassa as vagas livres mesmo quando outros executores continuam ativos.
     pub fn handoff_on_exit(&self, engine: &Engine) {
         let Ok(host) = AiHost::from_env() else {
             return;
         };
         let activity = engine.activity();
-        if activity.has_work() {
-            return;
-        }
-        let (cursor, failed) = {
+        let (cursor, failed, free) = {
             let state = self.state.lock().unwrap();
-            (state.cursor.clone(), state.failed.clone())
+            (
+                state.cursor.clone(),
+                state.failed.clone(),
+                state.free(&activity, engine.global_limit),
+            )
         };
         let candidates = next_after(&activity.ready, cursor.as_deref())
             .filter(|(workspace, id)| !failed.contains_key(&(workspace.id.clone(), id.clone())));
-        handoff_first(candidates, |(workspace, _)| {
-            background::advance_queue(&workspace.root, "").unwrap_or_else(|error| {
+        handoff(candidates, free, |(workspace, id)| {
+            background::advance_selected(&workspace.root, id).unwrap_or_else(|error| {
                 eprintln!(
                     "[AVISO] não foi possível repassar a fila: {}",
                     background::safe_start_error(&error, Some(&host))
@@ -273,11 +284,25 @@ mod tests {
     #[test]
     fn exit_handoff_skips_projects_that_did_not_launch() {
         let mut attempted = Vec::new();
-        handoff_first([false, false, true, true].into_iter(), |launched| {
+        handoff([false, false, true, true].into_iter(), 1, |launched| {
             attempted.push(launched);
             launched
         });
         assert_eq!(attempted, [false, false, true]);
+    }
+
+    #[test]
+    fn exit_handoff_fills_two_slots_without_charging_failed_launches() {
+        let mut attempted = Vec::new();
+        handoff(
+            [false, true, false, true, true].into_iter(),
+            2,
+            |launched| {
+                attempted.push(launched);
+                launched
+            },
+        );
+        assert_eq!(attempted, [false, true, false, true]);
     }
 
     #[test]

@@ -321,7 +321,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .current_dir(dir)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0");
-    let output = process::run(&mut command, GIT_TIMEOUT, None).ok()?;
+    let output = process::run_git_query(&mut command, GIT_TIMEOUT).ok()?;
     output
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
@@ -359,7 +359,7 @@ fn status(root: &Path) -> Option<BTreeMap<String, String>> {
     Some(map)
 }
 
-fn content_hash(path: &Path) -> String {
+pub(crate) fn content_hash(path: &Path) -> String {
     let hash = |bytes: &[u8]| {
         Sha256::digest(bytes)
             .iter()

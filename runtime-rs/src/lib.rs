@@ -33,6 +33,7 @@ pub mod request;
 pub mod scope;
 pub mod server;
 pub mod state;
+mod suite_lock;
 pub mod testing;
 pub mod text;
 pub mod tools;

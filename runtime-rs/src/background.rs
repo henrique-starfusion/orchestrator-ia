@@ -247,8 +247,16 @@ fn advance_unmanaged(project: &Path, ignore: &str) {
 }
 
 pub(crate) fn advance_queue(project: &Path, ignore: &str) -> Result<bool> {
+    launch_eligible(project, ignore, None)
+}
+
+pub(crate) fn advance_selected(project: &Path, id: &str) -> Result<bool> {
+    launch_eligible(project, "", Some(id))
+}
+
+fn launch_eligible(project: &Path, ignore: &str, selected: Option<&str>) -> Result<bool> {
     let mut repo = Repository::open(&database_path(project))?;
-    let Some(task) = repo.claim_next(&project.to_string_lossy(), ignore)? else {
+    let Some(task) = repo.claim_eligible(&project.to_string_lossy(), ignore, selected)? else {
         return Ok(false);
     };
     keep_stdio_private();

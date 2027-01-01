@@ -51,13 +51,13 @@ impl Engine {
                     std::time::Duration::from_millis(50),
                 )?
                 else {
-                    return Ok((0, 0, None, 0));
+                    return Ok((0, 0, Vec::new(), 0));
                 };
                 let (running, pending, free, queued) = repo.activity(&path)?;
                 let ready = if free && queued > 0 {
-                    repo.next_pending_if_idle(&path, "")?
+                    repo.ready_task_ids(&path)?
                 } else {
-                    None
+                    Vec::new()
                 };
                 Ok((running, pending, ready, queued))
             })();
@@ -79,17 +79,19 @@ impl Engine {
                         .get(&workspace.id)
                         .copied()
                         .unwrap_or_default();
-                    (held.max(running), pending, None, queued)
+                    (held.max(running), pending, Vec::new(), queued)
                 }
             };
             activity.running.insert(workspace.id.clone(), running);
             activity.pending += pending;
             activity.queued += queued;
-            if let Some(id) = ready {
+            if !ready.is_empty() {
                 if pending == 0 {
                     waiting_for_capacity += queued;
                 }
-                activity.ready.push((workspace, id));
+                activity
+                    .ready
+                    .extend(ready.into_iter().map(|id| (Arc::clone(&workspace), id)));
             }
         }
         // A ready queue is pending when another project occupies the last slot.

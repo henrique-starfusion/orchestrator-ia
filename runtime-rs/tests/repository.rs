@@ -161,6 +161,38 @@ fn only_one_connection_reserves_the_queue_head_after_the_owner_releases_it() {
 }
 
 #[test]
+fn serial_project_reports_project_limit_for_scoped_and_unscoped_waiters() {
+    use orchestrator_runtime::{
+        checkpoint::Owner,
+        repository::{Registration, WhenBusy},
+        workspace::database_path,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.to_str().unwrap();
+    let path = database_path(root);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&path).unwrap();
+    let mut active = TaskRecord::new("ativa", project);
+    active.constraints.scope = vec!["src".into()];
+    let _owner = Owner::claim(root, &active.id).unwrap();
+    repo.admit(&mut active, note()).unwrap();
+    for scope in [vec![], vec!["docs".into()]] {
+        let mut task = TaskRecord::new("na fila", project);
+        task.constraints.scope = scope;
+        let Registration::Queued(registered) = repo.register(&task, WhenBusy::Queue).unwrap()
+        else {
+            panic!("a tarefa deveria ficar na fila");
+        };
+        let current = repo.queue_place(&task.id).unwrap().unwrap();
+        assert_eq!(registered.wait_reason, Some("project_limit"));
+        assert_eq!(current.wait_reason, Some("project_limit"));
+        assert_eq!(registered.position, current.position);
+    }
+}
+
+#[test]
 fn a_serial_waiter_keeps_its_turn_and_scoped_claims_share_the_last_slot() {
     use orchestrator_runtime::{
         checkpoint::Owner,

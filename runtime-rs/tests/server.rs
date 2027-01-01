@@ -2507,6 +2507,143 @@ fn http_cancel_records_reason_for_completed_task_without_error() {
 }
 
 #[test]
+fn scheduler_dispatches_two_queued_tasks_in_one_project() {
+    use common::{Server, TestProject, text};
+    use orchestrator_runtime::{
+        models::TaskRecord, repository::Repository, state::TaskState, workspace::database_path,
+    };
+    use serde_json::json;
+
+    let dir = TestProject(project());
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let config = root.join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("policies.json"),
+        r#"{"max_parallel_tasks":2,"engine_server_global_max_parallel_tasks":2}"#,
+    )
+    .unwrap();
+    let db = database_path(&root);
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&db).unwrap();
+    let objectives = [
+        "Planeje a alteração em primeira.txt",
+        "Planeje a alteração em segunda.txt",
+    ];
+    let tasks = std::array::from_fn::<_, 2, _>(|index| {
+        let mut task = TaskRecord::new(objectives[index], &root.to_string_lossy());
+        task.status = TaskState::Queued;
+        task.constraints.scope = vec![["primeira.txt", "segunda.txt"][index].into()];
+        repo.create(&task).unwrap();
+        task
+    });
+    let ai = Server::holding_first(vec![text("plano"), text("plano")], 2);
+    let mut engine = start_with_ai(&root, &ai);
+    let credential = wait_credential(&mut engine, &token_file(&root));
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !ai.is_holding() {
+        assert!(
+            Instant::now() < deadline,
+            "as duas tarefas não chegaram juntas ao modelo"
+        );
+        sleep(Duration::from_millis(25));
+    }
+    for task in &tasks {
+        assert_eq!(
+            repo.require(&task.id).unwrap().status,
+            TaskState::SelectingAgents
+        );
+        let (status, body) = post_json(
+            authority(&credential),
+            &format!("/v1/tasks/{}/cancel", task.id),
+            &workspace_auth(&credential),
+            &json!({"reason":"fim do teste"}).to_string(),
+        );
+        assert_eq!(status, 200, "{body}");
+    }
+    ai.release();
+    let requests = ai.finish();
+    for objective in objectives {
+        assert!(
+            requests
+                .iter()
+                .any(|body| body["input"].to_string().contains(objective))
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn server_exit_hands_off_two_queued_tasks_in_one_project() {
+    use common::{Server, TestProject, text};
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+    use orchestrator_runtime::{
+        models::TaskRecord, repository::Repository, state::TaskState, workspace::database_path,
+    };
+
+    let dir = TestProject(project());
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let config = root.join(".orchestrator/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("policies.json"),
+        r#"{"max_parallel_tasks":2,"engine_server_global_max_parallel_tasks":2}"#,
+    )
+    .unwrap();
+    let database = database_path(&root);
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let mut repo = Repository::open(&database).unwrap();
+    let ai = Server::holding_first(vec![text("plano"), text("plano")], 2);
+    let mut engine = start_with_ai(&root, &ai);
+    let credential = wait_credential(&mut engine, &token_file(&root));
+    let addr = authority(&credential);
+    assert_eq!(exchange(addr, "GET /v1/engine", addr, "").0, 200);
+
+    // Enfileira sem despertar o dispatcher e sinaliza a saída antes de retomá-lo.
+    let pid = Pid::from_raw(engine.0.id() as i32);
+    kill(pid, Signal::SIGSTOP).unwrap();
+    let objectives = ["Planeje repasse-a.txt", "Planeje repasse-b.txt"];
+    let tasks = std::array::from_fn::<_, 2, _>(|index| {
+        let mut task = TaskRecord::new(objectives[index], &root.to_string_lossy());
+        task.status = TaskState::Queued;
+        task.constraints.scope = vec![["repasse-a.txt", "repasse-b.txt"][index].into()];
+        repo.create(&task).unwrap();
+        task
+    });
+    assert_eq!(ai.received(), 0);
+    kill(pid, Signal::SIGINT).unwrap();
+    kill(pid, Signal::SIGCONT).unwrap();
+    wait_success(&mut engine, 60, "o servidor não encerrou após SIGINT");
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !ai.is_holding() {
+        assert!(
+            Instant::now() < deadline,
+            "o encerramento não repassou as duas tarefas ao modelo"
+        );
+        sleep(Duration::from_millis(25));
+    }
+    for task in &tasks {
+        assert_eq!(
+            repo.require(&task.id).unwrap().status,
+            TaskState::SelectingAgents
+        );
+    }
+    ai.release();
+    let requests = ai.finish();
+    for objective in objectives {
+        assert!(
+            requests
+                .iter()
+                .any(|body| body["input"].to_string().contains(objective))
+        );
+    }
+}
+
+#[test]
 fn shutdown_leaves_queue_durable_when_launch_fails() {
     use orchestrator_runtime::{
         models::TaskRecord, repository::Repository, state::TaskState, workspace::database_path,

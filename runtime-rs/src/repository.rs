@@ -227,16 +227,10 @@ fn admission(
         reason,
     };
     if limit == 1 {
-        return occupied().next().or_else(|| ahead.first()).map(|other| {
-            waiting(
-                other,
-                if scope.is_empty() || other.scope.is_empty() {
-                    "undeclared_scope"
-                } else {
-                    "project_limit"
-                },
-            )
-        });
+        return occupied()
+            .next()
+            .or_else(|| ahead.first())
+            .map(|other| waiting(other, "project_limit"));
     }
     let mut using_slots = occupied().filter(|other| counts_toward_limit(&other.blocker));
     if let Some(first) = using_slots.next()
@@ -549,8 +543,6 @@ impl Repository {
         let wait = queue.wait_for(task, false);
         let wait_reason = wait.as_ref().map(|wait| wait.reason);
         let front = wait.map(|wait| wait.front);
-        let abandoned = queue.abandoned;
-        let queued = queued_tasks(&tx, &task.project_path)?;
         let global_limit = match when_busy {
             WhenBusy::GlobalLimit(limit) if front.is_none() => Some(limit),
             _ => None,
@@ -560,10 +552,10 @@ impl Repository {
         {
             return Err(front.refusal());
         }
-        end_abandoned_tasks(&tx, &abandoned)?;
+        end_abandoned_tasks(&tx, &queue.abandoned)?;
         insert_new(&tx, task)?;
         let registration = if front.is_some() || global_limit.is_some() {
-            let position = queued.len() + 1;
+            let position = queue.position(&tx, task)?;
             let blocked_by = front.as_ref().map(|blocker| blocker.id.as_str());
             let (reason, marker, summary) = if let Some(limit) = global_limit {
                 (
@@ -609,7 +601,7 @@ impl Repository {
             Registration::Ready
         };
         tx.commit()?;
-        discard_abandoned(&task.project_path, &abandoned);
+        discard_abandoned(&task.project_path, &queue.abandoned);
         Ok(registration)
     }
 
@@ -686,6 +678,24 @@ impl Repository {
         Ok(queue.next(project, ignore).map(|task| task.id))
     }
 
+    pub(crate) fn ready_task_ids(&self, project: &str) -> Result<Vec<String>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let queue = AdmissionQueue::read(
+            &tx,
+            project,
+            &adoption_cutoff(),
+            project_limit(project).unwrap_or(1),
+        )?;
+        let mut ids = Vec::new();
+        queue.visit(None, |task, ready| {
+            if ready && checkpoint::lock_state(Path::new(project), &task.id) != LockState::Held {
+                ids.push(task.id.clone());
+            }
+            false
+        });
+        Ok(ids)
+    }
+
     pub fn queue_place(&self, id: &str) -> Result<Option<QueuePlace>> {
         let tx = self.conn.unchecked_transaction()?;
         let task = get_task(&tx, id)?.ok_or_else(|| Error::TaskNotFound(id.to_owned()))?;
@@ -698,9 +708,10 @@ impl Repository {
             &adoption_cutoff(),
             project_limit(&task.project_path).unwrap_or(1),
         )?;
-        let Some(index) = queue.candidates.iter().position(|other| other.id == id) else {
+        if !queue.candidates.iter().any(|other| other.id == id) {
             return Ok(None);
-        };
+        }
+        let position = queue.position(&tx, &task)?;
         let wait = queue.wait_for(&task, false);
         drop(tx);
         let global_limit = if wait.is_none() {
@@ -728,7 +739,7 @@ impl Repository {
             None
         };
         Ok(Some(QueuePlace {
-            position: index + 1,
+            position,
             wait_reason: wait
                 .as_ref()
                 .map(|wait| wait.reason)
@@ -740,12 +751,21 @@ impl Repository {
 
     /// Reserva a próxima tarefa elegível sem tirá-la da fila antes de `admit`.
     pub fn claim_next(&mut self, project: &str, ignore: &str) -> Result<Option<TaskRecord>> {
+        self.claim_eligible(project, ignore, None)
+    }
+
+    pub(crate) fn claim_eligible(
+        &mut self,
+        project: &str,
+        ignore: &str,
+        selected: Option<&str>,
+    ) -> Result<Option<TaskRecord>> {
         let tx = self.write()?;
         let cutoff = adoption_cutoff();
         adopt_orphans(&tx, project, ignore, &cutoff)?;
         let queue = AdmissionQueue::read(&tx, project, &cutoff, project_limit(project)?)?;
         end_abandoned_tasks(&tx, &queue.abandoned)?;
-        let mut next = queue.next(project, ignore);
+        let mut next = queue.select_ready(project, ignore, selected);
         if let Some(task) = &mut next {
             let mut analysis = task
                 .analysis
@@ -775,12 +795,7 @@ impl Repository {
             let wait = queue.wait_for(&task, answered(&task) && !resume_pending(&task));
             let by = wait.as_ref().map(|wait| wait.front.id.as_str());
             let wait_reason = wait.as_ref().map(|wait| wait.reason);
-            let position: i64 = tx.query_row(
-                "SELECT count(*) + 1 FROM tasks WHERE project_path = ?1 AND status = 'QUEUED' \
-                 AND (created_at, rowid) < (SELECT created_at, rowid FROM tasks WHERE id = ?2)",
-                params![task.project_path, id],
-                |r| r.get(0),
-            )?;
+            let position = queue.position(&tx, &task)?;
             if task.status == TaskState::Received {
                 task.error = by.map(|by| format!("queued_behind:{by}|pos={position}"));
                 task = transition(
@@ -1478,6 +1493,27 @@ impl Repository {
         )
     }
 
+    /// Transições da janela de uma suíte, sem o limite de paginação do servidor.
+    pub(crate) fn suite_state_changes(
+        &self,
+        project: &str,
+        after: i64,
+    ) -> Result<Vec<StoredEvent>> {
+        self.select_events(
+            "WHERE workspace_id = ?1 AND sequence > ?2 AND type = 'state_changed' ORDER BY sequence",
+            params![workspace_id(project), after],
+        )
+    }
+
+    /// A posição do último evento de um projeto, para delimitar a janela de uma suíte.
+    pub(crate) fn workspace_sequence(&self, project: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT coalesce(max(sequence), 0) FROM task_events WHERE workspace_id = ?1",
+            [workspace_id(project)],
+            |row| row.get(0),
+        )?)
+    }
+
     /// A posição do último evento, sem ler o conteúdo de nenhum. 0 se não há eventos.
     pub(crate) fn last_sequence(&self, task_id: &str) -> Result<i64> {
         Ok(self.conn.query_row(
@@ -1509,7 +1545,7 @@ impl Repository {
                      AND type IN ('agent_started', 'agent_completed') ORDER BY id DESC LIMIT 1) \
                  UNION ALL \
                  SELECT id FROM (SELECT id FROM task_events WHERE task_id = ?1 \
-                     AND type IN ('test_started', 'test_completed') ORDER BY id DESC LIMIT 1) \
+                     AND type IN ('test_started', 'test_completed', 'test_waiting') ORDER BY id DESC LIMIT 1) \
                  UNION ALL \
                  SELECT id FROM (SELECT id FROM task_events WHERE task_id = ?1 \
                      AND type = 'state_changed' ORDER BY id DESC LIMIT 1) \
@@ -1873,6 +1909,29 @@ impl AdmissionQueue {
         })
     }
 
+    fn position(&self, conn: &Connection, task: &TaskRecord) -> Result<usize> {
+        if let Some(index) = self.candidates.iter().position(|entry| entry.id == task.id) {
+            return Ok(index + 1);
+        }
+        // Registration and deferral can place a persisted row not yet in candidates.
+        // Its priority and tie breaker must match the candidate query above.
+        let mut stmt = conn.prepare(
+            "SELECT id FROM tasks WHERE project_path = ?1 AND
+             ((status <> 'WAITING_FOR_USER'), created_at, rowid) <
+             (SELECT status <> 'WAITING_FOR_USER', created_at, rowid FROM tasks WHERE id = ?2)",
+        )?;
+        let preceding = stmt
+            .query_map(params![task.project_path, task.id], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+        Ok(1 + self
+            .candidates
+            .iter()
+            .filter(|entry| preceding.contains(&entry.id))
+            .count())
+    }
+
     fn reserved(&self, id: &str) -> bool {
         self.occupied
             .iter()
@@ -1934,10 +1993,20 @@ impl AdmissionQueue {
     }
 
     fn next(&self, project: &str, ignore: &str) -> Option<TaskRecord> {
+        self.select_ready(project, ignore, None)
+    }
+
+    fn select_ready(
+        &self,
+        project: &str,
+        ignore: &str,
+        selected: Option<&str>,
+    ) -> Option<TaskRecord> {
         let mut next = None;
         self.visit(None, |task, ready| {
             if ready
                 && task.id != ignore
+                && selected.is_none_or(|id| task.id == id)
                 && checkpoint::lock_state(Path::new(project), &task.id) != LockState::Held
             {
                 next = Some(task.clone());
