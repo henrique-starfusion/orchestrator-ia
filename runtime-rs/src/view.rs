@@ -46,7 +46,9 @@ fn suite_summary(data: &Value) -> String {
         .as_str()
         .filter(|dir| !dir.is_empty())
         .unwrap_or(".");
-    let phase = if data["phase"] == "baseline:" {
+    let phase = if data["repeated"] == true {
+        "depois da execução (repetição)"
+    } else if data["phase"] == "baseline:" {
         "antes da tarefa"
     } else {
         "depois da execução"
@@ -582,6 +584,28 @@ pub fn result(repo: &Repository, id: &str) -> Result<Value> {
         for (key, value) in last.meta.as_object().into_iter().flatten() {
             if key != "task_status" {
                 out[key] = value.clone();
+            }
+        }
+    }
+    if task.status == TaskState::Cancelled {
+        let artifacts = repo.list_artifacts(id)?;
+        for key in ["warnings", "changed_files"] {
+            let mut values = Vec::new();
+            let mut present = false;
+            for artifact in artifacts.iter().filter(|artifact| {
+                artifact.kind == RESULT_ARTIFACT && artifact.meta["task_status"] == "CANCELLED"
+            }) {
+                if let Some(items) = artifact.meta[key].as_array() {
+                    present = true;
+                    for item in items {
+                        if !values.contains(item) {
+                            values.push(item.clone());
+                        }
+                    }
+                }
+            }
+            if present {
+                out[key] = json!(values);
             }
         }
     }

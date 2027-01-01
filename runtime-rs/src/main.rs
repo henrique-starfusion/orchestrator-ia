@@ -18,8 +18,11 @@ use std::{
     io::{self, Write},
     path::Path,
     process::ExitCode,
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 /// Runtime do Orquestrador em Rust.
 #[derive(Parser)]
@@ -438,6 +441,10 @@ fn execute(
             }
         }
     })();
+    // O tratador ainda pode estar publicando o resultado e limpando o ponto.
+    while INTERRUPTED.load(Ordering::SeqCst) {
+        std::thread::park();
+    }
     if done.is_err()
         && let Ok(Some(current)) = repo.get(&task.id)
     {
@@ -553,11 +560,21 @@ fn cancel_on_interrupt(project: &Path, id: &str) -> Result<()> {
     let (project, id) = (project.to_owned(), id.to_owned());
     let database = workspace::database_path(&project);
     on_interrupt(move || {
+        INTERRUPTED.store(true, Ordering::SeqCst);
         eprintln!("\ncancelando...");
-        process::kill_running();
-        match Repository::open(&database).and_then(|mut repo| {
-            checkpoint::cancel_owned_run(&mut repo, &project, &id, "interrompida pelo usuário")
-        }) {
+        let cancelled = Repository::open(&database).and_then(|mut repo| {
+            checkpoint::cancel_owned_run(
+                &mut repo,
+                &project,
+                &id,
+                "interrompida pelo usuário",
+                process::kill_running,
+            )
+        });
+        if !matches!(&cancelled, Ok(task) if task.status == TaskState::Cancelled) {
+            process::kill_running();
+        }
+        match cancelled {
             Ok(_) | Err(Error::TaskNotFound(_)) => {
                 let _owned = checkpoint::clean_owned_run_for_exit(&project, &id);
                 background::hand_over(&project);

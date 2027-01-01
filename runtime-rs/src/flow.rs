@@ -752,7 +752,14 @@ impl Flow<'_> {
                             }
                             testing::Progress::Advanced(_) => {}
                         }
-                        record_test_progress(&mut test_repo, &id, progress, "baseline:", &tracker)
+                        record_test_progress(
+                            &mut test_repo,
+                            &id,
+                            progress,
+                            "baseline:",
+                            &tracker,
+                            false,
+                        )
                     },
                 )
             });
@@ -796,7 +803,7 @@ impl Flow<'_> {
             })
             .collect();
         for result in &run.done.baseline_tests {
-            self.report_test(result, "baseline:");
+            self.report_test(result, "baseline:", false);
             if result.status == "timeout" {
                 run.done.warnings.insert(format!(
                     "Teste antes da tarefa, `{}`: {}",
@@ -1156,11 +1163,11 @@ impl Flow<'_> {
                             result.neighbor_writes =
                                 window.finish(&self.repo, self.project, workspace, id)?;
                         }
-                        self.report_test(result, "");
+                        self.report_test(result, "", false);
                     }
                     testing::Progress::Advanced(_) => {}
                 }
-                record_test_progress(&mut self.repo, id, progress, "", &run.tracker)
+                record_test_progress(&mut self.repo, id, progress, "", &run.tracker, false)
             },
         )?;
         // As vizinhas precisam conseguir entrar em TESTING para sair da escrita.
@@ -1254,7 +1261,10 @@ impl Flow<'_> {
                 &stop,
                 self.host.token(),
                 &mut |progress| {
-                    record_test_progress(&mut self.repo, id, progress, "", &run.tracker)
+                    if let testing::Progress::Finished(result) = &progress {
+                        self.report_test(result, "", true);
+                    }
+                    record_test_progress(&mut self.repo, id, progress, "", &run.tracker, true)
                 },
             )?
         } else {
@@ -1283,8 +1293,10 @@ impl Flow<'_> {
     }
 
     /// `phase` distingue as suítes que rodaram antes da tarefa.
-    fn report_test(&mut self, result: &TestRun, phase: &str) {
-        let moment = if phase.is_empty() {
+    fn report_test(&mut self, result: &TestRun, phase: &str, repeated: bool) {
+        let moment = if repeated {
+            "repetição do teste"
+        } else if phase.is_empty() {
             "teste"
         } else {
             "teste antes da tarefa"
@@ -2356,8 +2368,11 @@ fn record_test_progress(
     progress: testing::Progress<'_>,
     phase: &str,
     tracker: &Tracker,
+    repeated: bool,
 ) -> Result<()> {
-    let moment = if phase.is_empty() {
+    let moment = if repeated {
+        " (repetição)"
+    } else if phase.is_empty() {
         ""
     } else {
         " (antes da tarefa)"
@@ -2382,7 +2397,7 @@ fn record_test_progress(
             Event::new(
                 "test_started",
                 json!({
-                    "command": command, "dir": dir, "phase": phase,
+                    "command": command, "dir": dir, "phase": phase, "repeated": repeated,
                     "summary": format!("{what}: começou"),
                 }),
             )
@@ -2404,7 +2419,7 @@ fn record_test_progress(
             Event::new(
                 "test_completed",
                 json!({
-                    "command": label, "status": result.status, "phase": phase,
+                    "command": label, "status": result.status, "phase": phase, "repeated": repeated,
                     "dir": tracker.safe(&result.dir), "duration_s": result.duration_s,
                     "exit_code": result.exit_code, "failure_kind": result.failure_kind,
                     "summary": summary,
@@ -2516,7 +2531,7 @@ fn suite_events_are_stored_without_secrets() {
         dir: "api_key=inventado456".into(),
     };
     let started = testing::Progress::Started(&suite);
-    record_test_progress(&mut repo, &task.id, started, "", &tracker).unwrap();
+    record_test_progress(&mut repo, &task.id, started, "", &tracker, false).unwrap();
     let status = crate::view::status(&repo, dir.path(), &task.id).unwrap();
     assert_eq!(
         status["active_suite"]["command"],
@@ -2544,7 +2559,7 @@ fn suite_events_are_stored_without_secrets() {
         neighbor_writes: Vec::new(),
     };
     let finished = testing::Progress::Finished(&mut result);
-    record_test_progress(&mut repo, &task.id, finished, "", &tracker).unwrap();
+    record_test_progress(&mut repo, &task.id, finished, "", &tracker, false).unwrap();
     let events = repo.list_events(&task.id).unwrap();
     assert_eq!(events.len(), 2);
     let stored = serde_json::to_string(&events).unwrap();

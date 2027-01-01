@@ -448,6 +448,17 @@ fn a_recent_stopped_task_without_a_checkpoint_requires_cancellation() {
         assert_eq!(repo.require(&lost.id).unwrap().status, TaskState::Executing);
         checkpoint::cancel(&mut repo, project, &lost.id, "desisti").unwrap();
         assert_eq!(std::fs::read_dir(runs).unwrap().count(), 0);
+        if corrupt_checkpoint {
+            let result = orchestrator_runtime::view::result(&repo, &lost.id).unwrap();
+            assert_eq!(result["status"], "CANCELLED");
+            assert_eq!(
+                result["warnings"],
+                serde_json::json!([
+                    "Não foi possível identificar os arquivos alterados: o ponto de retomada está ilegível."
+                ]),
+                "{result}"
+            );
+        }
         repo.register(&next, orchestrator_runtime::repository::WhenBusy::Refuse)
             .unwrap();
     }
@@ -515,6 +526,83 @@ fn refused_admission_keeps_files_for_tasks_rolled_back_with_the_transaction() {
     );
     assert_eq!(repo.require(&lost.id).unwrap().status, TaskState::Executing);
     assert!(Checkpoint::load(project, &lost.id).unwrap().is_some());
+}
+
+#[test]
+fn owned_run_with_unreadable_checkpoint_cancels_and_cleans_up() {
+    use orchestrator_runtime::{checkpoint, view, workspace::database_path};
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    let db = project.join("o.db");
+    let mut repo = Repository::open(&db).unwrap();
+    let task = abandoned_task(project, &mut repo, TaskState::Executing, 1);
+    let owner = checkpoint::Owner::claim(project, &task.id).unwrap();
+    let runs = database_path(project).with_file_name("runs");
+    std::fs::write(runs.join(format!("{}.json", task.id)), b"{").unwrap();
+    let mut stopped = false;
+    let cancelled = checkpoint::cancel_owned_run(&mut repo, project, &task.id, "desisti", || {
+        assert_eq!(
+            Repository::open(&db)
+                .unwrap()
+                .require(&task.id)
+                .unwrap()
+                .status,
+            TaskState::Cancelled
+        );
+        stopped = true;
+    })
+    .unwrap();
+    assert!(stopped);
+    assert_eq!(cancelled.status, TaskState::Cancelled);
+    drop(checkpoint::clean_owned_run_for_exit(project, &task.id));
+    drop(owner);
+    assert_eq!(std::fs::read_dir(runs).unwrap().count(), 0);
+    let result = view::result(&repo, &task.id).unwrap();
+    assert_eq!(
+        result["warnings"],
+        serde_json::json!([
+            "Não foi possível identificar os arquivos alterados: o ponto de retomada está ilegível."
+        ])
+    );
+}
+
+#[test]
+fn owned_run_collects_git_changes_after_stopping_children() {
+    use orchestrator_runtime::{checkpoint, git_workspace::Baseline, view};
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(project)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let start = Baseline::capture(project);
+    assert!(start.is_available());
+    let mut repo = Repository::open(&project.join("o.db")).unwrap();
+    let task = abandoned_task(project, &mut repo, TaskState::Executing, 1);
+    let owner = checkpoint::Owner::claim(project, &task.id).unwrap();
+    let mut saved = checkpoint::Checkpoint::default();
+    saved.start = Some(start);
+    saved.save(project, &task.id).unwrap();
+    checkpoint::cancel_owned_run(&mut repo, project, &task.id, "desisti", || {
+        std::fs::write(project.join("last-write.txt"), "final").unwrap();
+    })
+    .unwrap();
+    let result = view::result(&repo, &task.id).unwrap();
+    assert!(
+        result["changed_files"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("last-write.txt")),
+        "{result}"
+    );
+    drop(checkpoint::clean_owned_run_for_exit(project, &task.id));
+    drop(owner);
 }
 
 #[test]

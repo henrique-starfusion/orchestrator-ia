@@ -1335,6 +1335,28 @@ const timer = setInterval(() => {
 }
 
 #[test]
+fn suite_runs_when_the_lock_owner_cannot_be_written() {
+    let dir = project();
+    let path = dir.path();
+    scoped_parallel_project(path);
+    fs::create_dir_all(path.join(".orchestrator/data/test-suites.owner")).unwrap();
+    fs::write(
+        path.join("package.json"),
+        r#"{"scripts":{"test":"node --version"}}"#,
+    )
+    .unwrap();
+    let host = Server::start(replies());
+    let id = start_scoped_background(path, &host, "valor.txt", "Grave valor.txt");
+    assert_delivered(path, &id);
+    let requests = host.finish();
+    let input = requests.last().unwrap()["input"].to_string();
+    assert!(
+        input.contains("npm test") && input.contains("passed"),
+        "{input}"
+    );
+}
+
+#[test]
 fn parallel_tasks_serialize_baseline_and_iteration_suites() {
     let dir = project();
     let path = dir.path();
@@ -1603,7 +1625,44 @@ process.exitCode = Number(failures.length > 0);
         .unwrap();
     }
     let host = Server::start(replies());
-    let id = start_scoped_background(path, &host, "valor.txt", "Grave valor.txt");
+    let retry_log = path.join(".orchestrator/data/retry-stderr");
+    let (id, mut foreground) = if !real_failure && !preexisting_failure {
+        let child = command(path, &host.url)
+            .args([
+                "run",
+                "--scope",
+                "valor.txt",
+                "--prompt",
+                "Grave valor.txt em primeiro plano",
+            ])
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&retry_log).unwrap())
+            .spawn_guarded()
+            .unwrap();
+        let mut id = None;
+        wait_for("a segunda tarefa aparece na lista", || {
+            let output = command(path, &host.url)
+                .args(["task", "list", "--json"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            id = json_of(&output)
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|task| {
+                    let id = task["id"].as_str()?;
+                    (id != other).then(|| id.to_owned())
+                });
+            id.is_some()
+        });
+        (id.unwrap(), Some(child))
+    } else {
+        (
+            start_scoped_background(path, &host, "valor.txt", "Grave valor.txt"),
+            None,
+        )
+    };
     wait_for_with_timeout(
         "suíte aguarda a vizinha antes de repetir",
         Duration::from_secs(120),
@@ -1650,6 +1709,16 @@ process.exitCode = Number(failures.length > 0);
     if !real_failure && !preexisting_failure {
         assert_eq!(wait_for_the_end(path, &other)["status"], "COMPLETED");
         neighbor.finish();
+    }
+    if let Some(child) = foreground.as_mut() {
+        assert!(child.wait().unwrap().success());
+        let stderr = fs::read_to_string(retry_log).unwrap();
+        assert!(
+            stderr.lines().any(|line| line.contains("npm test")
+                && line.contains("(repetição)")
+                && line.contains("passed")),
+            "{stderr}"
+        );
     }
 }
 
@@ -4038,6 +4107,62 @@ fn an_interrupted_task_can_be_cancelled() {
 }
 
 #[test]
+fn unreadable_checkpoint_warning_reaches_cli_and_mcp() {
+    let warning =
+        "Não foi possível identificar os arquivos alterados: o ponto de retomada está ilegível.";
+    for via_mcp in [false, true] {
+        let dir = project();
+        let path = dir.path();
+        let host = Server::holding(replies().into_iter().take(3).collect(), 2);
+        let id = start_scoped_background(path, &host, "valor.txt", "Grave valor.txt");
+        wait_for_with_timeout("executor escreveu", Duration::from_secs(90), || {
+            host.is_holding() && path.join("valor.txt").is_file()
+        });
+        kill_worker(path, &id);
+        wait_for("executor interrompido", || {
+            query(path, "status", &id)["interrupted"] == true
+        });
+        fs::write(
+            path.join(format!(".orchestrator/data/runs/{id}.json")),
+            b"{",
+        )
+        .unwrap();
+        let mut client = Client::open(command(path, &host.url));
+        if via_mcp {
+            assert_eq!(
+                client.ok("orchestrator_cancel", json!({"task_id": id}))["status"],
+                "CANCELLED"
+            );
+        } else {
+            let output = command(path, &host.url)
+                .args(["task", "cancel", &id])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        let result = query(path, "result", &id);
+        assert_eq!(result["status"], "CANCELLED");
+        assert_eq!(result["warnings"], json!([warning]));
+        assert_eq!(
+            client.ok("orchestrator_result", json!({"task_id": id}))["warnings"],
+            json!([warning])
+        );
+        let output = command(path, &host.url)
+            .args(["task", "result", &id, "--text"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains(warning));
+        host.release();
+        let input = host.finish()[2]["input"].to_string();
+        assert!(
+            input.contains("function_call_output") && input.contains("valor.txt"),
+            "{input}"
+        );
+    }
+}
+
+#[test]
 fn cancelling_a_crashed_executor_reports_files_written_before_the_crash() {
     let dir = project();
     let path = dir.path();
@@ -4433,6 +4558,161 @@ fn ctrl_c_reports_files_written_by_the_foreground_executor() {
     assert_eq!(result["changed_files"], json!(["valor.txt"]), "{result}");
     host.release();
     let requests = host.finish();
+    let input = requests[2]["input"].to_string();
+    assert!(
+        input.contains("function_call_output") && input.contains("valor.txt"),
+        "{input}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_with_unreadable_checkpoint_preserves_warning_and_cleans_runs() {
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+
+    let dir = project();
+    let path = dir.path();
+    let host = Server::holding(replies().into_iter().take(3).collect(), 2);
+    let mut child = command(path, &host.url)
+        .args(["run", "--prompt", "Grave valor.txt em primeiro plano"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn_guarded()
+        .unwrap();
+    wait_for_with_timeout(
+        "executor escreveu antes do Ctrl+C",
+        Duration::from_secs(90),
+        || host.is_holding() && path.join("valor.txt").is_file(),
+    );
+    let output = command(path, &host.url)
+        .args(["task", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let tasks = json_of(&output);
+    let id = tasks[0]["id"].as_str().unwrap();
+    let runs = path.join(".orchestrator/data/runs");
+    fs::write(runs.join(format!("{id}.json")), b"{").unwrap();
+    kill(Pid::from_raw(child.id() as i32), Signal::SIGINT).unwrap();
+    wait_for_with_timeout("saída após SIGINT", Duration::from_secs(90), || {
+        child.try_wait().unwrap().is_some()
+    });
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert_eq!(fs::read_dir(runs).unwrap().count(), 0);
+    let result = query(path, "result", id);
+    assert_eq!(result["status"], "CANCELLED");
+    assert!(
+        result["warnings"].as_array().unwrap().contains(&json!(
+            "Não foi possível identificar os arquivos alterados: o ponto de retomada está ilegível."
+        )),
+        "{result}"
+    );
+    host.release();
+    let input = host.finish()[2]["input"].to_string();
+    assert!(
+        input.contains("function_call_output") && input.contains("valor.txt"),
+        "{input}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_during_iteration_suite_does_not_finish_it_or_advance_the_flow() {
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = project();
+    let path = dir.path();
+    scoped_parallel_project(path);
+    fs::write(
+        path.join("package.json"),
+        r#"{"scripts":{"test":"node suite.cjs"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        path.join("suite.cjs"),
+        r#"
+const fs = require('node:fs');
+if (fs.existsSync('valor.txt')) {
+    fs.writeFileSync('.orchestrator/data/iteration-suite-started', '');
+    setInterval(() => {}, 1000);
+}
+"#,
+    )
+    .unwrap();
+    let shim_dir = tempfile::tempdir().unwrap();
+    let search_path = std::env::var_os("PATH").unwrap();
+    let real_git = std::env::split_paths(&search_path)
+        .map(|p| p.join("git"))
+        .find(|p| p.is_file())
+        .unwrap();
+    let shim = shim_dir.path().join("git");
+    fs::write(&shim, "#!/bin/sh\nif [ -f \"$TEST_DELAY_GIT\" ]; then sleep 2; fi\nexec \"$TEST_REAL_GIT\" \"$@\"\n").unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+    let delayed_path = std::env::join_paths(
+        std::iter::once(shim_dir.path().to_owned()).chain(std::env::split_paths(&search_path)),
+    )
+    .unwrap();
+    let marker = path.join(".orchestrator/data/delay-git");
+    let host = Server::start(replies().into_iter().take(3).collect());
+    let mut child = command(path, &host.url)
+        .args([
+            "run",
+            "--timeout",
+            "180",
+            "--prompt",
+            "Grave valor.txt em primeiro plano",
+        ])
+        .env("PATH", delayed_path)
+        .env("TEST_REAL_GIT", real_git)
+        .env("TEST_DELAY_GIT", &marker)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn_guarded()
+        .unwrap();
+    wait_for_with_timeout("suíte da volta iniciou", Duration::from_secs(90), || {
+        path.join(".orchestrator/data/iteration-suite-started")
+            .is_file()
+    });
+    let output = command(path, &host.url)
+        .args(["task", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let tasks = json_of(&output);
+    let id = tasks[0]["id"].as_str().unwrap();
+    assert_eq!(query(path, "status", id)["status"], "TESTING");
+    fs::write(marker, b"").unwrap();
+    let before = query(path, "logs", id);
+    let count = before.as_array().unwrap().len();
+    kill(Pid::from_raw(child.id() as i32), Signal::SIGINT).unwrap();
+    wait_for_with_timeout(
+        "saída após SIGINT na suíte",
+        Duration::from_secs(90),
+        || child.try_wait().unwrap().is_some(),
+    );
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert_eq!(query(path, "result", id)["status"], "CANCELLED");
+    let logs = query(path, "logs", id);
+    let after = &logs.as_array().unwrap()[count..];
+    assert!(
+        !after.iter().any(|event| event["type"] == "test_completed"),
+        "{after:?}"
+    );
+    let states = after
+        .iter()
+        .filter(|event| event["type"] == "state_changed")
+        .map(|event| &event["data"]["to"])
+        .collect::<Vec<_>>();
+    assert_eq!(states, vec![&json!("CANCELLED")], "{after:?}");
+    let requests = host.finish();
+    assert_eq!(requests.len(), 3);
     let input = requests[2]["input"].to_string();
     assert!(
         input.contains("function_call_output") && input.contains("valor.txt"),

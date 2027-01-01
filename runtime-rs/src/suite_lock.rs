@@ -26,9 +26,9 @@ pub(crate) fn try_acquire(project: &Path, task_id: &str) -> Result<Acquisition> 
     match file.try_lock() {
         Ok(()) => {
             // A identificação é informativa e fica separada do arquivo travado.
-            let mut owner = tempfile::NamedTempFile::new_in(dir)?;
-            owner.write_all(task_id.as_bytes())?;
-            owner.persist(owner_path).map_err(|error| error.error)?;
+            if write_owner(&owner_path, task_id).is_err() {
+                let _ = fs::remove_file(&owner_path);
+            }
             Ok(Acquisition::Acquired(file))
         }
         Err(TryLockError::WouldBlock) => Ok(Acquisition::Busy(
@@ -37,5 +37,37 @@ pub(crate) fn try_acquire(project: &Path, task_id: &str) -> Result<Acquisition> 
                 .filter(|id| !id.is_empty()),
         )),
         Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+fn write_owner(path: &Path, task_id: &str) -> std::io::Result<()> {
+    let mut owner = tempfile::NamedTempFile::new_in(path.parent().expect("o dono tem pasta"))?;
+    owner.write_all(task_id.as_bytes())?;
+    owner.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_write_failure_does_not_release_the_suite_lock() {
+        let project = tempfile::tempdir().unwrap();
+        let owner =
+            crate::workspace::database_path(project.path()).with_file_name("test-suites.owner");
+        fs::create_dir_all(owner).unwrap();
+        let Acquisition::Acquired(guard) = try_acquire(project.path(), "first").unwrap() else {
+            panic!("a primeira tarefa deve obter a trava");
+        };
+        assert!(matches!(
+            try_acquire(project.path(), "second").unwrap(),
+            Acquisition::Busy(None)
+        ));
+        drop(guard);
+        assert!(matches!(
+            try_acquire(project.path(), "second").unwrap(),
+            Acquisition::Acquired(_)
+        ));
     }
 }

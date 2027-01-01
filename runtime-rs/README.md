@@ -418,6 +418,9 @@ resposta, 4 se ela parou por falta do ai-host, 130 em Ctrl+C e 1 nos demais caso
 Em primeiro plano, Ctrl+C cancela a própria tarefa, mesmo se ainda estiver na fila.
 Após o cancelamento, `task result <id>` lista em `changed_files` as alterações
 identificadas, inclusive quando o executor caiu ou recebeu Ctrl+C antes de responder.
+Se o ponto de retomada estiver ilegível, o resultado informa em `warnings` que não
+foi possível identificar os arquivos alterados. O mesmo aviso aparece no resultado
+MCP (`orchestrator_result`) e HTTP (`GET /v1/tasks/{id}/result`).
 Com `--background`, o código indica se a tarefa foi admitida ou enfileirada, não
 se ela terminou com sucesso.
 
@@ -452,7 +455,9 @@ arquivos foram excluídos, pois um comando da própria tarefa também pode tê-l
 alterado. As suítes de base e de cada volta usam uma trava exclusiva por projeto,
 mas continuam lendo a árvore compartilhada. Se aparecer uma falha nova durante
 uma escrita de outra tarefa, o runtime pode repetir a suíte uma vez. Ele solta a
-trava antes de esperar pela vizinha. Uma falha que persiste continua bloqueante.
+trava antes de esperar pela vizinha. O `run` identifica a repetição e mostra seu
+resultado. O registro de quem detém a trava é informativo: se a gravação falhar,
+a suíte roda normalmente sob a trava. Uma falha que persiste continua bloqueante.
 A comparação indica quando a base foi coletada durante a escrita de uma vizinha.
 
 Com `max_parallel_tasks` igual a `2` em `.orchestrator/config/policies.json`,
@@ -532,7 +537,7 @@ trava, esse prazo não libera o projeto.
 Use `orchestrator-runtime-rs server --workspace <projeto> --port 0` para deixar o sistema escolher a porta. Repita `--workspace` para servir mais de um projeto. Sem a opção, vale o projeto atual; sem `--port`, a porta é 8766. O servidor escuta somente em loopback IPv4 e imprime o endereço, sem credenciais. `--pipe` está reservado.
 
 - `GET /v1/engine` informa o handshake e os totais de atividade sem autenticação. Ao contrário do Python, `running_by_workspace` só aparece com credencial: o token de projeto mostra apenas o próprio projeto e o token de controle mostra todos. Credencial inválida retorna 403.
-- `GET /v1/workspaces`, `GET /v1/tasks`, `GET /v1/tasks/{id}` e `GET /v1/events?since_sequence=<posição>` exigem `Authorization: Bearer <credencial>` e `X-Orchestrator-Workspace`. Consultas não avançam a fila.
+- `GET /v1/workspaces`, `GET /v1/tasks`, `GET /v1/tasks/{id}`, `GET /v1/tasks/{id}/result` e `GET /v1/events?since_sequence=<posição>` exigem `Authorization: Bearer <credencial>` e `X-Orchestrator-Workspace`. Consultas não avançam a fila.
 - `POST /v1/tasks` exige as mesmas credenciais das consultas de tarefas. Responde 202 com a tarefa registrada, que roda em processo próprio ou entra na fila FIFO do projeto. O JSON aceita `objective` (1 a 100.000 caracteres, não apenas espaços), `planner`, `executor`, `validator`, `maximum_iterations` (mínimo 1) e `maximum_duration_seconds` (mínimo 60). `scope` aceita uma lista de caminhos relativos ao projeto, por exemplo `["src/auth", "docs"]`. `profile` e `dry_run` só aceitam os padrões `"balanced"` e `false`.
 - JSON malformado retorna 400 e campo inválido retorna 422. O Rust não converte strings em números nem trata zero como pedido do valor padrão. Sem configuração do ai-host, a criação retorna 503 sem gravar tarefa. Se o início falhar após o registro, retorna 500 `task_start_failed` com `task_id`: consulte esse ID antes de tentar novamente, pois o POST não deduplica pedidos e a fila pode recuperar a tarefa.
 - `POST /v1/tasks/{id}/cancel` exige a credencial do projeto e responde 200 com a tarefa. `reason` precisa ser texto; outro tipo retorna 422. Ausente, `null` ou vazio usa o motivo padrão. Um ID inexistente ou de outro projeto retorna 404. Se a tarefa já terminou, mantém o estado e registra o pedido de cancelamento.

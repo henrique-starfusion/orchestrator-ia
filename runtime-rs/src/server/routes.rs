@@ -252,6 +252,10 @@ impl Engine {
         let task = path
             .strip_prefix("/v1/tasks/")
             .filter(|id| !id.is_empty() && !id.contains('/'));
+        let result = path
+            .strip_prefix("/v1/tasks/")
+            .and_then(|tail| tail.strip_suffix("/result"))
+            .filter(|id| !id.is_empty() && !id.contains('/'));
         let cancel = path
             .strip_prefix("/v1/tasks/")
             .and_then(|tail| tail.strip_suffix("/cancel"))
@@ -318,13 +322,16 @@ impl Engine {
         }
         let get = matches!(method, "GET" | "HEAD");
         let read = get
-            && (matches!(path, "/v1/workspaces" | "/v1/tasks" | "/v1/events") || task.is_some());
+            && (matches!(path, "/v1/workspaces" | "/v1/tasks" | "/v1/events")
+                || task.is_some()
+                || result.is_some());
         let write = method == "POST" && (path == "/v1/tasks" || cancel.is_some());
         if !read && !write {
             let known = matches!(
                 path,
                 "/v1/engine" | "/v1/workspaces" | "/v1/tasks" | "/v1/events" | "/v1/shutdown"
             ) || task.is_some()
+                || result.is_some()
                 || cancel.is_some();
             return if known {
                 Response::error(405, "method_not_allowed")
@@ -355,10 +362,14 @@ impl Engine {
         };
         let load = || -> Result<Value> {
             let repo = Repository::open_read_only(&database_path(&project.root))?;
-            if let Some(id) = task {
+            if let Some(id) = result.or(task) {
                 let repo = repo.ok_or_else(|| Error::TaskNotFound(id.to_owned()))?;
                 super::tasks::owned_task(&repo, &project, id)?;
-                view::status(&repo, &project.root, id)
+                if result.is_some() {
+                    view::result(&repo, id)
+                } else {
+                    view::status(&repo, &project.root, id)
+                }
             } else if path == "/v1/tasks" {
                 let tasks = repo.map_or(Ok(Vec::new()), |repo| {
                     repo.workspace_tasks(&project.root.to_string_lossy())

@@ -335,26 +335,24 @@ pub(crate) fn pending_scope(task: &TaskRecord) -> Vec<String> {
         .collect()
 }
 
+const UNREADABLE_CHECKPOINT: &str =
+    "Não foi possível identificar os arquivos alterados: o ponto de retomada está ilegível.";
+
+fn cancellation_checkpoint(project: &Path, id: &str) -> Result<Option<Checkpoint>> {
+    let saved = Checkpoint::load(project, id);
+    if saved.is_err() {
+        eprintln!("[AVISO] tarefa {id}: {UNREADABLE_CHECKPOINT}");
+    }
+    saved
+}
+
 /// Reconstitui o que foi escrito desde o último ponto salvo, inclusive quando o
 /// executor não chegou a devolver a resposta.
 fn cancelled_files(
     repo: &Repository,
-    project: &Path,
     task: &TaskRecord,
-) -> Option<BTreeSet<String>> {
-    // Melhor esforço: um ponto ilegível não pode impedir o cancelamento nem a limpeza.
-    let mut saved = match Checkpoint::load(project, &task.id) {
-        Ok(Some(saved)) => saved,
-        Ok(None) => return None,
-        Err(_) => {
-            eprintln!(
-                "[AVISO] o ponto de retomada da tarefa {} não pôde ser lido; os arquivos \
-                 alterados não serão listados",
-                task.id
-            );
-            return None;
-        }
-    };
+    mut saved: Checkpoint,
+) -> BTreeSet<String> {
     saved.changed.extend(saved.written.iter().cloned());
     if let Some(start) = &saved.start {
         saved.changed.extend(start.changes().files);
@@ -378,26 +376,33 @@ fn cancelled_files(
         &saved.neighbors,
         &mut saved.excluded,
     );
-    Some(saved.changed)
+    saved.changed
 }
 
 fn publish_cancelled_files(
     repo: &mut Repository,
     task: &TaskRecord,
-    files: Option<BTreeSet<String>>,
+    saved: Result<Option<Checkpoint>>,
 ) -> Result<()> {
-    if task.status == TaskState::Cancelled
-        && let Some(files) = files
-    {
-        repo.add_artifact(
-            &task.id,
-            &crate::repository::Artifact {
-                kind: crate::flow::RESULT_ARTIFACT.into(),
-                path: String::new(),
-                meta: serde_json::json!({"task_status": "CANCELLED", "changed_files": files}),
-            },
-        )?;
-    }
+    let status = task.status.as_str();
+    let meta = match saved {
+        Ok(Some(saved)) if task.status == TaskState::Cancelled => {
+            let files = cancelled_files(repo, task, saved);
+            serde_json::json!({"task_status": status, "changed_files": files})
+        }
+        Err(_) if matches!(task.status, TaskState::Cancelled | TaskState::Failed) => {
+            serde_json::json!({"task_status": status, "warnings": [UNREADABLE_CHECKPOINT]})
+        }
+        _ => return Ok(()),
+    };
+    repo.add_artifact(
+        &task.id,
+        &crate::repository::Artifact {
+            kind: crate::flow::RESULT_ARTIFACT.into(),
+            path: String::new(),
+            meta,
+        },
+    )?;
     Ok(())
 }
 
@@ -407,15 +412,20 @@ pub fn cancel_owned_run(
     project: &Path,
     id: &str,
     reason: &str,
+    stop_children: impl FnOnce(),
 ) -> Result<TaskRecord> {
     let before = repo.require(id)?;
     if before.status.is_terminal() {
         return Ok(before);
     }
-    // Leia antes de sinalizar o cancelamento: o fluxo pode apagar o ponto ao reagir.
-    let files = cancelled_files(repo, project, &before);
+    // Preserve o ponto antes que o fluxo reaja. Grave o cancelamento antes de
+    // encerrar os filhos para que o fluxo não trate a interrupção como falha.
+    let saved = cancellation_checkpoint(project, id);
     let task = repo.cancel(id, reason)?;
-    publish_cancelled_files(repo, &task, files)?;
+    stop_children();
+    if task.status == TaskState::Cancelled {
+        publish_cancelled_files(repo, &task, saved)?;
+    }
     Ok(task)
 }
 
@@ -430,9 +440,9 @@ pub fn cancel(repo: &mut Repository, project: &Path, id: &str, reason: &str) -> 
         return Ok(task);
     }
     let _owner = Owner::claim(project, id)?;
-    let files = cancelled_files(repo, project, &before);
+    let saved = cancellation_checkpoint(project, id);
     let task = repo.end_abandoned(id, reason)?;
-    let published = publish_cancelled_files(repo, &task, files);
+    let published = publish_cancelled_files(repo, &task, saved);
     Checkpoint::remove(project, id);
     published?;
     Ok(task)

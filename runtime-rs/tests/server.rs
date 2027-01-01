@@ -2369,6 +2369,13 @@ fn queue_regression(interrupted: bool) {
         front.status = TaskState::Executing;
         repo.create(&front).unwrap();
         let mut owner = Owner::claim(&root, &front.id).unwrap();
+        fs::write(
+            database
+                .with_file_name("runs")
+                .join(format!("{}.json", front.id)),
+            b"{",
+        )
+        .unwrap();
         owner.park();
         drop(owner);
     }
@@ -2393,6 +2400,21 @@ fn queue_regression(interrupted: bool) {
         );
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["status"], "CANCELLED");
+        let addr = authority(&credential);
+        let (status, result) = exchange(
+            addr,
+            &format!("GET /v1/tasks/{}/result", front.id),
+            addr,
+            &workspace_auth(&credential),
+        );
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["status"], "CANCELLED");
+        assert_eq!(
+            result["warnings"],
+            json!([
+                "Não foi possível identificar os arquivos alterados: o ponto de retomada está ilegível."
+            ])
+        );
     } else {
         let control = wait_credential(
             &mut engine,
