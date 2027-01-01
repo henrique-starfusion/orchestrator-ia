@@ -1,22 +1,50 @@
 # Operação
 
-Comandos verificados contra `bin/orchestrator.js` (roteamento),
-`scripts/Install-Orchestrator.ps1` (instalador) e
-`runtime/src/orchestrator_runtime/cli.py` (runtime).
+Comandos verificados contra `bin/orchestrator.js` e `bin/runtime.js` (roteamento),
+`scripts/Install-Orchestrator.ps1` (instalador) e `runtime-rs/src/main.rs` (runtime).
 
 ## Pré-requisitos
 
-- **Node 18 ou superior** (`package.json:23-25`).
-- **Python 3.11 ou superior** (`runtime/pyproject.toml`, `requires-python`).
-  O wrapper prefere o venv em `runtime/.venv` antes do PATH
-  (`bin/orchestrator.js:296-321`).
+- **Node 18 ou superior**.
+- **Runtime Rust**, sem fallback para Python. Use `orchestrator runtime install`
+  para baixar quando houver um binário publicado ou compilar quando houver Cargo.
+  Use `--build` para forçar a compilação ou `--from` para instalar um binário local.
+  `install` e `update` avisam se faltar um binário, mas não baixam nem compilam
+  automaticamente. Veja a
+  [referência da CLI](cli-reference.md#instalar-e-conferir-o-runtime-em-rust).
+- **ai-host** configurado em `~/.orchestrator-ia/ai-host.env` para acessar modelos.
 - **PowerShell 5.1 ou superior** para o instalador
   (`scripts/Install-Orchestrator.ps1:1`).
+
+## Preparar e publicar binários do runtime Rust
+
+**A publicação exige autorização do dono do projeto a cada versão e torna o
+binário público.** O script abaixo só prepara arquivos locais; não cria tag ou
+release e não envia nada.
+
+1. Obtenha a autorização para a versão que será publicada.
+2. Compile o runtime em modo release. Antes de publicar, verifique se o binário
+   contém caminhos pessoais da máquina de compilação.
+3. No sistema e na arquitetura do binário, sem emulação, execute
+   `node scripts/prepare-runtime-release.js --binary <arquivo> --out <pasta>`.
+   O script confere a versão e registra o nome, o tamanho e o SHA-256 da cópia
+   em `runtime-binaries.json`. Prepare os sistemas em sequência para preservar
+   as entradas já registradas para a mesma versão.
+4. Revise o manifesto e, somente com a autorização, crie a tag
+   `runtime-v<versão do Cargo.toml>` e a release com os arquivos preparados.
+5. Baixe os arquivos da release sem login e confira tamanho e SHA-256 contra o
+   manifesto. Só então distribua o pacote com o manifesto atualizado; a ordem
+   inversa pode causar HTTP 404 para usuários.
+
+Não substitua um arquivo já publicado: pacotes distribuídos guardam o hash
+anterior. Publique correções em uma nova versão autorizada. O SHA-256 protege
+contra a troca do arquivo na release, mas não substitui uma assinatura digital.
+O binário não tem assinatura digital.
 
 ## Instalar num projeto
 
 ```bash
-orchestrator init            # alias de install (bin/orchestrator.js:95)
+orchestrator init            # alias de install, definido por mapCommand
 orchestrator install
 ```
 
@@ -24,7 +52,7 @@ O que o install faz, além de criar `.orchestrator/`: detecta os CLIs no PATH,
 sonda as flags que cada um aceita, gera os adaptadores por vendor, repara hooks
 e valida o resultado. A sequência está detalhada em `arquitetura.md`, camada 2.
 
-Opções que mudam o escopo (mapeadas em `bin/orchestrator.js:225-254`):
+Opções que mudam o escopo (mapeadas por `parseArgs` em `bin/orchestrator.js`):
 
 | Flag | Efeito |
 |---|---|
@@ -46,11 +74,10 @@ orchestrator repair
 orchestrator version --json
 ```
 
-`verify` encadeia três scripts (`Install-Orchestrator.ps1:229-249`). O
-`version --json` delega o fingerprint ao runtime Python
-(`bin/orchestrator.js:65-91`) e devolve `version`, `code_fingerprint`,
-`features`, `module_path` e `package_root` (`cli.py:64-83`) — é a forma de
-detectar um servidor MCP rodando código velho.
+`verify` valida a instalação. `orchestrator version` lê o arquivo `VERSION`.
+`version --json` consulta também a identidade do binário Rust e devolve
+`version`, `runtime_version` e `code_fingerprint`. Compare o fingerprint com o
+retornado por `orchestrator_handshake` para detectar um processo MCP antigo.
 
 ## Atualizar
 
@@ -78,26 +105,19 @@ da propagação (`Prune-OrchestratorProjectRegistry`,
 
 ```bash
 orchestrator run --prompt "<atividade com critérios de aceitação>"
-orchestrator run --prompt "..." --executor claude --validator claude
-orchestrator run --prompt "..." --loop bug
-orchestrator run --prompt "..." --dry-run
+orchestrator run --prompt "..." --executor codex --validator claude
+orchestrator run --background --prompt "..."
 ```
 
-Opções reais do comando `run` (`cli.py:114-166`): `--project`, `--profile`,
-`--max-iterations`, `--timeout`, `--planner`, `--executor`, `--validator`,
-`--manager-provider`, `--loop`, `--fake-agents`, `--json`, `--dry-run`,
-`--verbose/--quiet`.
+`run` aceita `--project`, `--max-iterations`, `--timeout`, `--planner`,
+`--executor`, `--validator`, `--json`, `--background`, `--no-queue` e `--scope` (repetível).
+`--profile balanced` e `--verbose` são aceitos por compatibilidade. Outros
+perfis e opções como `--loop`, `--dry-run` e `--fake-agents` são
+recusados explicitamente. Em primeiro plano, Ctrl+C cancela a tarefa e retorna
+130. Em segundo plano, `run` retorna após submeter a tarefa; use `task watch`
+para acompanhá-la.
 
-`--loop` aceita o id com ou sem o prefixo `loop-` e falha com exit 2 se o loop
-não existir (`cli.py:133-143`). Loops registrados em `planning/loops.py:68`:
-`bug`, `ui-probe`, `review`, `mvp`, `landing`, `conteudo`, `saas`, `research`.
-
-O comando sai com código 0 só quando a task termina `COMPLETED`
-(`cli.py:166`).
-
-Em Windows, o validador **codex** é problemático em sandbox; o próprio profile
-documenta o override automático para `danger-full-access`
-(`.orchestrator/agents/profiles/codex.json`, campo `notes`).
+Em Windows, o validador **codex** do runtime Rust é chamado pelo ai-host, não por uma CLI Codex local.
 
 ## Acompanhar uma task
 
@@ -108,21 +128,10 @@ orchestrator task logs <task_id>       # todos os eventos persistidos
 orchestrator task artifacts <task_id>  # saídas gravadas em disco
 ```
 
-Subcomandos existentes: `create`, `run`, `status`, `list`, `cancel`, `resume`,
-`logs`, `artifacts` (`cli.py:169-293`).
-
-`task status` devolve `id`, `status`, `iteration`, `last_score`, `plan`,
-`error` e `documentation_review`; para task em `QUEUED`, acrescenta
-`queue_position` e `blocked_by` (`tasks/service.py:453-473`).
-
-Efeito colateral útil: tanto `status` quanto `list` disparam a varredura de
-zumbis e a adoção de órfã (`tasks/service.py:366-369` e `456-460`). Fazer poll
-é, em si, parte da manutenção.
-
-Pelo MCP, o par equivalente é `orchestrator_status` e `orchestrator_events`. A
-resposta de status traz `next_poll_after_seconds` (`mcp/tools.py:623`), papel e
-modelo ativos, e uma lista dos últimos doze eventos resumidos
-(`mcp/tools.py:631-700`).
+Subcomandos disponíveis: `status`, `list`, `result`, `logs`, `artifacts`,
+`watch`, `cancel` e `resume`. Use `task watch <task_id>` para acompanhar até o
+fim. Para automação, use `--json` nas consultas em vez de analisar a saída de
+texto. Pelo MCP, consulte `orchestrator_status` e `orchestrator_events`.
 
 ## Cancelar
 
@@ -130,16 +139,8 @@ modelo ativos, e uma lista dos últimos doze eventos resumidos
 orchestrator task cancel <task_id>
 ```
 
-O cancelamento não é só uma marca no banco: `TaskService.cancel`
-(`tasks/service.py:381`) mata as árvores de processo dos CLIs vivos
-(`kill_active`, `agents/process.py:392`), transiciona para `CANCELLED`,
-persiste o episódio quando a task já tinha começado a executar, e destrava a
-fila do workspace (`tasks/service.py:432-438`).
-
-Duas proteções impedem que um loop já em andamento ressuscite a task:
-`TaskRepository.save` não sobrescreve estado terminal
-(`tasks/repository.py:192-204`) e `transition` aborta com `CancelledError` se
-um cancel concorrente venceu a corrida (`tasks/repository.py:246-280`).
+O runtime Rust registra o cancelamento como `CANCELLED`. Se outro processo
+estiver executando a tarefa, ele detecta o cancelamento no próximo passo.
 
 ## Retomar
 
@@ -147,67 +148,39 @@ um cancel concorrente venceu a corrida (`tasks/repository.py:246-280`).
 orchestrator task resume <task_id>
 ```
 
-`resume` só age em task não-terminal (`tasks/service.py:739-743`; `can_resume`
-em `tasks/state_machine.py:146`). Task em `WAITING_FOR_USER` volta ao pipeline
-completo por `ANALYZING` (`tasks/state_machine.py:121-128`), preservando a
-resposta do usuário registrada em `task.analysis`
-(`tasks/service.py:803-818`).
-
-Pelo MCP existe também `orchestrator_message`, para enviar a decisão do usuário
-a uma task parada (`mcp/server.py:193-195`).
+Use `resume` para uma tarefa interrompida, pausada por indisponibilidade do
+ai-host ou à espera de uma resposta. Para enviar a resposta pela CLI, use
+`orchestrator task resume <task_id> --message "..."`. Pelo MCP, use
+`orchestrator_message`.
 
 ## Servidor MCP
 
 ```bash
 orchestrator mcp serve                 # stdio, o transporte padrão
-orchestrator mcp serve --transport http --host 127.0.0.1 --port 8765
-orchestrator mcp status
-orchestrator mcp doctor
-orchestrator cursor configure
-orchestrator cursor verify
+orchestrator health
 orchestrator agents --json
 ```
 
-`mcp doctor` responde se o SDK `mcp` está instalado, a saúde do workspace, os
-prompts registrados e o nome do servidor (`mcp/server.py:305-319`).
-
-Bind fora de localhost exige `ORCHESTRATOR_MCP_ALLOW_REMOTE=1`, senão o
-processo sai com código 2 (`mcp/server.py:268-275`).
+Ainda indisponíveis: `task create`, `task run`, `mcp serve --transport http`,
+`mcp status`, `mcp doctor` e `cursor configure`, `verify` e `print-config`.
+Esses comandos saem com código 5 sem iniciar o runtime. A configuração MCP
+existente por stdio continua funcionando.
 
 ## Quando parece travado
 
-Estados longos são normais. O que observar, em ordem:
+Se a tarefa parece parada, confira nesta ordem:
 
-1. **O estado sozinho não diz nada.** `SELECTING_AGENTS` tem teto de 180 s
-   (`tasks/service.py:122`), mas `EXECUTING` pode legitimamente durar até
-   `agent_timeout_by_role.executor` (2400 s por padrão) e `VALIDATING` até
-   1200 s.
-2. **Procure heartbeat.** Cada `agent_progress` traz `elapsed_s` e `pid`
-   (`tasks/service.py:2764-2775`) e é persistido, não só ecoado. Sem
-   `agent_progress` há mais de uma cadência (20 s para sessão bloqueante, 30 s
-   para MCP), suspeite.
-3. **Veja se a task está apenas na fila.** `status` de task `QUEUED` traz
-   `blocked_by` e `queue_position`. Ela não está travada: está esperando o
-   workspace.
-4. **Confira o lock.** `.orchestrator/runtime/locks/workspace.write.lock` guarda
-   o PID dono. Lock de PID morto é reivindicado automaticamente
-   (`execution/locks.py:49-71`); lock de processo vivo significa que outra task
-   está mesmo escrevendo.
-5. **Watchdog de silêncio.** Agente sem nenhum byte de saída **e** sem tocar no
-   workspace por `agent_no_output_timeout_s` é morto, e o stderr recebe o
-   marcador `[NO-OUTPUT-WATCHDOG]` (`agents/process.py:365-374`). Achou esse
-   marcador no artefato: o agente estava pendurado, não trabalhando.
-6. **Fail-fast de infra.** O marcador `[INFRA-FAIL-FAST]` no stderr
-   (`agents/process.py:375-381`) indica sandbox do Windows recusando spawn
-   (erro 740) ou ritual de multi-agente travado. Nesse caso o runtime rotaciona
-   o agente, não insiste.
-7. **Quarentena de agente.** Três runs consecutivos falhando em menos de 30 s
-   cada, dentro de uma janela de 6 h, tiram o agente das rotações
-   (`tasks/service.py:2324-2362`). Binário vivo com serviço morto é a causa
-   típica.
-8. **Não cancele por impaciência.** Cancelar descarta o trabalho já pago e é a
-   principal causa de task perdida registrada na memória do projeto. Antes,
-   rode `task status` e `task logs`.
+1. Rode `orchestrator task status <task_id>` para ver o estado, o estágio ativo
+   e a cadeia de subtarefas. Se estiver em `QUEUED`, confira `blocked_by` e
+   `queue_position` antes de investigar a execução.
+2. Use `orchestrator task watch <task_id> --verbose` para acompanhar o progresso
+   e os sinais de vida. `orchestrator task logs <task_id>` mostra os eventos
+   persistidos.
+3. Se a tarefa pausou por indisponibilidade do ai-host, confira
+   `orchestrator health`. Quando o serviço voltar, use `task resume <task_id>`.
+4. Se estiver em `WAITING_FOR_USER`, envie a resposta com `task resume <task_id>
+   --message "..."`. Se realmente precisar interromper o trabalho, use
+   `task cancel <task_id>`.
 
 ## Onde olhar cada evidência
 
@@ -227,4 +200,4 @@ orchestrator uninstall
 ```
 
 Encaminha para `scripts/Uninstall-Orchestrator.ps1` pelo mesmo caminho de
-instalador (`bin/orchestrator.js:137-146` e `372`).
+instalador (`main` e `runInstaller` em `bin/orchestrator.js`).

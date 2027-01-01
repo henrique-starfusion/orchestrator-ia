@@ -27,6 +27,7 @@ $env:ORCHESTRATOR_SKIP_PACKAGE_SYNC = '1'
 $packageRoot = Get-TestRepoRoot
 $installer = Join-Path (Get-TestScriptsRoot) 'Install-Orchestrator.ps1'
 $propagate = Join-Path (Get-TestScriptsRoot) 'Propagate-OrchestratorUpdate.ps1'
+$projA = $projB = $discRoot = $packageCopy = $null
 
 try {
     # AC1: register on install
@@ -67,19 +68,36 @@ try {
         -not (Test-IsOrchestratorPackageWorkspace -ProjectPath $projA -PackageRoot $packageRoot)
     ) 'consumidor nao e workspace do pacote'
 
-    # AC4: --no-propagate no update do pacote
+    # AC4: --no-propagate no update do workspace de uma copia do pacote
+    $packageCopy = New-TestProjectDirectory
+    foreach ($entry in @('bin', 'scripts', 'package', 'VERSION', 'package.json')) {
+        Copy-Item -LiteralPath (Join-Path $packageRoot $entry) -Destination $packageCopy -Recurse
+    }
+    Invoke-TestInstall -ProjectPath $packageCopy -PackageRoot $packageCopy -ExtraParams @{
+        SkipAgentProbes = $true
+        SkipTools = $true
+    } | Out-Null
+    Assert-True (Test-IsOrchestratorPackageWorkspace -ProjectPath $packageCopy -PackageRoot $packageCopy) 'copia e workspace do pacote'
+
     Set-Content -LiteralPath (Join-Path $projB '.orchestrator\VERSION') -Value '0.4.0' -Encoding UTF8
     Register-OrchestratorProject -ProjectPath $projB -Version '0.4.0' | Out-Null
-    & $installer `
+    $copyInstaller = Join-Path $packageCopy 'scripts\Install-Orchestrator.ps1'
+    $updateOutput = & $copyInstaller `
         -Command update `
-        -ProjectPath $packageRoot `
-        -PackageRoot $packageRoot `
+        -ProjectPath $packageCopy `
+        -PackageRoot $packageCopy `
         -SkipAgentUpdates `
+        -SkipAgentProbes `
+        -SkipTools `
         -SkipGlobalTools `
         -NonInteractive `
         -CursorMcpScope project `
         -NoPropagate `
-        -Force | Out-Null
+        -Force 6>&1
+    $updateExit = $LASTEXITCODE
+    $updateOutput | ForEach-Object { Write-Host $_ }
+    Assert-True ($updateExit -eq 0) 'update da copia do pacote conclui com sucesso'
+    Assert-True (($updateOutput -join "`n") -match '\[INFO\] Propagacao ignorada') 'update da copia confirma que ignorou a propagacao'
     $bVer3 = Read-WorkspaceVersion -ProjectPath $projB
     Assert-True ($bVer3 -eq '0.4.0') '--no-propagate impede leva'
 
@@ -91,11 +109,14 @@ try {
     $found = Find-OrchestratorProjects -Roots @($discRoot)
     Assert-True ($found -contains (Resolve-Path $hidden).Path) 'discover encontra .orchestrator aninhado'
 
-    Remove-TestProjectDirectory -Path $projA
-    Remove-TestProjectDirectory -Path $projB
-    Remove-TestProjectDirectory -Path $discRoot
 }
 finally {
+    foreach ($fixture in @($projA, $projB, $discRoot, $packageCopy)) {
+        if ($fixture) { Remove-TestProjectDirectory -Path $fixture }
+    }
+    if ($packageCopy) {
+        Assert-True (-not (Test-Path -LiteralPath $packageCopy)) 'copia temporaria do pacote removida'
+    }
     Remove-Item Env:ORCHESTRATOR_PROJECTS_REGISTRY -ErrorAction SilentlyContinue
     Remove-Item Env:ORCHESTRATOR_SKIP_PACKAGE_SYNC -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $registryFile) {

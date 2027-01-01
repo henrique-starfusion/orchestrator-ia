@@ -21,11 +21,14 @@ Duas camadas:
 | Camada | Papel | Status |
 |---|---|---|
 | **Installer** | Instala/atualiza `.orchestrator/`, detecta agentes, adaptadores | implementado |
-| **Runtime** | Executa o ciclo multiagente com SQLite, gates e evidências | implementado (MVP) |
+| **Runtime** | Executa o ciclo multiagente com SQLite, gates e evidências | Rust, sem fallback para Python |
+
+Para acessar modelos, configure o ai-host em `~/.orchestrator-ia/ai-host.env`. O pacote inclui as fontes Rust e o manifesto de download, que ainda não lista binários publicados. Use `orchestrator runtime install` para baixar um binário verificado quando disponível ou compilar com Cargo. Use `--download` para exigir o download, `--build` para compilar ou `--from <arquivo>` para instalar um binário local compatível. Veja a [referência da CLI](docs/cli-reference.md).
+
+Ainda indisponíveis na CLI Rust: `task create`, `task run`, MCP por HTTP, `mcp status`, `mcp doctor` e `cursor configure`, `verify` e `print-config`.
 
 ```bash
-orchestrator install                 # nucleo do workspace
-orchestrator cursor configure        # MCP + rule no Cursor
+orchestrator install                 # nucleo do workspace e configuração MCP
 orchestrator mcp serve               # tools MCP para o chat
 orchestrator run --prompt "..."      # tarefa real (CLI)
 ```
@@ -533,7 +536,13 @@ seguida); e falta de recurso da máquina disparava uma reinstalação que **tamb
 não conseguia nascer**. Quando o remédio custa cinco minutos, "não foi o CLI"
 precisa ser uma resposta possível.
 
-### Mais de uma task por projeto (0.4.74+)
+### Mais de uma tarefa por projeto
+
+O runtime Rust enfileira tarefas por ordem de chegada quando o projeto está
+ocupado. O paralelismo por escopo descrito abaixo pertence ao runtime Python
+legado; `orchestrator run` recusa `--scope`.
+
+#### Histórico: paralelismo por escopo no Python (0.4.74+)
 
 Até a 0.4.73 o projeto era serializado por inteiro: uma task ativa, as outras em
 `QUEUED`, e a segunda esperando 25 a 40 min. Mas o que precisa ser exclusivo não é
@@ -542,13 +551,8 @@ o projeto — é o **código**. Duas tasks em pastas diferentes nunca se atrapal
 Agora `max_parallel_tasks` (3 no template) é o teto, e o **escopo de arquivos**
 decide quem entra:
 
-```bash
-orchestrator run --prompt "corrigir paginação" --scope src/api --scope tests/api
-```
-
-Sem `--scope`, o escopo sai dos caminhos que o próprio pedido nomeia e que existem
-no projeto. Pedido que não nomeia caminho nenhum fica **sem** escopo — e sem
-escopo a task serializa, exatamente como antes.
+No runtime Python legado, o escopo podia ser informado explicitamente ou inferido
+dos caminhos existentes citados no pedido. Sem escopo, a execução era serializada.
 
 Três regras carregam o desenho:
 

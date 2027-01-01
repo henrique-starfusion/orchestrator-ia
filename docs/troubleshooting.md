@@ -123,20 +123,36 @@ eles apenas expunham a repetição do critério impossível.
 ```bash
 orchestrator status
 orchestrator verify
-orchestrator mcp doctor
-orchestrator cursor verify
+orchestrator health
 ```
 
-### MCP / Cursor
+### Runtime Rust e MCP
+
+O runtime é Rust, sem fallback para Python. Para tarefas e consultas que
+usam modelos, configure o ai-host em `~/.orchestrator-ia/ai-host.env`.
 
 | Sintoma | Ação |
 |---|---|
-| Tools MCP ausentes no chat | `orchestrator cursor configure` e reiniciar Cursor |
-| `mcp` Python ausente | `pip install -e runtime/` (inclui `mcp>=1.6,<2`) |
-| Runtime unavailable | `orchestrator install` no projeto; checar `.orchestrator/` |
-| HTTP bind recusado | use `127.0.0.1` ou `ORCHESTRATOR_MCP_ALLOW_REMOTE=1` |
-| `Unexpected token '[heartbeat]'` / `transport_error` | stdout poluido no stdio; atualize o runtime (heartbeat em stderr) e **reload Cursor** |
-| Log `[error] INFO Processing request` + `undefined` | Cosmetico: Cursor trata stderr como erro; conexao OK se houver `Successfully connected` |
+| Código 4: executável não encontrado | Execute `orchestrator runtime install` e confira `orchestrator runtime status`. Se `ORCHESTRATOR_RUNTIME_BIN` estiver definido, corrija-o ou remova-o para usar a busca padrão. |
+| `runtime install --download`: nenhum binário publicado | Use `runtime install --build` com Cargo ou `runtime install --from <arquivo>` com um binário local compatível. |
+| Falha de rede, prazo ou HTTP 404 no download | Confira a conexão e a disponibilidade do arquivo na release. A instalação anterior é preservada. |
+| Tamanho ou SHA-256 divergente | O arquivo foi rejeitado antes de ser executado. Não ignore a divergência; confira a release e o manifesto do pacote. |
+| Código 4: tarefa pausada por falta de resposta do ai-host | Confira `orchestrator health` e retome com `orchestrator task resume` quando o ai-host voltar. |
+| Código 5: comando indisponível | `task create`, `task run`, MCP por HTTP, `mcp status`, `mcp doctor` e `cursor configure`, `verify` e `print-config` ainda não estão disponíveis. Use MCP por stdio. |
+| Ferramentas MCP ausentes no chat | Confira a configuração stdio e reinicie o cliente. Compare `version --json` com `orchestrator_handshake` para verificar o binário. |
+| Banco anterior à versão 0.4.88 | Na pasta do projeto, execute `orchestrator update` para migrar ao atualizar a versão do workspace. A conversão ainda precisa de Python 3.11 ou superior. |
+
+Se a versão do workspace já estiver atual mas o banco ainda for antigo, `update`
+não reaplica as migrações. Faça uma cópia de segurança do banco e execute, a
+partir da raiz do pacote em PowerShell (ajuste o caminho do workspace):
+
+```powershell
+$projeto = (Resolve-Path '../meu-projeto').Path
+& ./package/migrations/0.4.86-to-0.4.87.ps1 -ProjectPath $projeto
+if ($LASTEXITCODE -ne 0) { throw 'Falha na primeira migração' }
+& ./package/migrations/0.4.87-to-0.4.88.ps1 -ProjectPath $projeto
+if ($LASTEXITCODE -ne 0) { throw 'Falha na segunda migração' }
+```
 
 ```bat
 orchestrator-ia.bat status -ProjectPath C:\dev\projeto
@@ -339,6 +355,9 @@ livre e limites de processo.
 ---
 
 ## 0.4.71 — `orchestrator run` recusa `--prompt`
+
+> Histórico do runtime Python. No runtime Rust, `version --json` identifica o
+> executável; compare `code_fingerprint` com `orchestrator_handshake`.
 
 **Sintoma:**
 
@@ -547,7 +566,7 @@ aplicava: nem o do papel, nem o `agent_no_output_timeout_s`, nem o teto da task.
 
 ```bash
 orchestrator task status <task_id>   # mesmo estado, updated_at antigo
-orchestrator version --json          # fingerprint + features do runtime
+orchestrator version --json          # apenas no runtime Python legado: fingerprint + features
 ```
 
 Se `stdin_written_after_readers` **não** estiver na lista `features` de

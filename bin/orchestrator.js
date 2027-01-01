@@ -4,7 +4,7 @@
 /**
  * CLI @starfusion/orchestrator
  *   Instalador  → PowerShell (Install-Orchestrator.ps1)
- *   Runtime     → Python (orchestrator_runtime)
+ *   Runtime     → Rust (orchestrator-runtime-rs)
  */
 
 const { spawnSync } = require('child_process');
@@ -14,7 +14,7 @@ const os = require('os');
 
 const packageRoot = path.resolve(__dirname, '..');
 const installScript = path.join(packageRoot, 'scripts', 'Install-Orchestrator.ps1');
-const runtimeSrc = path.join(packageRoot, 'runtime', 'src');
+const { runtimeCommands, runRuntime, printRuntimeVersion } = require('./runtime');
 
 function printHelp() {
   const help = `
@@ -28,22 +28,28 @@ Installer:
   (install/update atualizam CLIs de agentes por padrão; opt-out: --skip-agent-updates)
   (update no pacote propaga para projetos registrados; opt-out: --no-propagate; --discover)
 
-Runtime (persistente):
+Disponível no runtime em Rust:
   orchestrator run --prompt "..."
-  orchestrator task create|run|status|list|cancel|resume|logs|artifacts
-  orchestrator server [--workspace <path>] [--port <n>|--pipe <name>]
-
-MCP / Cursor (front controller):
-  orchestrator mcp serve [--transport stdio|http]
-  orchestrator cursor configure|verify|print-config
+  orchestrator task list|status|result|logs|artifacts|watch|cancel|resume
+  orchestrator resume|cancel <id>   # atalhos para task resume e task cancel
+  orchestrator server [--workspace <path>] [--port <n>]
+  orchestrator mcp serve [--transport stdio]
   orchestrator agents [--json]
-
+  orchestrator health
+  orchestrator runtime install [--download | --build | --from <arquivo>]
+  orchestrator runtime status
   orchestrator version [--json]   # versão + fingerprint (detecta MCP stale)
+
+Ainda não disponível no runtime em Rust:
+  orchestrator task create|run
+  orchestrator mcp serve --transport http
+  orchestrator mcp status|doctor
+  orchestrator cursor configure|verify|print-config
 
 Exemplos:
   orchestrator init
   orchestrator legacy cleanup --legacy-cleanup-mode safe
-  orchestrator cursor configure
+  orchestrator mcp serve
   orchestrator run --prompt "Crie modulo soma com testes e docs"
 `.trim();
   console.log(help);
@@ -63,47 +69,13 @@ function printVersion(asJson) {
     console.log(version);
     return;
   }
-  // Delega fingerprint ao runtime Python (fonte canônica).
-  const py = findPython();
-  if (!py) {
-    console.log(JSON.stringify({ version, code_fingerprint: null, error: 'python_missing' }));
-    return;
-  }
-  const env = {
-    ...process.env,
-    PYTHONPATH: runtimeSrc + (process.env.PYTHONPATH ? path.delimiter + process.env.PYTHONPATH : ''),
-    PYTHONUTF8: '1',
-    PYTHONIOENCODING: 'utf-8',
-  };
-  const result = spawnSync(
-    py.cmd,
-    [...py.prefix, '-m', 'orchestrator_runtime', 'version', '--json'],
-    { encoding: 'utf8', windowsHide: true, env, cwd: packageRoot },
-  );
-  if (result.status === 0 && result.stdout) {
-    process.stdout.write(result.stdout);
-    return;
-  }
-  console.log(JSON.stringify({
-    version,
-    package_root: packageRoot,
-    runtime_src: runtimeSrc,
-    error: (result.stderr || 'version_json_failed').trim(),
-  }));
+  return printRuntimeVersion(version);
 }
 
 function mapCommand(raw) {
   if (!raw || raw === 'init' || raw === 'i') return 'install';
   if (raw === 'upgrade') return 'update';
   return raw;
-}
-
-function isRuntimeCommand(command, argv) {
-  if (command === 'run') return true;
-  if (command === 'task') return true;
-  if (command === 'server') return true;
-  // `orchestrator task ...` when parse puts task as command
-  return false;
 }
 
 function parseArgs(argv) {
@@ -132,14 +104,14 @@ function parseArgs(argv) {
   if (first === '-V' || first === '--version' || first === 'version') {
     out.command = 'version';
     args.shift();
-    out.versionJson = args.includes('--json');
+    out.versionJson = args.slice(0, args.includes('--') ? args.indexOf('--') : args.length).includes('--json');
     return out;
   }
 
   const known = new Set([
     'init', 'i', 'install', 'verify', 'update', 'upgrade', 'repair', 'uninstall',
     'status', 'analyze', 'skills', 'global-tools', 'route', 'dispatch', 'legacy',
-    'run', 'task', 'server', 'tools', 'mcp', 'cursor', 'agents', 'version',
+    'run', 'task', 'resume', 'cancel', 'server', 'tools', 'mcp', 'cursor', 'agents', 'health', 'version', 'runtime',
   ]);
 
   if (known.has(first) || !first.startsWith('-')) {
@@ -161,21 +133,8 @@ function parseArgs(argv) {
     }
   }
 
-  // Runtime: preserve remaining args almost as-is
-  if (out.command === 'run' || out.command === 'task' || out.command === 'server' || out.command === 'tools'
-      || out.command === 'mcp' || out.command === 'cursor' || out.command === 'agents') {
+  if (out.command === 'runtime' || runtimeCommands.has(out.command)) {
     out.runtimeArgs = args;
-    // still extract --project for logging
-    for (let i = 0; i < args.length; i += 1) {
-      if (args[i] === '--project' || args[i] === '-ProjectPath') {
-        out.projectPath = path.resolve(args[i + 1] || process.cwd());
-        break;
-      }
-      if (args[i].startsWith('--project=')) {
-        out.projectPath = path.resolve(args[i].slice('--project='.length));
-        break;
-      }
-    }
     return out;
   }
 
@@ -308,84 +267,6 @@ function findPowerShell() {
   return null;
 }
 
-function findPython() {
-  // bug-082 — o MCP morria no boot ("No module named 'typer'") quando o
-  // `python` do PATH não era o venv do runtime: clientes MCP (claude/kimi)
-  // spawnavam o servidor com o ambiente deles, o launcher pegava qualquer
-  // python do PATH (sem deps) e o servidor morria instantaneamente — ZERO
-  // tools orchestrator_* disponíveis, causa raiz da não-adoção do subagente.
-  // O venv do runtime tem todas as deps: preferir ele antes de qualquer PATH.
-  const venvPy = process.platform === 'win32'
-    ? path.join(packageRoot, 'runtime', '.venv', 'Scripts', 'python.exe')
-    : path.join(packageRoot, 'runtime', '.venv', 'bin', 'python');
-  if (fs.existsSync(venvPy)) {
-    const probe = spawnSync(venvPy, ['--version'], { encoding: 'utf8', windowsHide: true });
-    if (probe.status === 0) return { cmd: venvPy, prefix: [] };
-  }
-  // Prefer `python`/`python3` before Windows `py`: the launcher may default to a
-  // free-threaded build (e.g. 3.14t) that breaks wheels like pydantic_core.
-  const candidates = process.platform === 'win32'
-    ? ['python', 'python3', 'py']
-    : ['python3', 'python'];
-  for (const name of candidates) {
-    const args = name === 'py' ? ['-3', '--version'] : ['--version'];
-    const probe = spawnSync(name, args, { encoding: 'utf8', windowsHide: true });
-    if (probe.status === 0) return { cmd: name, prefix: name === 'py' ? ['-3'] : [] };
-  }
-  return null;
-}
-
-function runRuntime(parsed) {
-  const py = findPython();
-  if (!py) {
-    console.error('[ERRO] Python 3.11+ nao encontrado (necessario para o runtime).');
-    process.exit(4);
-  }
-
-  const env = {
-    ...process.env,
-    PYTHONPATH: runtimeSrc + (process.env.PYTHONPATH ? path.delimiter + process.env.PYTHONPATH : ''),
-    PYTHONUTF8: '1',
-    PYTHONIOENCODING: 'utf-8',
-  };
-
-  const args = [...py.prefix, '-m', 'orchestrator_runtime'];
-  if (parsed.command === 'run') {
-    args.push('run', ...parsed.runtimeArgs);
-  } else if (parsed.command === 'task') {
-    args.push('task', ...parsed.runtimeArgs);
-  } else if (parsed.command === 'server') {
-    args.push('server', ...parsed.runtimeArgs);
-  } else if (parsed.command === 'mcp') {
-    args.push('mcp', ...parsed.runtimeArgs);
-  } else if (parsed.command === 'cursor') {
-    args.push('cursor', ...parsed.runtimeArgs);
-  } else if (parsed.command === 'agents') {
-    args.push('agents', ...parsed.runtimeArgs);
-  } else if (parsed.command === 'tools') {
-    // tools install <id> → still PowerShell global-tools for now unless id given
-    console.error('[INFO] Use: orchestrator global-tools   ou   orchestrator install --init-tools');
-    console.error('[INFO] Tools opt-in: openwolf/graphify via --init-tools; MCPs via --global-tools');
-    process.exit(0);
-  }
-
-  console.log(`[orchestrator] runtime: ${runtimeSrc}`);
-  console.log(`[orchestrator] projeto: ${parsed.projectPath}`);
-  console.log(`[orchestrator] comando: ${parsed.command}`);
-
-  const result = spawnSync(py.cmd, args, {
-    stdio: 'inherit',
-    windowsHide: true,
-    env,
-    cwd: parsed.projectPath,
-  });
-  if (result.error) {
-    console.error(`[ERRO] Falha ao iniciar Python: ${result.error.message}`);
-    process.exit(1);
-  }
-  process.exit(result.status === null ? 1 : result.status);
-}
-
 function runInstaller(parsed) {
   if (!fs.existsSync(installScript)) {
     console.error('[ERRO] Pacote incompleto: scripts/Install-Orchestrator.ps1 ausente.');
@@ -440,23 +321,9 @@ function main() {
     process.exit(0);
   }
 
-  if (parsed.command === 'version') {
-    printVersion(Boolean(parsed.versionJson));
-    process.exit(0);
-  }
-
-  if (
-    isRuntimeCommand(parsed.command)
-    || parsed.command === 'run'
-    || parsed.command === 'task'
-    || parsed.command === 'server'
-    || parsed.command === 'mcp'
-    || parsed.command === 'cursor'
-    || parsed.command === 'agents'
-  ) {
-    runRuntime(parsed);
-    return;
-  }
+  if (parsed.command === 'version') return printVersion(parsed.versionJson);
+  if (parsed.command === 'runtime') return require('./runtime-install').runRuntimeManagement(parsed.runtimeArgs);
+  if (runtimeCommands.has(parsed.command)) return runRuntime(parsed);
 
   runInstaller(parsed);
 }

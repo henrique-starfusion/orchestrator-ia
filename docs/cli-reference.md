@@ -11,22 +11,48 @@ A partir de **0.2.0**, a CLI tem duas camadas:
 | Camada | Comandos | Backend |
 |---|---|---|
 | Installer | `install`, `update`, `verify`, `repair`, `uninstall`, `status`, `route`, `dispatch`, `global-tools` | PowerShell |
-| Runtime | `run`, `task *` | Python (`orchestrator_runtime`) |
-| Engine Server | `server` | Python HTTP/WebSocket em loopback |
-| MCP / Cursor | `mcp serve\|status\|doctor`, `cursor configure\|verify\|print-config` | Python |
+| Runtime | `run`, `task list/status/result/logs/artifacts/watch/cancel/resume`, `agents`, `health` | Rust |
+| Gerenciamento do runtime | `runtime install`, `runtime status` | Node |
+| Engine Server | `server` | Rust, HTTP/WebSocket local |
+| MCP | `mcp serve` (stdio) | Rust |
+
+O runtime usa o ai-host configurado em `~/.orchestrator-ia/ai-host.env` para acessar modelos. Não há fallback para Python. A CLI procura o binário em `ORCHESTRATOR_RUNTIME_BIN`, em `runtime-rs/target/release` do pacote e em `~/.orchestrator-ia/bin`, nessa ordem. Um caminho explícito inválido interrompe a busca. No clone, compile com `cargo build --release` em `runtime-rs`. O nome é `orchestrator-runtime-rs` (`.exe` no Windows).
 
 ---
+
+## Instalar e conferir o runtime em Rust
+
+```sh
+orchestrator runtime install --build
+orchestrator runtime status
+```
+
+O pacote inclui `Cargo.toml`, `Cargo.lock` e as fontes do runtime. Sem opção,
+`runtime install` baixa o binário quando o manifesto do pacote lista um para a
+versão, o sistema e a arquitetura atuais; caso contrário, tenta compilar se
+houver Cargo. `--download` exige um binário publicado. O manifesto inicial
+não lista nenhum. O download usa HTTPS e confere tamanho e SHA-256 antes de
+executar o arquivo. Falha de download não faz o comando tentar compilar.
+
+`--build` usa Cargo em uma pasta temporária e pode baixar dependências de
+compilação. `--from <arquivo>` instala um executável local, sem baixar nada.
+Nos três casos, o comando confere a versão do binário contra `Cargo.toml` antes
+da troca e preserva a configuração do ai-host. Reinicie os clientes MCP após a troca.
+O código 4 indica que não há binário publicado quando o download é exigido, ou
+que também não há Cargo no modo automático. Argumentos inválidos retornam 2.
+
+`runtime status` mostra caminho, versão, impressão digital e estado da configuração
+do ai-host, sem revelar seus valores. Se você usa `get.ps1` e não tem `orchestrator`
+no PATH, use o comando com `node` e o caminho do pacote mostrado pelo instalador.
 
 ## MCP / Cursor
 
 ```bash
 orchestrator mcp serve --transport stdio
-orchestrator mcp serve --transport http --host 127.0.0.1 --port 8765
-orchestrator mcp doctor
-orchestrator cursor configure
-orchestrator cursor verify
-orchestrator cursor print-config
+orchestrator health
 ```
+
+`task create`, `task run`, MCP por HTTP, `mcp status`, `mcp doctor` e `cursor configure`, `verify` e `print-config` ainda não estão disponíveis no runtime Rust. Esses comandos saem com código 5; com `--json`, stdout contém `error: not_available` e `command`. Configurações MCP existentes com `mcp serve` ou `mcp serve --transport stdio` continuam funcionando.
 
 Installer: Cursor MCP do **projeto** roda por padrão em `init`/`install`/`update` (`--cursor-mcp-scope project`). Use `--cursor-mcp-scope user|both` para também gravar `~/.cursor/mcp.json`.
 
@@ -63,8 +89,7 @@ shutdown é recusado enquanto houver trabalho ativo.
 
 ```bash
 orchestrator run --prompt "Crie modulo soma com testes e docs"
-orchestrator task create --prompt "..."
-orchestrator task run <id>
+orchestrator run --background --prompt "..."
 orchestrator task status <id>
 orchestrator task list
 orchestrator task cancel <id>
@@ -73,15 +98,51 @@ orchestrator task logs <id>
 orchestrator task artifacts <id>
 ```
 
-Opções comuns: `--project`, `--profile`, `--max-iterations`, `--timeout`, `--planner`, `--executor`, `--validator`, `--manager-provider`, `--fake-agents` (CI), `--json`, `--dry-run`.
+`orchestrator resume <id>` e `orchestrator cancel <id>` são atalhos para
+`orchestrator task resume <id>` e `orchestrator task cancel <id>`.
 
-Desde 0.4.88, `task status` mostra a cadeia de estágios do laço: em texto, uma
-linha por estágio (`posição. estágio: ESTADO`), com `→` no que está executando e
-`(tentativa N)` quando houve retentativa. Quando o pedido casa com um laço, cada
-ETAPA declarada por ele vira uma linha do estágio `execute` e a saída em texto
-mostra o texto da etapa depois do estado. Em JSON, os campos `chain` (lista
-completa, com dependência, relógio, `agent_run_id` e o `payload` de cada etapa) e
-`current_stage`.
+Opções de `run`: `--project`, `--max-iterations`, `--timeout`, `--planner`, `--executor`, `--validator`, `--json`, `--background`, `--no-queue` e `--scope <caminho>` (repetível). A CLI aceita `--profile balanced` e `--verbose` por compatibilidade; outros perfis e opções como `--dry-run`, `--loop` e `--fake-agents` são recusados.
+
+```bash
+orchestrator run --background --scope src/auth --scope docs --prompt "Documente a autenticação em docs"
+```
+
+Cada caminho deve ser relativo à raiz do projeto. Caminhos absolutos, letras de unidade, segmentos `..` e valores vazios são recusados antes de criar a tarefa. O caminho não precisa existir.
+
+No runtime Rust, inclua `"max_parallel_tasks": 2` no objeto existente em `.orchestrator/config/policies.json`. Em um projeto com as pastas `src` e `docs`, execute:
+
+```sh
+orchestrator run --background --scope src --prompt "Revise as mensagens de erro em src"
+orchestrator run --background --scope docs --prompt "Atualize o guia de contribuição em docs"
+```
+
+Se ambas ainda estiverem em execução, podem rodar juntas porque os escopos declarados são disjuntos. Uma tarefa sem escopo declarado roda sozinha. Sem a chave, ou com valor `1`, a fila continua serial. No teto `1`, o motivo da espera na fila é `project_limit`, com ou sem escopo declarado.
+
+As suítes de base e de cada volta são executadas por uma tarefa de cada vez no projeto. Use `orchestrator task status <id> --text` ou `orchestrator task watch <id>` para ver a espera e a tarefa que bloqueia. Em JSON, `wait_reason` distingue `test_suites` (trava ocupada) de `neighbor_writing` (espera antes de repetir uma suíte). A espera pode ser cancelada e conta no prazo total da tarefa, mas não no prazo da suíte. Uma falha nova sob possível interferência de outra tarefa pode ser repetida uma vez. O `run` em primeiro plano identifica a repetição e mostra seu resultado; se a falha persistir, continua bloqueante. A gravação do identificador de quem detém a trava é informativa: se falhar, a suíte ainda roda sob a trava. A comparação registra se a base foi coletada durante a escrita de uma vizinha.
+
+`task status` e `task result` mostram `scope` e `scope_origin` em JSON (padrão) ou uma linha de escopo com `--text`. A origem é `declared`, `inferred` ou `unknown`. As ferramentas de edição recusam escritas cujo caminho resolvido esteja fora do escopo declarado; o escopo inferido não limita escritas. O shell não é bloqueado nem revertido. Desvios detectados pelo Git são avisados na saída do comando para o agente, no status, no resultado e ao validador, sem reprovação automática. Essa detecção não cobre arquivos ignorados pelo Git.
+
+### Decidir sobre o escopo
+
+Se o executor ou corretor informar `scope_needed` com caminhos válidos fora do escopo, a tarefa espera uma decisão sem gastar a volta. `run`, `task status` e `task result` mostram a pergunta, as opções e os caminhos (`scope_paths` em JSON). A resposta retoma o plano e os arquivos já alterados, sem renovar o prazo. Também é possível cancelar a tarefa durante a espera.
+
+Exigir ou citar um caminho no pedido não amplia o escopo. Declare-o com `--scope` ou aprove a ampliação quando a tarefa perguntar. O exemplo em PowerShell exige um índice na raiz, mas inicialmente só declara `src/`.
+
+```powershell
+orchestrator run --scope src --prompt "Crie src/a.txt e gere também um índice na raiz do projeto."
+$taskId = Read-Host 'ID da tarefa exibido pelo run'
+orchestrator task status $taskId --text
+$resposta = Read-Host 'Ampliar o escopo ou Manter o escopo'
+orchestrator task resume $taskId --message $resposta
+```
+
+Só `Ampliar o escopo` acrescenta os caminhos, sem distinguir maiúsculas de minúsculas nem espaços nas pontas. `Manter o escopo` ou outro texto não muda o escopo. A resposta chega ao executor e ao validador. O validador não exige a parte recusada, que é listada no relatório final. Se o agente voltar a pedir apenas caminhos já recusados e tiver feito alterações, a tarefa segue para testes e validação. Sem alterações, termina como `INCOMPLETE`. Caminhos diferentes podem motivar outra pergunta, até o limite de duas perguntas de escopo por tarefa.
+
+No runtime Rust, `orchestrator task result <id>` inclui `changed_files` para tarefas canceladas, inclusive quando o executor caiu ou recebeu Ctrl+C em primeiro plano depois de escrever, mas antes de responder. Se o ponto de retomada estiver ilegível, `warnings` informa que não foi possível identificar os arquivos alterados. O aviso também aparece em `task result --text`, no MCP (`orchestrator_result`) e no resultado HTTP (`GET /v1/tasks/{id}/result`).
+
+Use `task status <id> --text` para ver a cadeia de estágios em texto, com uma
+linha por estágio e a tentativa atual. A saída padrão de `task status` é JSON;
+os campos `chain` e `current_stage` descrevem a cadeia e o estágio ativo.
 
 Exemplo executável em PowerShell, usando a task mais recente:
 
@@ -92,7 +153,7 @@ orchestrator task status $taskId
 
 No `task list` em texto, o prompt vira preview de uma linha, limitado a 72 caracteres, cortado entre palavras e marcado com `…`. Use `task list --json` para obter o prompt integral. Desde 0.4.7, stdout/stdin/stderr do runtime usam UTF-8 explícito, inclusive em pipes Windows iniciados sob CP1252.
 
-Requer Python 3.11+.
+`orchestrator version` lê `VERSION`. `version --json` também consulta o binário e retorna `version`, `runtime_version` e `code_fingerprint`. Compare o fingerprint com o de `orchestrator_handshake` para detectar um servidor MCP antigo. Se o binário não for encontrado, o launcher sai com código 4.
 
 ---
 
@@ -202,7 +263,7 @@ Fluxo:
 
 Versões iguais: sincroniza **somente o que falta** (aditivo).  
 Pacote mais novo: backup + upgrade de VERSION.  
-`-Force`: reaplica arquivos managed.
+Com `-Force`, o update reaplica arquivos gerenciados, preserva arquivos `user-owned` existentes e acrescenta chaves ausentes ao JSON válido em modo `merge`.
 
 `upgrade` é alias de `update`.
 
@@ -266,7 +327,7 @@ orchestrator-ia.bat repair -ProjectPath C:\dev\meu-app
 orchestrator-ia.bat repair -DryRun
 ```
 
-Força re-aplicação do manifest com `-Force` interno.
+Reaplica arquivos gerenciados, restaura JSON vazio ou inválido em modo `merge` e preserva configurações válidas e arquivos `user-owned` existentes.
 
 ---
 
@@ -347,7 +408,7 @@ A execução é sempre acompanhada: a saída do agente filho é transmitida ao v
 | Parâmetro | Tipo | Descrição |
 |---|---|---|
 | `-DryRun` | switch | Simula; não grava lock nem copia arquivos |
-| `-Force` | switch | Sobrescreve managed/generated; força migração legada |
+| `-Force` | switch | Sobrescreve `managed` e `generated`, preserva `user-owned` e valores existentes no JSON válido em modo `merge` e força a migração legada. |
 | `-NonInteractive` | switch | Reservado para automação |
 | `-PackageRoot` | string | Raiz do pacote orchestrator-ia (padrão: pai de `scripts/`) |
 
@@ -441,8 +502,12 @@ Resultado em `.orchestrator/agents/probe-results.json`.
 |---|---|
 | 0 | Sucesso |
 | 1 | Erro de execução, preflight, validação ou comparação inválida (upgrade) |
-| 2 | Comando inválido |
+| 2 | Comando ou argumento inválido |
+| 3 | Tarefa à espera de resposta |
+| 4 | ai-host não respondeu; no wrapper `orchestrator`, também indica que o runtime ou o PowerShell necessário não foi encontrado |
+| 5 | Comando indisponível no runtime Rust |
 | 6 | `.orchestrator/VERSION` > `VERSION` do pacote |
+| 130 | Operação interrompida por Ctrl+C |
 
 ---
 

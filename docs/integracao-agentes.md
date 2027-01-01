@@ -115,11 +115,9 @@ persona `orquestrador`, `hooks/`, `mcp/`, `memory/`, `orchestration/`,
 
 Dois caminhos, conforme o cliente:
 
-- **Cursor**: `.cursor/mcp.json`, escrito por
-  `write_cursor_mcp_config` (`mcp/cursor_config.py`) via
-  `orchestrator cursor configure` (`cli.py:339-415`). O mesmo comando garante a
-  regra `multiagent-orchestrator.mdc` com texto embutido no CLI
-  (`cli.py:357-411`).
+- **Cursor**: o instalador registra o MCP por stdio em `.cursor/mcp.json`
+  por padrão. O comando `orchestrator cursor configure` não está disponível
+  no runtime Rust. Consulte a [integração do Cursor](cursor-integration.md).
 - **Claude Code e Kimi Code**: `.mcp.json` na raiz, escrito por
   `Configure-AgentMcp.ps1`. O script documenta o motivo: os dois CLIs leem
   `.mcp.json` (chave `mcpServers`) e, antes disso, nunca tinham as tools

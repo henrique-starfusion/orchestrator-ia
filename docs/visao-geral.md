@@ -10,8 +10,8 @@ O pacote tem duas camadas, declaradas no próprio CLI (`bin/orchestrator.js:5-8`
 
 - **Instalador** — PowerShell (`scripts/Install-Orchestrator.ps1`), invocado
   pelo wrapper Node.
-- **Runtime persistente** — Python (`runtime/src/orchestrator_runtime/`),
-  invocado como `python -m orchestrator_runtime` (`bin/orchestrator.js:337`).
+- **Runtime persistente** — Rust (`runtime-rs/`), invocado pelo wrapper Node
+  como `orchestrator-runtime-rs`, sem fallback para Python.
 
 O nome do pacote e os binários expostos (`orchestrator`, `mao`) estão em
 `package.json:14-17`.

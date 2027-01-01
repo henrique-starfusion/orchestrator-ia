@@ -7,8 +7,8 @@ Status: roteamento **implementado** · Caveman/OpenWolf/Graphify/Superpowers **a
 ## Preferência atual (0.3+)
 
 ```bash
-orchestrator cursor configure
-# no chat: orchestrator_run / orchestrator_delegate
+# Configure o Cursor conforme docs/cursor-integration.md.
+# No chat: orchestrator_run / orchestrator_delegate
 
 orchestrator route --task-class docs --client claude --json
 orchestrator dispatch --task-class docs --client claude --prompt "Atualize o README"

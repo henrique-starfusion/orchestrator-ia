@@ -231,7 +231,7 @@ Biblioteca compartilhada: `scripts/Orchestrator.Common.ps1`.
 | Mode | Comportamento |
 |---|---|
 | `managed` | Copia se ausente; com `-Force` sobrescreve |
-| `merge` | Copia **só se destino ausente** (preserva customização; não é deep-merge) |
+| `merge` | Copia se ausente. Acrescenta recursivamente chaves ausentes em objetos JSON e preserva valores já definidos. |
 | `generated` | Ex.: `detected.json`, `tools/registry.json` — regenerável |
 | `user-owned` | Nunca sobrescreve |
 | `runtime` | Artefatos de execução |

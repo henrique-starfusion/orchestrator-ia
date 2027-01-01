@@ -7,7 +7,6 @@ Cursor é **cliente IDE** / front controller — não worker CLI.
 ## Preferido (MCP)
 
 ```bash
-orchestrator cursor configure
 orchestrator mcp serve --transport stdio
 ```
 

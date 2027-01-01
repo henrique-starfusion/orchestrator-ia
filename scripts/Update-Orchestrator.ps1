@@ -6,7 +6,8 @@
 .DESCRIPTION
     - Se o pacote for mais novo: backup + sync + VERSION
     - Se as versoes forem iguais: sincroniza arquivos ausentes (aditivo)
-    - Com -Force: sobrescreve arquivos managed
+    - Com -Force: sobrescreve arquivos managed, preserva user-owned e
+      acrescenta chaves ausentes ao JSON valido em modo merge.
 #>
 [CmdletBinding()]
 param(

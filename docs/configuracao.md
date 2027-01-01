@@ -102,7 +102,7 @@ Ponto único de decisão: `execution/timeouts.resolve_agent_timeout_policy`.
 | `allow_parallel_read_only_analysis` | bool | true | **Declarada e carregada, nunca consultada.** Nenhum módulo lê | só `config.py:256` |
 | `allow_parallel_workspace_writes` | bool | false | Liga o fan-out: subtarefas em worktrees separados e fusão por patch, só na primeira passada de execução | `config.py:259`; `_fanout_enabled` em `tasks/service.py:2484` |
 | `max_parallel_subtasks` | int | 4 | Teto de subtarefas simultâneas do fan-out | `config.py:262`; `tasks/service.py:2484` em diante |
-| `max_parallel_tasks` | int | 3 | Teto de **tasks** ativas ao mesmo tempo no projeto (0.4.74). Máximo, não promessa: duas tasks só rodam juntas se os escopos de arquivo forem comprovadamente disjuntos, e escopo desconhecido serializa. **1 restaura o comportamento da 0.4.73** | `config.py`; `_blocking_task_id` em `tasks/service.py` |
+| `max_parallel_tasks` | int | 3 (Python), 1 (Rust) | Teto de tarefas em execução por projeto. No Python, escopo desconhecido serializa a execução. No Rust, só escopos declarados disjuntos permitem execução simultânea; `1` mantém a fila serial. | Python: `config.py`, `tasks/service.py`; Rust: `runtime-rs/src/policies.rs`, `runtime-rs/src/repository.rs` |
 | `engine_server_global_max_parallel_tasks` | int | 4 | Teto de jobs simultâneos somando todos os workspaces hospedados pelo mesmo daemon; nunca substitui o teto por projeto | `server/host.py:EngineHost` |
 | `engine_server_idle_timeout_seconds` | int | 1800 | Encerra o daemon apenas sem job pendente/em execução; valor negativo desliga o auto-shutdown | `server/host.py:idle_shutdown_due`; `server/runner.py` |
 
@@ -237,7 +237,7 @@ Sempre por nome lógico. Nenhum valor aparece nesta documentação.
 | `CLAUDECODE`, `CLAUDE_PROJECT_DIR` | Sinais de que o chamador é Claude Code | Setadas pelo próprio CLI | Sessão Claude Code | `callers.py:80-83` |
 | `CURSOR_*`, `TERM_PROGRAM` | Sinais de que o chamador é o Cursor | Setadas pelo Cursor | Sessão Cursor | `callers.py:85-88` |
 | `CODEX_HOME` | Sinal de que o chamador é o Codex | Setada pelo Codex | Sessão Codex | `callers.py:90-91` |
-| `PYTHONPATH`, `PYTHONUTF8`, `PYTHONIOENCODING` | Injetadas pelo wrapper Node para achar o pacote e fixar UTF-8 | Automáticas | Subprocesso Python | `bin/orchestrator.js:330-335` |
+| `ORCHESTRATOR_RUNTIME_BIN` | Caminho explícito do executável Rust; tem precedência sobre o binário instalado por `orchestrator runtime install`. Se inválido, a busca termina com código 4 | Não | Launcher Node | `bin/runtime.js` |
 
 O executor de processos **reescreve linhas com cara de segredo** antes de
 gravar log: qualquer linha com `API_KEY`, `TOKEN`, `SECRET`, `PASSWORD` ou

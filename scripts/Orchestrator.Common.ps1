@@ -288,6 +288,21 @@ function Merge-JsonObjectAdditive {
     return $changed
 }
 
+function Test-JsonFileReadable {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $false }
+
+    try {
+        $raw | ConvertFrom-Json -ErrorAction Stop | Out-Null
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
 function Merge-JsonFileAdditive {
     <#
     .SYNOPSIS
@@ -515,6 +530,14 @@ function Copy-TemplateTree {
         throw ('Template root not found: {0}' -f $sourceRoot)
     }
 
+    $modeByDestination = @{}
+    if ($Force.IsPresent) {
+        $manifest = Import-Manifest -PackageRoot $PackageRoot
+        foreach ($entry in $manifest.files) {
+            $modeByDestination[($entry.destination -replace '\\', '/')] = $entry.mode
+        }
+    }
+
     Ensure-Directory -Path $destRoot | Out-Null
     $copied = 0
     $skipped = 0
@@ -524,9 +547,25 @@ function Copy-TemplateTree {
         $destPath = Join-Path $destRoot $relative
         $destExists = Test-Path -LiteralPath $destPath
 
-        if ($destExists -and -not $Force.IsPresent) {
-            $skipped++
-            return
+        if ($destExists) {
+            $key = '.orchestrator/' + ($relative -replace '\\', '/')
+            $mode = $modeByDestination[$key]
+            if (-not $Force.IsPresent -or $mode -eq 'user-owned') {
+                $skipped++
+                return
+            }
+
+            if ($mode -eq 'merge') {
+                # Leave existing content for Apply-Manifest, except broken JSON.
+                if ([IO.Path]::GetExtension($destPath) -ne '.json' -or
+                    (Test-JsonFileReadable -Path $destPath)) {
+                    $skipped++
+                    return
+                }
+                if (-not $DryRun.IsPresent) {
+                    Write-Host ('[AVISO] Restaurando JSON invalido ou vazio: {0}' -f $destPath)
+                }
+            }
         }
 
         if ($DryRun.IsPresent) {
@@ -755,6 +794,49 @@ function Resolve-CommandExecutable {
 
     if ($nonPs1) { return $nonPs1 }
     return $all[0]
+}
+
+function Show-RuntimeBinaryStatus {
+    param([Parameter(Mandatory = $true)][string]$PackageRoot)
+
+    if ($env:ORCHESTRATOR_PROPAGATING -eq '1') { return }
+    $cli = Join-Path $PackageRoot 'bin/orchestrator.js'
+    $hint = 'node "{0}" runtime install' -f $cli
+    try {
+        $windowsHost = $env:OS -eq 'Windows_NT'
+        $name = 'orchestrator-runtime-rs'
+        $userHome = $env:HOME
+        if ($windowsHost) {
+            $name += '.exe'
+            $userHome = $env:USERPROFILE
+        }
+        if (-not $userHome) { $userHome = $HOME }
+        $installed = Join-Path $userHome ".orchestrator-ia/bin/$name"
+        $source = Join-Path $PackageRoot 'runtime-rs'
+        $packageBin = Join-Path $source "target/release/$name"
+        $candidate = $installed
+        if ($env:ORCHESTRATOR_RUNTIME_BIN) {
+            $candidate = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:ORCHESTRATOR_RUNTIME_BIN)
+            if ($candidate -ne $installed) { $hint += '; corrija ou remova ORCHESTRATOR_RUNTIME_BIN para usar o binario instalado' }
+        }
+        elseif (Test-Path -LiteralPath $packageBin -PathType Leaf) {
+            $candidate = $packageBin
+            $hint += '; atualize ou remova tambem o binario de runtime-rs/target/release, que tem precedencia'
+        }
+        $manifest = Get-Content -LiteralPath (Join-Path $source 'Cargo.toml') -Raw -Encoding UTF8
+        $section = [regex]::Match($manifest, '(?m)^\[package\][ \t]*\r?\n(?<body>(?:[^\[]|(?<!\n)\[)*)')
+        $expected = [regex]::Match($section.Groups['body'].Value, '(?m)^\s*version\s*=\s*"([^"]+)"').Groups[1].Value
+        if (-not $expected) { throw 'Versao do runtime ausente no manifesto Cargo.' }
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $probe = Invoke-ExternalCommand -FilePath $candidate -ArgumentList @('--version') -TimeoutSeconds 15
+            $actual = [regex]::Match($probe.stdout.Trim(), '(?:^|[ \t])v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)$').Groups[1].Value
+            if ($probe.exit_code -eq 0 -and $actual -ceq $expected) { return }
+        }
+        Write-Host "[AVISO] Runtime Rust ausente, incompativel ou sem resposta (esperado: $expected). Execute: $hint"
+    }
+    catch {
+        Write-Host "[AVISO] Nao foi possivel conferir o runtime Rust. Execute: $hint"
+    }
 }
 
 function Invoke-ExternalCommand {
